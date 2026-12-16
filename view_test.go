@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"image"
 	"math"
@@ -360,7 +361,8 @@ func TestDrawPlotPreviewRendersPolyline(t *testing.T) {
 		image:  ui.NewSignalFunc[image.Image](image.NewRGBA(image.Rect(0, 0, 20, 10)), func(a, b image.Image) bool { return a == b }),
 		imageX: ui.NewSignal(80.0), imageY: ui.NewSignal(80.0), imageScale: ui.NewSignal(40.0),
 		outlineFirst: ui.NewSignal(false),
-		penWidth:     ui.NewSignal(.35), minStroke: ui.NewSignal(0.5), penDownZ: ui.NewSignal(0.0), penUpZ: ui.NewSignal(4.0),
+		arcTolerance: ui.NewSignal(defaultArcToleranceMM), arcFitting: ui.NewSignal(false),
+		penWidth: ui.NewSignal(.35), minStroke: ui.NewSignal(0.5), penDownZ: ui.NewSignal(0.0), penUpZ: ui.NewSignal(4.0),
 		drawFeed: ui.NewSignal(1200.0), travelFeed: ui.NewSignal(3000.0), homed: ui.NewSignal(false), zeroSet: ui.NewSignal(false),
 		rotateSteps: ui.NewSignal(0),
 		preview: ui.NewSignalFunc(plotPreview{
@@ -390,11 +392,71 @@ func TestDrawPlotPreviewRendersPolyline(t *testing.T) {
 	}
 }
 
+func TestDrawPlotPreviewFollowsArcFittingToggle(t *testing.T) {
+	cfg := defaultPlotConfig()
+	poly := make([]point, 4)
+	for i, angle := range []float64{0, math.Pi / 6, math.Pi / 3, math.Pi / 2} {
+		poly[i] = point{128 + 70*math.Cos(angle), 128 + 70*math.Sin(angle)}
+	}
+	preview, err := preparePlot(context.Background(), [][]point{poly}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(preview.ContourArcPaths) != 1 || len(preview.ContourArcPaths[0]) == 0 {
+		t.Fatalf("preview cached contour arcs = %v", preview.ContourArcPaths)
+	}
+
+	state := &appState{
+		image:  ui.NewSignalFunc[image.Image](nil, func(a, b image.Image) bool { return a == b }),
+		imageX: ui.NewSignal(0.0), imageY: ui.NewSignal(0.0), imageScale: ui.NewSignal(1.0),
+		arcTolerance: ui.NewSignal(defaultArcToleranceMM), arcFitting: ui.NewSignal(false),
+		penWidth: ui.NewSignal(.35), minStroke: ui.NewSignal(.5),
+		penDownZ: ui.NewSignal(0.0), penUpZ: ui.NewSignal(4.0),
+		drawFeed: ui.NewSignal(1200.0), travelFeed: ui.NewSignal(3000.0),
+		homed: ui.NewSignal(false), zeroSet: ui.NewSignal(true), outlineFirst: ui.NewSignal(false),
+		showUnderlay: ui.NewSignal(false), showContours: ui.NewSignal(true), showHatches: ui.NewSignal(false),
+		showTravel: ui.NewSignal(false), finalPreview: ui.NewSignal(true),
+		preview: ui.NewSignalFunc(preview, func(plotPreview, plotPreview) bool { return false }),
+	}
+	render := func(enabled bool) image.Image {
+		state.arcFitting.Set(enabled)
+		tt := ui.NewTester(func() {
+			ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Draw(func(p *ui.Painter, r ui.Rect) {
+				drawPlotPreview(state, p, r)
+			})
+		}, 256, 256)
+		tt.Frame()
+		img := tt.Image()
+		tt.Close()
+		return img
+	}
+	bed := layoutPreviewBed(ui.Rect{W: 256, H: 256}, cfg.BedSize)
+	angle := math.Pi / 12
+	curvePoint := point{128 + 70*math.Cos(angle), 128 + 70*math.Sin(angle)}
+	canvasPoint := previewCanvasPoint(curvePoint, cfg, 0, 0, 1, bed)
+	x, y := int(math.Round(float64(canvasPoint[0]))), int(math.Round(float64(canvasPoint[1])))
+	isDark := func(img image.Image) bool {
+		r, g, b, _ := img.At(x, y).RGBA()
+		return r < 50000 && g < 55000 && b < 60000
+	}
+	offImage, onImage := render(false), render(true)
+	if isDark(offImage) {
+		t.Fatal("arc fitting off preview shows fitted curve")
+	}
+	if !isDark(onImage) {
+		t.Fatal("arc fitting on preview does not show fitted curve")
+	}
+	if isDark(render(false)) {
+		t.Fatal("disabling arc fitting did not restore original polyline")
+	}
+}
+
 func TestFinalPreviewHidesTravelAndClippedPaths(t *testing.T) {
 	state := &appState{
 		image:  ui.NewSignalFunc[image.Image](image.NewRGBA(image.Rect(0, 0, 20, 10)), func(a, b image.Image) bool { return a == b }),
 		imageX: ui.NewSignal(80.0), imageY: ui.NewSignal(80.0), imageScale: ui.NewSignal(40.0),
 		outlineFirst: ui.NewSignal(false),
+		arcTolerance: ui.NewSignal(defaultArcToleranceMM),
 		penWidth:     ui.NewSignal(.35), minStroke: ui.NewSignal(.5), penDownZ: ui.NewSignal(0.0), penUpZ: ui.NewSignal(4.0),
 		drawFeed: ui.NewSignal(1200.0), travelFeed: ui.NewSignal(3000.0), homed: ui.NewSignal(false), zeroSet: ui.NewSignal(false),
 		rotateSteps: ui.NewSignal(0), showUnderlay: ui.NewSignal(true),
@@ -470,7 +532,8 @@ func TestPreviewZoomClipsToCanvasBounds(t *testing.T) {
 	state := &appState{
 		image:  ui.NewSignalFunc[image.Image](nil, func(a, b image.Image) bool { return a == b }),
 		imageX: ui.NewSignal(0.0), imageY: ui.NewSignal(0.0), imageScale: ui.NewSignal(100.0),
-		outlineFirst: ui.NewSignal(false), penWidth: ui.NewSignal(.35), minStroke: ui.NewSignal(.5),
+		outlineFirst: ui.NewSignal(false), arcTolerance: ui.NewSignal(defaultArcToleranceMM),
+		penWidth: ui.NewSignal(.35), minStroke: ui.NewSignal(.5),
 		penDownZ: ui.NewSignal(0.0), penUpZ: ui.NewSignal(4.0), drawFeed: ui.NewSignal(1200.0), travelFeed: ui.NewSignal(3000.0),
 		homed: ui.NewSignal(false), zeroSet: ui.NewSignal(false), rotateSteps: ui.NewSignal(0), previewZoom: 8,
 		preview:      ui.NewSignalFunc(plotPreview{}, func(plotPreview, plotPreview) bool { return false }),
