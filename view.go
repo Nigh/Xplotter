@@ -122,53 +122,53 @@ func modeDescription(label string) string {
 }
 
 type appState struct {
-	ctx                                                         *ui.Context
-	life                                                        context.Context
-	closeLife                                                   context.CancelFunc
-	image                                                       *ui.Signal[image.Image]
-	underlayBitmap                                              *ui.Signal[*ui.Bitmap]
-	imageName, imageInfo                                        *ui.Signal[string]
-	mode                                                        *ui.Signal[string]
-	hatch, crossHatch, clipApproved, drawBorder, outlineFirst   *ui.Signal[bool]
-	rotateSteps                                                 *ui.Signal[int]
-	brightness, contrast, gamma                                 *ui.Signal[float64]
-	denoise, sharpen                                            *ui.Signal[float64]
-	invert, showUnderlay, showContours, showHatches, showTravel *ui.Signal[bool]
-	finalPreview                                                *ui.Signal[bool]
-	imageX, imageY, imageScale                                  *ui.Signal[float64]
-	vectorTolerance                                             *ui.Signal[float64]
-	penWidth, minStroke                                         *ui.Signal[float64]
-	hatchSpacing, hatchAngle, edgeThreshold                     *ui.Signal[float64]
-	whiteThreshold, contourLevels, flowSpacing                  *ui.Signal[float64]
-	penDownZ, penUpZ                                            *ui.Signal[float64]
-	drawFeed, travelFeed                                        *ui.Signal[float64]
-	penHeightsConfirmed                                         *ui.Signal[bool]
-	openPreprocess, openStyle, openMachine, openVector          *ui.Signal[bool]
-	dragOver                                                    *ui.Signal[bool]
-	preview                                                     *ui.Signal[plotPreview]
-	traceResult                                                 *ui.Signal[traceResult]
-	traceBusy, geometryBusy, previewBusy                        *ui.Signal[bool]
-	previewError, status, errorText                             *ui.Signal[string]
-	busy                                                        *ui.Signal[bool]
-	connected                                                   *ui.Signal[bool]
-	deviceState, deviceError                                    *ui.Signal[string]
-	host, serial, accessCode                                    *ui.Signal[string]
-	clearBed, surfaceReady, homed, zeroSet, xyClear             *ui.Signal[bool]
-	machineX, machineY, machineZ                                *ui.Signal[float64]
-	jogStep                                                     *ui.Signal[string]
-	awaitingHome, sdActive, directActive, paused                *ui.Signal[bool]
-	outlineActive                                               *ui.Signal[bool]
-	progress                                                    *ui.Signal[string]
-	printer                                                     *printerClient
-	canvas                                                      ui.Element
-	traceCancel, previewCancel                                  context.CancelFunc
-	traceVersion, previewVersion                                uint64
-	taskCancel                                                  context.CancelFunc
-	taskVersion                                                 uint64
-	gate                                                        *plotGate
-	imageDrag                                                   imageDragState
-	previewZoom, previewPanX, previewPanY                       float64
-	outlineStop                                                 atomic.Bool
+	ctx                                                                   *ui.Context
+	life                                                                  context.Context
+	closeLife                                                             context.CancelFunc
+	image                                                                 *ui.Signal[image.Image]
+	underlayBitmap                                                        *ui.Signal[*ui.Bitmap]
+	imageName, imageInfo                                                  *ui.Signal[string]
+	mode                                                                  *ui.Signal[string]
+	hatch, crossHatch, clipApproved, drawBorder, outlineFirst, arcFitting *ui.Signal[bool]
+	rotateSteps                                                           *ui.Signal[int]
+	brightness, contrast, gamma                                           *ui.Signal[float64]
+	denoise, sharpen                                                      *ui.Signal[float64]
+	invert, showUnderlay, showContours, showHatches, showTravel           *ui.Signal[bool]
+	finalPreview                                                          *ui.Signal[bool]
+	imageX, imageY, imageScale                                            *ui.Signal[float64]
+	vectorTolerance                                                       *ui.Signal[float64]
+	penWidth, minStroke                                                   *ui.Signal[float64]
+	hatchSpacing, hatchAngle, edgeThreshold                               *ui.Signal[float64]
+	whiteThreshold, contourLevels, flowSpacing                            *ui.Signal[float64]
+	penDownZ, penUpZ                                                      *ui.Signal[float64]
+	drawFeed, travelFeed                                                  *ui.Signal[float64]
+	penHeightsConfirmed                                                   *ui.Signal[bool]
+	openPreprocess, openStyle, openMachine, openVector                    *ui.Signal[bool]
+	dragOver                                                              *ui.Signal[bool]
+	preview                                                               *ui.Signal[plotPreview]
+	traceResult                                                           *ui.Signal[traceResult]
+	traceBusy, geometryBusy, previewBusy                                  *ui.Signal[bool]
+	previewError, status, errorText                                       *ui.Signal[string]
+	busy                                                                  *ui.Signal[bool]
+	connected                                                             *ui.Signal[bool]
+	deviceState, deviceError                                              *ui.Signal[string]
+	host, serial, accessCode                                              *ui.Signal[string]
+	clearBed, surfaceReady, homed, zeroSet, xyClear                       *ui.Signal[bool]
+	machineX, machineY, machineZ                                          *ui.Signal[float64]
+	jogStep                                                               *ui.Signal[string]
+	awaitingHome, sdActive, directActive, paused                          *ui.Signal[bool]
+	outlineActive                                                         *ui.Signal[bool]
+	progress                                                              *ui.Signal[string]
+	printer                                                               *printerClient
+	canvas                                                                ui.Element
+	traceCancel, previewCancel                                            context.CancelFunc
+	traceVersion, previewVersion                                          uint64
+	taskCancel                                                            context.CancelFunc
+	taskVersion                                                           uint64
+	gate                                                                  *plotGate
+	imageDrag                                                             imageDragState
+	previewZoom, previewPanX, previewPanY                                 float64
+	outlineStop                                                           atomic.Bool
 }
 
 type plotGate struct {
@@ -423,11 +423,23 @@ func view() {
 				} else {
 					a.preview.Set(result)
 					a.previewError.Set("")
-					a.status.Set(fmt.Sprintf("预览就绪 · %d 条笔迹 · %d 段越界", len(result.Paths), result.OutSegments))
+					a.status.Set(previewReadyStatus(result, a.arcFitting.Peek(), a.drawBorder.Peek()))
 				}
 				a.canvas.Repaint()
 			})
 		}()
+	}, nil)
+
+	ui.WatchFunc(func() [2]bool {
+		return [2]bool{a.arcFitting.Get(), a.drawBorder.Get()}
+	}, func(_, _ [2]bool) {
+		if a.previewBusy.Get() || a.previewError.Get() != "" {
+			return
+		}
+		preview := a.preview.Peek()
+		if len(preview.Paths) > 0 {
+			a.status.Set(previewReadyStatus(preview, a.arcFitting.Peek(), a.drawBorder.Peek()))
+		}
 	}, nil)
 }
 
@@ -464,6 +476,7 @@ func newAppState(ctx *ui.Context) *appState {
 		clipApproved:   ui.NewSignal(false),
 		drawBorder:     ui.NewSignal(settings.DrawBorder),
 		outlineFirst:   ui.NewSignal(settings.OutlineFirst),
+		arcFitting:     ui.NewSignal(true),
 		rotateSteps:    ui.NewSignal(settings.RotateSteps),
 		brightness:     ui.NewSignal(settings.Brightness),
 		contrast:       ui.NewSignal(settings.Contrast),
@@ -1221,6 +1234,9 @@ func devicePanel(a *appState) {
 			Disabled(func() bool { return a.busy.Get() || a.sdActive.Get() }).
 			Tooltip("重启后可确认已保存高度；修改数值或更换纸笔后需重新校准并确认")
 		ui.Text("开始绘制").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.Hex("#173143")))
+		ui.Checkbox(a.arcFitting, "圆弧拟合（减少 G-code 线段）").Style(checkboxLabelStyle).
+			Disabled(func() bool { return a.busy.Get() || a.sdActive.Get() || a.directActive.Get() }).
+			Tooltip("切换使用预览时缓存的拟合结果；状态栏显示拟合前后线段数，不重新处理图像")
 		ui.Checkbox(a.drawBorder, "绘制边框（先画边框，再画内容）").Style(checkboxLabelStyle).
 			Disabled(func() bool { return a.busy.Get() || a.sdActive.Get() })
 		ui.Checkbox(a.outlineFirst, "先绘制轮廓").Style(checkboxLabelStyle).
@@ -1264,6 +1280,21 @@ func devicePanel(a *appState) {
 			ui.Button("继续 SD").Disabled(func() bool { return !a.sdActive.Get() || a.busy.Get() }).OnClick(func() { a.sdCommand("resume") })
 		})
 	})
+}
+
+func previewReadyStatus(preview plotPreview, arcFitting, drawBorder bool) string {
+	before, after := preview.SegmentsBefore, preview.SegmentsAfter
+	if drawBorder && len(preview.Paths) > 0 {
+		before += 4
+		after += 4
+	}
+	reduction := before - after
+	if arcFitting {
+		return fmt.Sprintf("预览就绪 · %d 条笔迹 · 当前 %d 段（拟合前 %d，减少 %d） · 越界 %d 段",
+			len(preview.Paths), after, before, reduction, preview.OutSegments)
+	}
+	return fmt.Sprintf("预览就绪 · %d 条笔迹 · 当前 %d 段（拟合后 %d，可减少 %d） · 越界 %d 段",
+		len(preview.Paths), before, after, reduction, preview.OutSegments)
 }
 
 func footer(a *appState) {
@@ -1693,8 +1724,13 @@ func (a *appState) currentJob() (plotJob, error) {
 	cfg.TravelFeed = a.travelFeed.Peek()
 	preview.Config = cfg
 	job, err := newPlotJob(preview, a.clipApproved.Peek())
-	if err == nil && a.drawBorder != nil {
-		job.DrawBorder = a.drawBorder.Peek()
+	if err == nil {
+		if a.drawBorder != nil {
+			job.DrawBorder = a.drawBorder.Peek()
+		}
+		if a.arcFitting != nil {
+			job.ArcFitting = a.arcFitting.Peek()
+		}
 	}
 	return job, err
 }

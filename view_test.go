@@ -60,7 +60,7 @@ func TestNativeViewKeepsMotionDisabledWithoutPrinter(t *testing.T) {
 	if !ok || importButton.Disabled {
 		t.Fatalf("image import must stay available offline: %+v", importButton)
 	}
-	for _, required := range []string{"亮度", "对比度", "Gamma（中间调）", "保边降噪", "最小落笔长度 mm", "最密排线间距 mm", "纯白留白阈值", "未就绪：请先连接打印机"} {
+	for _, required := range []string{"亮度", "对比度", "Gamma（中间调）", "保边降噪", "最小落笔长度 mm", "最密排线间距 mm", "纯白留白阈值", "圆弧拟合（减少 G-code 线段）", "未就绪：请先连接打印机"} {
 		if !tt.HasText(required) {
 			t.Errorf("missing expected control/explanation %q", required)
 		}
@@ -151,7 +151,7 @@ func TestManualHomeConfirmationAvailableAfterRestart(t *testing.T) {
 	})
 	tt.Frame()
 
-	for _, label := range []string{"落笔和抬笔高度已确认", "绘制边框（先画边框，再画内容）", "先绘制轮廓"} {
+	for _, label := range []string{"落笔和抬笔高度已确认", "圆弧拟合（减少 G-code 线段）", "绘制边框（先画边框，再画内容）", "先绘制轮廓"} {
 		if _, ok := tt.AccessByRole(ui.RoleCheckBox, label); !ok {
 			t.Errorf("device drawing checkbox %q missing", label)
 		}
@@ -161,11 +161,13 @@ func TestManualHomeConfirmationAvailableAfterRestart(t *testing.T) {
 	title, titleOK := tt.AccessByRole(ui.RoleText, "开始绘制")
 	border, borderOK := tt.AccessByRole(ui.RoleCheckBox, "绘制边框（先画边框，再画内容）")
 	outlineFirst, outlineOK := tt.AccessByRole(ui.RoleCheckBox, "先绘制轮廓")
+	arcFitting, arcFittingOK := tt.AccessByRole(ui.RoleCheckBox, "圆弧拟合（减少 G-code 线段）")
 	if !trialOK || !confirmOK || confirmation.Bounds.Y <= trial.Bounds.Y ||
-		!titleOK || !borderOK || border.Bounds.Y <= title.Bounds.Y ||
+		!titleOK || !arcFittingOK || arcFitting.Bounds.Y <= title.Bounds.Y ||
+		!borderOK || border.Bounds.Y <= arcFitting.Bounds.Y ||
 		!outlineOK || outlineFirst.Bounds.Y <= border.Bounds.Y {
-		t.Fatalf("drawing controls are out of order: trial=%+v confirmed=%+v title=%+v border=%+v outline=%+v",
-			trial.Bounds, confirmation.Bounds, title.Bounds, border.Bounds, outlineFirst.Bounds)
+		t.Fatalf("drawing controls are out of order: trial=%+v confirmed=%+v title=%+v arc=%+v border=%+v outline=%+v",
+			trial.Bounds, confirmation.Bounds, title.Bounds, arcFitting.Bounds, border.Bounds, outlineFirst.Bounds)
 	}
 	button, ok := tt.AccessByRole(ui.RoleButton, "确认已归零（不移动）")
 	if !ok || button.Disabled {
@@ -297,6 +299,57 @@ func TestAppendDashedLineBreaksAtGaps(t *testing.T) {
 		if !math.IsNaN(float64(points[i][0])) || !math.IsNaN(float64(points[i][1])) {
 			t.Errorf("separator %d = %v, want NaN", i, points[i])
 		}
+	}
+}
+
+func TestCurrentJobUsesArcFittingToggle(t *testing.T) {
+	preview := plotPreview{
+		Paths:    [][]point{{{10, 10}, {20, 10}}},
+		ArcPaths: [][]fittedArc{{}},
+		Config:   defaultPlotConfig(),
+	}
+	state := &appState{
+		preview:      ui.NewSignalFunc(preview, func(plotPreview, plotPreview) bool { return false }),
+		clipApproved: ui.NewSignal(false),
+		drawBorder:   ui.NewSignal(false),
+		arcFitting:   ui.NewSignal(false),
+		penDownZ:     ui.NewSignal(0.0),
+		penUpZ:       ui.NewSignal(4.0),
+		machineX:     ui.NewSignal(128.0),
+		machineY:     ui.NewSignal(128.0),
+		machineZ:     ui.NewSignal(90.0),
+		drawFeed:     ui.NewSignal(1200.0),
+		travelFeed:   ui.NewSignal(3000.0),
+	}
+	job, err := state.currentJob()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.ArcFitting || len(job.ArcPaths) != 1 {
+		t.Fatalf("disabled job lost cached arc path: enabled=%v cached=%d", job.ArcFitting, len(job.ArcPaths))
+	}
+	state.arcFitting.Set(true)
+	job, err = state.currentJob()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !job.ArcFitting || len(job.ArcPaths) != 1 {
+		t.Fatalf("enabled job lost cached arc path: enabled=%v cached=%d", job.ArcFitting, len(job.ArcPaths))
+	}
+}
+
+func TestPreviewStatusReflectsArcFittingToggle(t *testing.T) {
+	preview := plotPreview{
+		Paths:          [][]point{{{10, 10}, {20, 20}}},
+		SegmentsBefore: 100,
+		SegmentsAfter:  40,
+		OutSegments:    3,
+	}
+	if got, want := previewReadyStatus(preview, true, true), "预览就绪 · 1 条笔迹 · 当前 44 段（拟合前 104，减少 60） · 越界 3 段"; got != want {
+		t.Fatalf("enabled status = %q, want %q", got, want)
+	}
+	if got, want := previewReadyStatus(preview, false, false), "预览就绪 · 1 条笔迹 · 当前 100 段（拟合后 40，可减少 60） · 越界 3 段"; got != want {
+		t.Fatalf("disabled status = %q, want %q", got, want)
 	}
 }
 

@@ -19,6 +19,14 @@ var (
 type point struct{ x, y float64 }
 type path []point
 
+type fittedArc struct {
+	start, end           int
+	startPoint, endPoint point
+	center               point
+	radius               float64
+	sweep                float64
+}
+
 type traceMode string
 
 const (
@@ -137,22 +145,37 @@ func fitImageToPaper(width, height int, cfg plotConfig) imagePlacement {
 
 type plotPreview struct {
 	Paths               [][]point // ordered printer positions used by drawing and travel preview
+	ArcPaths            [][]fittedArc
 	ContourPaths        [][]point
 	HatchPaths          [][]point
 	OutOfBoundsContours [][]point
 	OutOfBoundsHatches  [][]point
 	OutSegments         int
+	SegmentsBefore      int
+	SegmentsAfter       int
 	Config              plotConfig
 }
 
 type plotJob struct {
 	Paths      [][]point // nozzle positions in machine millimetres
+	ArcPaths   [][]fittedArc
 	Config     plotConfig
 	DrawBorder bool
+	ArcFitting bool
 }
 
 func preparePlot(ctx context.Context, localPaths [][]point, cfg plotConfig) (plotPreview, error) {
 	return preparePlotGrouped(ctx, localPaths, len(localPaths), cfg)
+}
+
+func plotBounds(cfg plotConfig) (rect, bool) {
+	bounds := rect{
+		minX: math.Max(cfg.PaperX+cfg.Margin, cfg.Margin),
+		minY: math.Max(cfg.PaperY+cfg.Margin, cfg.Margin),
+		maxX: math.Min(cfg.PaperX+cfg.PaperWidth-cfg.Margin, cfg.BedSize-cfg.Margin),
+		maxY: math.Min(cfg.PaperY+cfg.PaperHeight-cfg.Margin, cfg.BedSize-cfg.Margin),
+	}
+	return bounds, bounds.minX < bounds.maxX && bounds.minY < bounds.maxY
 }
 
 func preparePlotGrouped(ctx context.Context, localPaths [][]point, contourCount int, cfg plotConfig) (plotPreview, error) {
@@ -172,14 +195,10 @@ func preparePlotGrouped(ctx context.Context, localPaths [][]point, contourCount 
 	if contourCount < 0 || contourCount > len(localPaths) {
 		return result, errors.New("invalid contour path count")
 	}
-	minX := math.Max(cfg.PaperX+cfg.Margin, cfg.Margin)
-	maxX := math.Min(cfg.PaperX+cfg.PaperWidth-cfg.Margin, cfg.BedSize-cfg.Margin)
-	minY := math.Max(cfg.PaperY+cfg.Margin, cfg.Margin)
-	maxY := math.Min(cfg.PaperY+cfg.PaperHeight-cfg.Margin, cfg.BedSize-cfg.Margin)
-	if minX >= maxX || minY >= maxY {
+	bounds, boundsValid := plotBounds(cfg)
+	if !boundsValid {
 		return result, fmt.Errorf("work area and safe bed area do not overlap")
 	}
-	bounds := rect{minX, minY, maxX, maxY}
 	centerDX, centerDY := 0.0, 0.0
 	if cfg.CenterAtCurrentXY {
 		contentBounds := rect{math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)}
@@ -259,6 +278,18 @@ func preparePlotGrouped(ctx context.Context, localPaths [][]point, contourCount 
 	if len(inside) == 0 && len(outContours)+len(outHatches) == 0 {
 		return result, ErrNoPaths
 	}
+	arcPaths, err := fitArcPaths(ctx, inside, cfg.PenWidth/8, bounds, boundsValid)
+	if err != nil {
+		return result, err
+	}
+	segmentsBefore, err := segmentCount(ctx, inside)
+	if err != nil {
+		return result, err
+	}
+	segmentsAfter, err := segmentCountWithArcs(ctx, inside, arcPaths)
+	if err != nil {
+		return result, err
+	}
 	outSegments, err := segmentCount(ctx, outContours)
 	if err != nil {
 		return result, err
@@ -269,9 +300,9 @@ func preparePlotGrouped(ctx context.Context, localPaths [][]point, contourCount 
 	}
 	outSegments += hatchSegments
 	result = plotPreview{
-		Paths: inside, ContourPaths: contours, HatchPaths: hatches,
+		Paths: inside, ArcPaths: arcPaths, ContourPaths: contours, HatchPaths: hatches,
 		OutOfBoundsContours: outContours, OutOfBoundsHatches: outHatches,
-		OutSegments: outSegments, Config: cfg,
+		OutSegments: outSegments, SegmentsBefore: segmentsBefore, SegmentsAfter: segmentsAfter, Config: cfg,
 	}
 	return result, nil
 }
@@ -283,7 +314,7 @@ func newPlotJob(preview plotPreview, approveClipped bool) (plotJob, error) {
 	if preview.OutSegments > 0 && !approveClipped {
 		return plotJob{}, ErrUnapprovedCut
 	}
-	job := plotJob{Config: preview.Config, Paths: clonePaths(preview.Paths)}
+	job := plotJob{Config: preview.Config, Paths: clonePaths(preview.Paths), ArcPaths: cloneArcPaths(preview.ArcPaths), ArcFitting: true}
 	if err := validateJob(job); err != nil {
 		return plotJob{}, err
 	}
@@ -348,6 +379,184 @@ func drawingPaths(job plotJob) ([][]point, error) {
 	paths[0] = border[:]
 	return append(paths, job.Paths...), nil
 }
+func arcPathsForJob(job plotJob, paths [][]point) ([][]fittedArc, error) {
+	if !job.ArcFitting {
+		return nil, nil
+	}
+	bounds, boundsValid := plotBounds(job.Config)
+	tolerance := job.Config.PenWidth / 8
+	if !job.DrawBorder && len(job.ArcPaths) == len(paths) {
+		return job.ArcPaths, nil
+	}
+	if job.DrawBorder && len(job.ArcPaths) == len(job.Paths) && len(paths) == len(job.Paths)+1 {
+		out := make([][]fittedArc, len(paths))
+		var err error
+		out[0], err = fitPathArcs(context.Background(), paths[0], tolerance, bounds, boundsValid)
+		if err != nil {
+			return nil, err
+		}
+		copy(out[1:], job.ArcPaths)
+		return out, nil
+	}
+	return fitArcPaths(context.Background(), paths, tolerance, bounds, boundsValid)
+}
+
+func fitArcPaths(ctx context.Context, paths [][]point, tolerance float64, bounds rect, boundsValid bool) ([][]fittedArc, error) {
+	out := make([][]fittedArc, len(paths))
+	for i, poly := range paths {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		arcs, err := fitPathArcs(ctx, poly, tolerance, bounds, boundsValid)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = arcs
+	}
+	return out, nil
+}
+
+func fitPathArcs(ctx context.Context, poly []point, tolerance float64, bounds rect, boundsValid bool) ([]fittedArc, error) {
+	if len(poly) < 4 || tolerance <= 0 || !boundsValid {
+		return nil, nil
+	}
+	maxRadius := 4 * math.Max(bounds.maxX-bounds.minX, bounds.maxY-bounds.minY)
+	arcs := make([]fittedArc, 0)
+	for start := 0; start+3 < len(poly); {
+		if start&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		arc, ok, err := fitArcAt(ctx, poly, start, tolerance, maxRadius, bounds)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			arcs = append(arcs, arc)
+			start = arc.end
+		} else {
+			start++
+		}
+	}
+	return arcs, nil
+}
+
+func fitArcAt(ctx context.Context, poly []point, start int, tolerance, maxRadius float64, bounds rect) (fittedArc, bool, error) {
+	p0, p1, p2 := poly[start], poly[start+1], poly[start+2]
+	center, radius, ok := circleThrough(p0, p1, p2)
+	if !ok || radius > maxRadius {
+		return fittedArc{}, false, nil
+	}
+	orientation := (p1.x-p0.x)*(p2.y-p1.y) - (p1.y-p0.y)*(p2.x-p1.x)
+	if orientation == 0 {
+		return fittedArc{}, false, nil
+	}
+	direction := 1.0
+	if orientation < 0 {
+		direction = -1
+	}
+	startAngle := math.Atan2(p0.y-center.y, p0.x-center.x)
+	previousAngle := startAngle
+	previous := p0
+	sweep, uniquePoints := 0.0, 1
+	best := fittedArc{}
+	found := false
+	for i := start + 1; i < len(poly); i++ {
+		if i&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return fittedArc{}, false, err
+			}
+		}
+		p := poly[i]
+		if samePoint(previous, p) {
+			previous = p
+			continue
+		}
+		uniquePoints++
+		if math.Abs(math.Hypot(p.x-center.x, p.y-center.y)-radius) > tolerance {
+			break
+		}
+		angle := math.Atan2(p.y-center.y, p.x-center.x)
+		delta := angle - previousAngle
+		if direction > 0 {
+			if delta <= 1e-10 {
+				delta += 2 * math.Pi
+			}
+		} else if delta >= -1e-10 {
+			delta -= 2 * math.Pi
+		}
+		if math.Abs(delta) > math.Pi+1e-9 {
+			break
+		}
+		nextSweep := sweep + delta
+		if math.Abs(nextSweep) > math.Pi+1e-9 {
+			break
+		}
+		candidate := fittedArc{start: start, end: i, startPoint: p0, endPoint: p, center: center, radius: radius, sweep: nextSweep}
+		if uniquePoints >= 4 {
+			if !arcWithinBounds(candidate, bounds) {
+				break
+			}
+			best, found = candidate, true
+		}
+		sweep, previousAngle, previous = nextSweep, angle, p
+	}
+	return best, found, nil
+}
+
+func circleThrough(a, b, c point) (point, float64, bool) {
+	bx, by := b.x-a.x, b.y-a.y
+	cx, cy := c.x-a.x, c.y-a.y
+	determinant := 2 * (bx*cy - by*cx)
+	scale := math.Max(math.Hypot(bx, by), math.Hypot(cx, cy))
+	if scale == 0 || math.Abs(determinant) <= 1e-12*scale*scale {
+		return point{}, 0, false
+	}
+	b2, c2 := bx*bx+by*by, cx*cx+cy*cy
+	center := point{
+		x: a.x + (b2*cy-c2*by)/determinant,
+		y: a.y + (bx*c2-cx*b2)/determinant,
+	}
+	radius := math.Hypot(center.x-a.x, center.y-a.y)
+	return center, radius, finite(center.x) && finite(center.y) && finite(radius)
+}
+
+func arcWithinBounds(arc fittedArc, bounds rect) bool {
+	if !pointInRect(bounds, arc.startPoint) || !pointInRect(bounds, arc.endPoint) {
+		return false
+	}
+	startAngle := math.Atan2(arc.startPoint.y-arc.center.y, arc.startPoint.x-arc.center.x)
+	for _, angle := range [...]float64{0, math.Pi / 2, math.Pi, 3 * math.Pi / 2} {
+		if angleOnArc(angle, startAngle, arc.sweep) {
+			p := point{arc.center.x + arc.radius*math.Cos(angle), arc.center.y + arc.radius*math.Sin(angle)}
+			if !pointInRect(bounds, p) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func pointInRect(bounds rect, p point) bool {
+	return p.x >= bounds.minX-1e-9 && p.x <= bounds.maxX+1e-9 &&
+		p.y >= bounds.minY-1e-9 && p.y <= bounds.maxY+1e-9
+}
+
+func angleOnArc(angle, startAngle, sweep float64) bool {
+	delta := math.Mod(angle-startAngle, 2*math.Pi)
+	if sweep > 0 {
+		if delta < 0 {
+			delta += 2 * math.Pi
+		}
+		return delta <= sweep+1e-9
+	}
+	delta = math.Mod(startAngle-angle, 2*math.Pi)
+	if delta < 0 {
+		delta += 2 * math.Pi
+	}
+	return delta <= -sweep+1e-9
+}
 
 func writeGCode(w io.Writer, job plotJob, standalone bool) error {
 	if err := validateJob(job); err != nil {
@@ -379,6 +588,10 @@ func writeGCode(w io.Writer, job plotJob, standalone bool) error {
 			return err
 		}
 	}
+	arcPaths, err := arcPathsForJob(job, paths)
+	if err != nil {
+		return err
+	}
 	for i, poly := range paths {
 		travelZ := c.PenUpZ
 		if i == 0 {
@@ -388,10 +601,28 @@ func writeGCode(w io.Writer, job plotJob, standalone bool) error {
 		if _, err := fmt.Fprintf(w, "G0 Z%.3f F%.0f\nG0 X%.3f Y%.3f F%.0f\nG1 Z%.3f F%.0f\n", travelZ, c.ZFeed, first.x, first.y, c.TravelFeed, c.PenDownZ, c.ZFeed); err != nil {
 			return err
 		}
-		for _, p := range poly[1:] {
+		arcIndex := 0
+		for pointIndex := 0; pointIndex+1 < len(poly); {
+			if job.ArcFitting && arcIndex < len(arcPaths[i]) && arcPaths[i][arcIndex].start == pointIndex {
+				arc := arcPaths[i][arcIndex]
+				command := "G3"
+				if arc.sweep < 0 {
+					command = "G2"
+				}
+				end := poly[arc.end]
+				if _, err := fmt.Fprintf(w, "%s X%.3f Y%.3f I%.3f J%.3f F%.0f\n",
+					command, end.x, end.y, arc.center.x-poly[pointIndex].x, arc.center.y-poly[pointIndex].y, c.DrawFeed); err != nil {
+					return err
+				}
+				pointIndex = arc.end
+				arcIndex++
+				continue
+			}
+			p := poly[pointIndex+1]
 			if _, err := fmt.Fprintf(w, "G1 X%.3f Y%.3f F%.0f\n", p.x, p.y, c.DrawFeed); err != nil {
 				return err
 			}
+			pointIndex++
 		}
 		if _, err := fmt.Fprintf(w, "G0 Z%.3f F%.0f\n", c.PenUpZ, c.ZFeed); err != nil {
 			return err
@@ -473,11 +704,15 @@ func gcodePackets(gcode string, maxBytes int, start point, startZ, maxSeconds fl
 
 func splitMotionLine(line string, start point, startZ, maxSeconds float64) ([]string, []float64, point, float64, error) {
 	fields := strings.Fields(line)
-	if len(fields) == 0 || fields[0] != "G0" && fields[0] != "G1" {
+	if len(fields) == 0 {
 		return []string{line}, []float64{0}, start, startZ, nil
 	}
-	x, y, z, feed := start.x, start.y, startZ, 0.0
-	hasX, hasY, hasZ := false, false, false
+	isArc := fields[0] == "G2" || fields[0] == "G3"
+	if !isArc && fields[0] != "G0" && fields[0] != "G1" {
+		return []string{line}, []float64{0}, start, startZ, nil
+	}
+	x, y, z, feed, iOffset, jOffset := start.x, start.y, startZ, 0.0, 0.0, 0.0
+	hasX, hasY, hasZ, hasI, hasJ := false, false, false, false, false
 	for _, field := range fields[1:] {
 		if len(field) < 2 {
 			continue
@@ -493,9 +728,16 @@ func splitMotionLine(line string, start point, startZ, maxSeconds float64) ([]st
 			y, hasY = value, true
 		case 'Z':
 			z, hasZ = value, true
+		case 'I':
+			iOffset, hasI = value, true
+		case 'J':
+			jOffset, hasJ = value, true
 		case 'F':
 			feed = value
 		}
+	}
+	if isArc {
+		return splitArcMotionLine(fields[0], line, start, startZ, x, y, z, feed, iOffset, jOffset, hasX, hasY, hasZ, hasI, hasJ, maxSeconds)
 	}
 	hasXY := hasX || hasY
 	if !hasXY && !hasZ {
@@ -524,6 +766,66 @@ func splitMotionLine(line string, start point, startZ, maxSeconds float64) ([]st
 	return lines, durations, point{x, y}, z, nil
 }
 
+func splitArcMotionLine(command, line string, start point, startZ, x, y, z, feed, iOffset, jOffset float64, hasX, hasY, hasZ, hasI, hasJ bool, maxSeconds float64) ([]string, []float64, point, float64, error) {
+	if !hasX || !hasY || !hasI || !hasJ || !finite(x) || !finite(y) || !finite(z) ||
+		!finite(iOffset) || !finite(jOffset) || !finite(feed) || feed <= 0 ||
+		!finite(maxSeconds) || maxSeconds <= 0 {
+		return nil, nil, start, startZ, errors.New("invalid G-code arc motion")
+	}
+	center := point{start.x + iOffset, start.y + jOffset}
+	radius := math.Hypot(start.x-center.x, start.y-center.y)
+	endRadius := math.Hypot(x-center.x, y-center.y)
+	if !finite(radius) || radius <= 1e-9 || math.Abs(radius-endRadius) > 0.01 {
+		return nil, nil, start, startZ, errors.New("invalid G-code arc radius")
+	}
+	startAngle := math.Atan2(start.y-center.y, start.x-center.x)
+	endAngle := math.Atan2(y-center.y, x-center.x)
+	sweep := endAngle - startAngle
+	if command == "G3" {
+		if sweep <= 0 {
+			sweep += 2 * math.Pi
+		}
+	} else if sweep >= 0 {
+		sweep -= 2 * math.Pi
+	}
+	dz := 0.0
+	if hasZ {
+		dz = z - startZ
+	}
+	distance := math.Hypot(radius*math.Abs(sweep), dz)
+	if !finite(distance) {
+		return nil, nil, start, startZ, errors.New("invalid G-code arc length")
+	}
+	pieces := max(1, int(math.Ceil(distance/feed*60/maxSeconds)))
+	lines, durations := make([]string, pieces), make([]float64, pieces)
+	previous := start
+	for i := range pieces {
+		t := float64(i+1) / float64(pieces)
+		angle := startAngle + sweep*t
+		target := point{center.x + radius*math.Cos(angle), center.y + radius*math.Sin(angle)}
+		targetZ := startZ + dz*t
+		if i == pieces-1 {
+			target = point{x, y}
+			targetZ = z
+		}
+		target.x, target.y = math.Round(target.x*1000)/1000, math.Round(target.y*1000)/1000
+		targetZ = math.Round(targetZ*1000) / 1000
+		offsetI := math.Round((center.x-previous.x)*1000) / 1000
+		offsetJ := math.Round((center.y-previous.y)*1000) / 1000
+		if hasZ {
+			lines[i] = fmt.Sprintf("%s X%.3f Y%.3f Z%.3f I%.3f J%.3f F%.0f", command, target.x, target.y, targetZ, offsetI, offsetJ, feed)
+		} else {
+			lines[i] = fmt.Sprintf("%s X%.3f Y%.3f I%.3f J%.3f F%.0f", command, target.x, target.y, offsetI, offsetJ, feed)
+		}
+		durations[i] = distance / float64(pieces) / feed * 60
+		previous = target
+	}
+	if pieces == 1 {
+		lines[0] = line
+	}
+	return lines, durations, point{x, y}, z, nil
+}
+
 func estimateSeconds(job plotJob) int {
 	if len(job.Paths) == 0 || job.Config.DrawFeed <= 0 || job.Config.TravelFeed <= 0 || job.Config.ZFeed <= 0 {
 		return 0
@@ -532,17 +834,30 @@ func estimateSeconds(job plotJob) int {
 	if err != nil {
 		return 0
 	}
+	arcPaths, err := arcPathsForJob(job, paths)
+	if err != nil {
+		return 0
+	}
 	seconds := 0.0
 	previous := point{job.Config.CurrentX, job.Config.CurrentY}
-	for _, poly := range paths {
+	for pathIndex, poly := range paths {
 		if len(poly) < 2 {
 			continue
 		}
 		seconds += math.Hypot(poly[0].x-previous.x, poly[0].y-previous.y) / job.Config.TravelFeed * 60
 		safeZ := math.Max(job.Config.CurrentZ, job.Config.PenUpZ)
 		seconds += 2 * (safeZ - job.Config.PenDownZ) / job.Config.ZFeed * 60
-		for i := 1; i < len(poly); i++ {
-			seconds += math.Hypot(poly[i].x-poly[i-1].x, poly[i].y-poly[i-1].y) / job.Config.DrawFeed * 60
+		arcIndex := 0
+		for pointIndex := 0; pointIndex+1 < len(poly); {
+			if job.ArcFitting && arcIndex < len(arcPaths[pathIndex]) && arcPaths[pathIndex][arcIndex].start == pointIndex {
+				arc := arcPaths[pathIndex][arcIndex]
+				seconds += arc.radius * math.Abs(arc.sweep) / job.Config.DrawFeed * 60
+				pointIndex = arc.end
+				arcIndex++
+				continue
+			}
+			seconds += math.Hypot(poly[pointIndex+1].x-poly[pointIndex].x, poly[pointIndex+1].y-poly[pointIndex].y) / job.Config.DrawFeed * 60
+			pointIndex++
 		}
 		previous = poly[len(poly)-1]
 	}
@@ -943,11 +1258,35 @@ func segmentCount(ctx context.Context, paths [][]point) (int, error) {
 	}
 	return n, nil
 }
+func segmentCountWithArcs(ctx context.Context, paths [][]point, arcs [][]fittedArc) (int, error) {
+	n, err := segmentCount(ctx, paths)
+	if err != nil {
+		return 0, err
+	}
+	for i, pathArcs := range arcs {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+		}
+		for _, arc := range pathArcs {
+			n -= arc.end - arc.start - 1
+		}
+	}
+	return n, nil
+}
 
 func clonePaths(paths [][]point) [][]point {
 	out := make([][]point, len(paths))
 	for i := range paths {
 		out[i] = append([]point(nil), paths[i]...)
+	}
+	return out
+}
+func cloneArcPaths(paths [][]fittedArc) [][]fittedArc {
+	out := make([][]fittedArc, len(paths))
+	for i := range paths {
+		out[i] = append([]fittedArc(nil), paths[i]...)
 	}
 	return out
 }

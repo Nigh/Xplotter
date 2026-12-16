@@ -167,6 +167,87 @@ func TestGCodeSafeTravelHomingAndNoExtrusion(t *testing.T) {
 	}
 }
 
+func TestPreparePlotFitsCircularPathsAndEmitsArcs(t *testing.T) {
+	cfg := defaultPlotConfig()
+	poly := make([]point, 49)
+	for i := range poly {
+		angle := 2 * math.Pi * float64(i) / 48
+		poly[i] = point{128 + 20*math.Cos(angle), 128 + 20*math.Sin(angle)}
+	}
+	preview, err := preparePlot(context.Background(), [][]point{poly}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(preview.ArcPaths) != 1 {
+		t.Fatalf("circular path produced %d arc paths", len(preview.ArcPaths))
+	}
+	if len(preview.ArcPaths[0]) < 2 {
+		t.Fatalf("circular path produced %d fitted arcs", len(preview.ArcPaths[0]))
+	}
+	if preview.SegmentsBefore <= preview.SegmentsAfter {
+		t.Fatalf("arc fitting reduced %d segments to %d", preview.SegmentsBefore, preview.SegmentsAfter)
+	}
+	job, err := newPlotJob(preview, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	if err := writeGCode(&output, job, false); err != nil {
+		t.Fatal(err)
+	}
+	arcMoves, linearMoves := 0, 0
+	for _, line := range strings.Split(output.String(), "\n") {
+		if strings.HasPrefix(line, "G2 ") || strings.HasPrefix(line, "G3 ") {
+			arcMoves++
+		}
+		if strings.HasPrefix(line, "G1 X") {
+			linearMoves++
+		}
+	}
+	if arcMoves < 2 || arcMoves >= len(preview.Paths[0])-1 || linearMoves >= len(preview.Paths[0])-1 {
+		t.Fatalf("circle emitted %d arc and %d linear moves for %d points", arcMoves, linearMoves, len(preview.Paths[0]))
+	}
+
+	job.ArcFitting = false
+	var rawOutput bytes.Buffer
+	if err := writeGCode(&rawOutput, job, false); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(rawOutput.String(), "G2 ") || strings.Contains(rawOutput.String(), "G3 ") {
+		t.Fatal("disabled arc fitting still emitted arc moves")
+	}
+	if len(job.ArcPaths[0]) < 2 {
+		t.Fatal("toggling arc fitting discarded cached fitted paths")
+	}
+}
+
+func TestArcFittingRejectsSharpCornersAndUnsafeBulges(t *testing.T) {
+	bounds := rect{minX: 0, minY: 0, maxX: 256, maxY: 256}
+	corner := []point{{10, 10}, {20, 10}, {20, 20}, {20, 30}}
+	if arcs, err := fitPathArcs(context.Background(), corner, 0.1, bounds, true); err != nil || len(arcs) != 0 {
+		t.Fatalf("sharp corner arcs = %v, error = %v", arcs, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := fitPathArcs(ctx, corner, 0.1, bounds, true); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled arc fit error = %v", err)
+	}
+	clockwise := []point{{128, 100}, {120.929, 102.929}, {118, 110}, {120.929, 117.071}}
+	if arcs, err := fitPathArcs(context.Background(), clockwise, 0.01, bounds, true); err != nil || len(arcs) != 1 || arcs[0].sweep >= 0 {
+		t.Fatalf("clockwise circle arcs = %v, error = %v", arcs, err)
+	}
+
+	unsafeBounds := rect{minX: 0, minY: 0, maxX: 9.9, maxY: 10}
+	poly := make([]point, 4)
+	for i, degrees := range []float64{-20, -10, 10, 20} {
+		angle := degrees * math.Pi / 180
+		poly[i] = point{10 * math.Cos(angle), 5 + 10*math.Sin(angle)}
+	}
+	if arcs, err := fitPathArcs(context.Background(), poly, 0.01, unsafeBounds, true); err != nil || len(arcs) != 0 {
+		t.Fatalf("unsafe boundary arcs = %v, error = %v", arcs, err)
+	}
+}
+
 func TestPreparePlotCentersAtCurrentXYAndTracksImagePlacement(t *testing.T) {
 	cfg := defaultPlotConfig()
 	cfg.ImageX, cfg.ImageY = 50, 50
@@ -362,6 +443,54 @@ func TestMotionPacketsSplitLongMovesByDuration(t *testing.T) {
 	}
 	if z != 245 {
 		t.Fatalf("split Z move ended at %.3f", z)
+	}
+}
+
+func TestMotionPacketsSplitLongArcMovesByDuration(t *testing.T) {
+	packets, err := gcodePackets("G3 X0.000 Y10.000 I-10.000 J0.000 F60\n", 800, point{10, 0}, 0, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(packets) != 8 {
+		t.Fatalf("long arc produced %d packets, want 8", len(packets))
+	}
+	position := point{10, 0}
+	totalSeconds := 0.0
+	for _, packet := range packets {
+		if len(packet.lines) != 2 || packet.lines[1] != "M400" || packet.seconds > 2+1e-9 {
+			t.Fatalf("invalid arc packet: %+v", packet)
+		}
+		var x, y, iOffset, jOffset, feed float64
+		if n, err := fmt.Sscanf(packet.lines[0], "G3 X%f Y%f I%f J%f F%f", &x, &y, &iOffset, &jOffset, &feed); err != nil || n != 5 {
+			t.Fatalf("invalid split arc %q: %v", packet.lines[0], err)
+		}
+		center := point{position.x + iOffset, position.y + jOffset}
+		radius := math.Hypot(position.x-center.x, position.y-center.y)
+		startAngle := math.Atan2(position.y-center.y, position.x-center.x)
+		endAngle := math.Atan2(y-center.y, x-center.x)
+		sweep := endAngle - startAngle
+		if sweep <= 0 {
+			sweep += 2 * math.Pi
+		}
+		seconds := radius * sweep / feed * 60
+		if seconds > 2+1e-6 || math.Abs(packet.seconds-seconds) > 1e-4 {
+			t.Fatalf("arc packet duration = %.6f, calculated %.6f", packet.seconds, seconds)
+		}
+		totalSeconds += seconds
+		position = point{x, y}
+	}
+	if !samePoint(position, point{0, 10}) || math.Abs(totalSeconds-math.Pi*10/2) > 1e-3 {
+		t.Fatalf("split arc ended at %+v after %.6f seconds", position, totalSeconds)
+	}
+
+	lines, durations, end, _, err := splitMotionLine("G2 X0.000 Y-10.000 I-10.000 J0.000 F60", point{10, 0}, 0, 2)
+	if err != nil || len(lines) != 8 || !samePoint(end, point{0, -10}) {
+		t.Fatalf("clockwise arc split = %v, endpoint %+v, error %v", lines, end, err)
+	}
+	for _, duration := range durations {
+		if duration > 2+1e-9 {
+			t.Fatalf("clockwise arc segment duration %.6f exceeds 2 seconds", duration)
+		}
 	}
 }
 
