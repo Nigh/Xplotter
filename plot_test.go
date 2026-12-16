@@ -221,6 +221,30 @@ func TestPreparePlotFitsCircularPathsAndEmitsArcs(t *testing.T) {
 	}
 }
 
+func TestArcToleranceControlsSegmentReduction(t *testing.T) {
+	poly := make([]point, 65)
+	for i := range poly {
+		angle := math.Pi / 2 * float64(i) / float64(len(poly)-1)
+		radius := 20 + .02*math.Sin(8*angle)
+		poly[i] = point{50 + radius*math.Cos(angle), 50 + radius*math.Sin(angle)}
+	}
+	bounds := rect{minX: 0, minY: 0, maxX: 100, maxY: 100}
+	segmentsAt := func(tolerance float64) int {
+		arcs, err := fitPathArcs(context.Background(), poly, tolerance, bounds, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		segments := len(poly) - 1
+		for _, arc := range arcs {
+			segments -= arc.end - arc.start - 1
+		}
+		return segments
+	}
+	if precise, loose := segmentsAt(.005), segmentsAt(.05); loose >= precise {
+		t.Fatalf("looser tolerance kept %d segments, precise tolerance kept %d", loose, precise)
+	}
+}
+
 func TestArcFittingRejectsSharpCornersAndUnsafeBulges(t *testing.T) {
 	bounds := rect{minX: 0, minY: 0, maxX: 256, maxY: 256}
 	corner := []point{{10, 10}, {20, 10}, {20, 20}, {20, 30}}

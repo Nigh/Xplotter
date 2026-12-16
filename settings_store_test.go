@@ -15,6 +15,7 @@ func TestAppSettingsStoreRoundTrip(t *testing.T) {
 	want.Brightness = -24
 	want.Contrast = 1.4
 	want.Denoise = 1.25
+	want.ArcTolerance = 0.125
 	want.PenDownZ = 90
 	want.PenUpZ = 94
 	want.OutlineFirst = true
@@ -41,8 +42,8 @@ func TestAppSettingsCapsLegacyFeedValues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.DrawFeed != maxDrawFeed || got.TravelFeed != maxTravelFeed {
-		t.Fatalf("legacy feed values = %v/%v, want %v/%v", got.DrawFeed, got.TravelFeed, maxDrawFeed, maxTravelFeed)
+	if got.DrawFeed != maxDrawFeed || got.TravelFeed != maxTravelFeed || got.ArcTolerance != defaultArcToleranceMM {
+		t.Fatalf("legacy values = feeds %v/%v, arc tolerance %v", got.DrawFeed, got.TravelFeed, got.ArcTolerance)
 	}
 }
 
@@ -81,6 +82,7 @@ func TestAppSettingsRestoreIntoSignals(t *testing.T) {
 	want.Mode = traceModeOptions[1].Label
 	want.Brightness = -30
 	want.Denoise = 2
+	want.ArcTolerance = 0.12
 	want.PenDownZ = 89.5
 	want.PenUpZ = 94.5
 	path, err := userAppFilePath("settings.json")
@@ -104,9 +106,9 @@ func TestAppSettingsRestoreIntoSignals(t *testing.T) {
 	})
 	tt.Frame()
 	if state.mode.Peek() != want.Mode || state.brightness.Peek() != want.Brightness ||
-		state.denoise.Peek() != want.Denoise || state.penDownZ.Peek() != want.PenDownZ ||
-		state.penUpZ.Peek() != want.PenUpZ {
-		t.Fatalf("restored values: mode=%q brightness=%v denoise=%v pen-down=%v pen-up=%v",
-			state.mode.Peek(), state.brightness.Peek(), state.denoise.Peek(), state.penDownZ.Peek(), state.penUpZ.Peek())
+		state.denoise.Peek() != want.Denoise || state.arcTolerance.Peek() != want.ArcTolerance ||
+		state.penDownZ.Peek() != want.PenDownZ || state.penUpZ.Peek() != want.PenUpZ {
+		t.Fatalf("restored values: mode=%q brightness=%v denoise=%v arc-tolerance=%v pen-down=%v pen-up=%v",
+			state.mode.Peek(), state.brightness.Peek(), state.denoise.Peek(), state.arcTolerance.Peek(), state.penDownZ.Peek(), state.penUpZ.Peek())
 	}
 }

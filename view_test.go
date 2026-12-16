@@ -60,7 +60,7 @@ func TestNativeViewKeepsMotionDisabledWithoutPrinter(t *testing.T) {
 	if !ok || importButton.Disabled {
 		t.Fatalf("image import must stay available offline: %+v", importButton)
 	}
-	for _, required := range []string{"亮度", "对比度", "Gamma（中间调）", "保边降噪", "最小落笔长度 mm", "最密排线间距 mm", "纯白留白阈值", "圆弧拟合（减少 G-code 线段）", "未就绪：请先连接打印机"} {
+	for _, required := range []string{"亮度", "对比度", "Gamma（中间调）", "保边降噪", "最小落笔长度 mm", "最密排线间距 mm", "纯白留白阈值", "圆弧拟合（减少 G-code 线段）", "圆弧拟合误差 mm", "未就绪：请先连接打印机"} {
 		if !tt.HasText(required) {
 			t.Errorf("missing expected control/explanation %q", required)
 		}
@@ -162,12 +162,14 @@ func TestManualHomeConfirmationAvailableAfterRestart(t *testing.T) {
 	border, borderOK := tt.AccessByRole(ui.RoleCheckBox, "绘制边框（先画边框，再画内容）")
 	outlineFirst, outlineOK := tt.AccessByRole(ui.RoleCheckBox, "先绘制轮廓")
 	arcFitting, arcFittingOK := tt.AccessByRole(ui.RoleCheckBox, "圆弧拟合（减少 G-code 线段）")
+	arcTolerance, arcToleranceOK := tt.AccessByRole(ui.RoleText, "圆弧拟合误差 mm")
 	if !trialOK || !confirmOK || confirmation.Bounds.Y <= trial.Bounds.Y ||
 		!titleOK || !arcFittingOK || arcFitting.Bounds.Y <= title.Bounds.Y ||
-		!borderOK || border.Bounds.Y <= arcFitting.Bounds.Y ||
+		!arcToleranceOK || arcTolerance.Bounds.Y <= arcFitting.Bounds.Y ||
+		!borderOK || border.Bounds.Y <= arcTolerance.Bounds.Y ||
 		!outlineOK || outlineFirst.Bounds.Y <= border.Bounds.Y {
-		t.Fatalf("drawing controls are out of order: trial=%+v confirmed=%+v title=%+v arc=%+v border=%+v outline=%+v",
-			trial.Bounds, confirmation.Bounds, title.Bounds, arcFitting.Bounds, border.Bounds, outlineFirst.Bounds)
+		t.Fatalf("drawing controls are out of order: trial=%+v confirmed=%+v title=%+v arc=%+v tolerance=%+v border=%+v outline=%+v",
+			trial.Bounds, confirmation.Bounds, title.Bounds, arcFitting.Bounds, arcTolerance.Bounds, border.Bounds, outlineFirst.Bounds)
 	}
 	button, ok := tt.AccessByRole(ui.RoleButton, "确认已归零（不移动）")
 	if !ok || button.Disabled {

@@ -106,55 +106,65 @@ func chromaEdgeMask(ctx context.Context, r traceRaster, threshold float64) []boo
 	w, h := r.w, r.h
 	// Opponent color channels: c1 = R - G, c2 = G - B, c3 = B - R (all 0 on gray/black/white)
 	mag := make([]float64, w*h)
-	gxAll := make([]float64, w*h)
-	gyAll := make([]float64, w*h)
+	// Sobel gradients from 8-bit channel differences stay within int16 range.
+	gxAll := make([]int16, w*h)
+	gyAll := make([]int16, w*h)
 	for y := 1; y < h-1; y++ {
 		if y&31 == 0 && ctx.Err() != nil {
 			return nil
 		}
 		for x := 1; x < w-1; x++ {
 			i := y*w + x
-			var gx2, gy2, strongest, dirX, dirY float64
-			for ch := range 3 {
-				var cx, cy float64
-				for dy := -1; dy <= 1; dy++ {
-					for dx := -1; dx <= 1; dx++ {
-						p := r.pix[(y+dy)*w+x+dx]
-						var v float64
-						switch ch {
-						case 0:
-							v = float64(p.r) - float64(p.g)
-						case 1:
-							v = float64(p.g) - float64(p.b)
-						default:
-							v = float64(p.b) - float64(p.r)
-						}
-						wx, wy := 1.0, 1.0
-						if dy == 0 {
-							wx = 2
-						}
-						if dx == 0 {
-							wy = 2
-						}
-						cx += v * float64(dx) * wx
-						cy += v * float64(dy) * wy
+			var c1x, c1y, c2x, c2y int
+			for dy := -1; dy <= 1; dy++ {
+				row := (y+dy)*w + x
+				for dx := -1; dx <= 1; dx++ {
+					p := r.pix[row+dx]
+					c1, c2 := int(p.r)-int(p.g), int(p.g)-int(p.b)
+					xWeight, yWeight := dx, dy
+					if dy == 0 {
+						xWeight *= 2
 					}
-				}
-				gx2 += cx * cx
-				gy2 += cy * cy
-				if s := cx*cx + cy*cy; s > strongest {
-					strongest, dirX, dirY = s, cx, cy
+					if dx == 0 {
+						yWeight *= 2
+					}
+					c1x += c1 * xWeight
+					c1y += c1 * yWeight
+					c2x += c2 * xWeight
+					c2y += c2 * yWeight
 				}
 			}
-			gxAll[i], gyAll[i] = dirX, dirY
-			mag[i] = math.Sqrt((gx2+gy2)/3.0) / 4.0
+			c3x, c3y := -c1x-c2x, -c1y-c2y
+			gx2 := c1x*c1x + c2x*c2x + c3x*c3x
+			gy2 := c1y*c1y + c2y*c2y + c3y*c3y
+			dirX, dirY := c1x, c1y
+			strongest := c1x*c1x + c1y*c1y
+			if candidate := c2x*c2x + c2y*c2y; candidate > strongest {
+				strongest, dirX, dirY = candidate, c2x, c2y
+			}
+			if candidate := c3x*c3x + c3y*c3y; candidate > strongest {
+				dirX, dirY = c3x, c3y
+			}
+			gxAll[i], gyAll[i] = int16(dirX), int16(dirY)
+			mag[i] = math.Sqrt(float64(gx2+gy2)/3.0) / 4.0
 		}
 	}
+	high := threshold
+	if high <= 0 {
+		high = 80
+	}
+	low := high * 0.5
 	nms := make([]float64, w*h)
 	for y := 1; y < h-1; y++ {
+		if y&63 == 0 && ctx.Err() != nil {
+			return nil
+		}
 		for x := 1; x < w-1; x++ {
 			i := y*w + x
-			angle := math.Atan2(gyAll[i], gxAll[i]) * 180 / math.Pi
+			if mag[i] < low {
+				continue
+			}
+			angle := math.Atan2(float64(gyAll[i]), float64(gxAll[i])) * 180 / math.Pi
 			if angle < 0 {
 				angle += 180
 			}
@@ -174,11 +184,6 @@ func chromaEdgeMask(ctx context.Context, r traceRaster, threshold float64) []boo
 			}
 		}
 	}
-	high := threshold
-	if high <= 0 {
-		high = 80
-	}
-	low := high * 0.5
 	mask, queue := make([]bool, w*h), make([]int, 0)
 	for i, v := range nms {
 		if v >= high {
