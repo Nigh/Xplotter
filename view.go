@@ -137,7 +137,7 @@ type appState struct {
 	finalPreview                                                          *ui.Signal[bool]
 	imageX, imageY, imageScale                                            *ui.Signal[float64]
 	vectorTolerance                                                       *ui.Signal[float64]
-	penWidth, minStroke                                                   *ui.Signal[float64]
+	arcTolerance, penWidth, minStroke                                     *ui.Signal[float64]
 	hatchSpacing, hatchAngle, edgeThreshold                               *ui.Signal[float64]
 	whiteThreshold, contourLevels, flowSpacing                            *ui.Signal[float64]
 	penDownZ, penUpZ                                                      *ui.Signal[float64]
@@ -489,7 +489,8 @@ func newAppState(ctx *ui.Context) *appState {
 		finalPreview:    ui.NewSignal(false),
 		vectorTolerance: ui.NewSignal(settings.VectorTolerance),
 		imageX:          ui.NewSignal(0.0), imageY: ui.NewSignal(0.0), imageScale: ui.NewSignal(100.0),
-		penWidth: ui.NewSignal(settings.PenWidth), minStroke: ui.NewSignal(settings.MinStroke),
+		arcTolerance: ui.NewSignal(settings.ArcTolerance),
+		penWidth:     ui.NewSignal(settings.PenWidth), minStroke: ui.NewSignal(settings.MinStroke),
 		hatchSpacing: ui.NewSignal(settings.HatchSpacing), hatchAngle: ui.NewSignal(settings.HatchAngle), edgeThreshold: ui.NewSignal(settings.EdgeThreshold),
 		whiteThreshold: ui.NewSignal(settings.WhiteThreshold), contourLevels: ui.NewSignal(settings.ContourLevels), flowSpacing: ui.NewSignal(settings.FlowSpacing),
 		penDownZ: ui.NewSignal(settings.PenDownZ), penUpZ: ui.NewSignal(settings.PenUpZ),
@@ -523,6 +524,7 @@ func (a *appState) rotatedImageSize() (int, int) {
 func (a *appState) plotConfig() plotConfig {
 	c := defaultPlotConfig()
 	c.PenWidth, c.MinStrokeMM = a.penWidth.Get(), a.minStroke.Get()
+	c.ArcTolerance = a.arcTolerance.Get()
 	c.PenDownZ, c.PenUpZ = a.penDownZ.Get(), a.penUpZ.Get()
 	c.DrawFeed, c.TravelFeed = a.drawFeed.Get(), a.travelFeed.Get()
 	c.CenterAtCurrentXY = !a.zeroSet.Get()
@@ -1237,6 +1239,10 @@ func devicePanel(a *appState) {
 		ui.Checkbox(a.arcFitting, "圆弧拟合（减少 G-code 线段）").Style(checkboxLabelStyle).
 			Disabled(func() bool { return a.busy.Get() || a.sdActive.Get() || a.directActive.Get() }).
 			Tooltip("切换使用预览时缓存的拟合结果；状态栏显示拟合前后线段数，不重新处理图像")
+		labeledSlider("圆弧拟合误差 mm", a.arcTolerance, minArcToleranceMM, maxArcToleranceMM, 0.005,
+			func(v float64) string { return fmt.Sprintf("%.3f mm", v) },
+			"拟合允许的最大径向误差；值越小越精确，值越大压缩线段越多",
+			func() bool { return a.busy.Get() || a.sdActive.Get() || a.directActive.Get() })
 		ui.Checkbox(a.drawBorder, "绘制边框（先画边框，再画内容）").Style(checkboxLabelStyle).
 			Disabled(func() bool { return a.busy.Get() || a.sdActive.Get() })
 		ui.Checkbox(a.outlineFirst, "先绘制轮廓").Style(checkboxLabelStyle).

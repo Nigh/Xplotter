@@ -29,6 +29,7 @@ type appSettings struct {
 	ContourLevels   float64 `json:"contour_levels"`
 	FlowSpacing     float64 `json:"flow_spacing"`
 	VectorTolerance float64 `json:"vector_tolerance"`
+	ArcTolerance    float64 `json:"arc_tolerance_mm"`
 	PenWidth        float64 `json:"pen_width"`
 	MinStroke       float64 `json:"min_stroke"`
 	PenDownZ        float64 `json:"pen_down_z"`
@@ -46,7 +47,8 @@ func defaultAppSettings() appSettings {
 		Denoise: pre.Denoise, Sharpen: pre.Sharpen, RotateSteps: pre.RotateSteps,
 		VectorTolerance: .08, PenWidth: .35, MinStroke: defaultMinStrokeMM,
 		HatchSpacing: .8, HatchAngle: 45, EdgeThreshold: 80, WhiteThreshold: 242,
-		ContourLevels: 5, FlowSpacing: .9, PenUpZ: 4, DrawFeed: 1200, TravelFeed: 3000,
+		ContourLevels: 5, FlowSpacing: .9, ArcTolerance: defaultArcToleranceMM,
+		PenUpZ: 4, DrawFeed: 1200, TravelFeed: 3000,
 	}
 }
 
@@ -65,6 +67,7 @@ func (s appSettings) validate() error {
 		!inSettingsRange(s.HatchAngle, -90, 90) || !inSettingsRange(s.EdgeThreshold, 10, 240) ||
 		!inSettingsRange(s.WhiteThreshold, 140, 255) || !inSettingsRange(s.ContourLevels, 2, 10) ||
 		!inSettingsRange(s.FlowSpacing, .4, 3) || !inSettingsRange(s.VectorTolerance, 0, .5) ||
+		!inSettingsRange(s.ArcTolerance, minArcToleranceMM, maxArcToleranceMM) ||
 		!inSettingsRange(s.PenWidth, .1, 2) || !inSettingsRange(s.MinStroke, 0, 5) ||
 		!inSettingsRange(s.PenDownZ, 0, 256) || !inSettingsRange(s.PenUpZ, 0, 256) ||
 		!inSettingsRange(s.DrawFeed, 60, maxDrawFeed) || !inSettingsRange(s.TravelFeed, 60, maxTravelFeed) {
@@ -86,7 +89,8 @@ func (a *appState) settingsSnapshot() appSettings {
 		HatchSpacing: a.hatchSpacing.Get(), HatchAngle: a.hatchAngle.Get(),
 		EdgeThreshold: a.edgeThreshold.Get(), WhiteThreshold: a.whiteThreshold.Get(),
 		ContourLevels: a.contourLevels.Get(), FlowSpacing: a.flowSpacing.Get(),
-		VectorTolerance: a.vectorTolerance.Get(), PenWidth: a.penWidth.Get(), MinStroke: a.minStroke.Get(),
+		VectorTolerance: a.vectorTolerance.Get(), ArcTolerance: a.arcTolerance.Get(),
+		PenWidth: a.penWidth.Get(), MinStroke: a.minStroke.Get(),
 		PenDownZ: a.penDownZ.Get(), PenUpZ: a.penUpZ.Get(),
 		DrawFeed: a.drawFeed.Get(), TravelFeed: a.travelFeed.Get(),
 		DrawBorder: a.drawBorder.Get(), OutlineFirst: a.outlineFirst.Get(),

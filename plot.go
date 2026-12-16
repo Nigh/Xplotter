@@ -27,6 +27,12 @@ type fittedArc struct {
 	sweep                float64
 }
 
+const (
+	defaultArcToleranceMM = 0.045
+	minArcToleranceMM     = 0.005
+	maxArcToleranceMM     = 0.5
+)
+
 type traceMode string
 
 const (
@@ -67,6 +73,7 @@ type plotConfig struct {
 	ImageWidth, ImageHeight     float64
 	ImageScale                  float64
 	Margin, PenWidth            float64
+	ArcTolerance                float64
 	MinStrokeMM                 float64
 	PenDownZ, PenUpZ, CurrentZ  float64
 	DrawFeed, TravelFeed, ZFeed float64
@@ -78,8 +85,9 @@ func defaultPlotConfig() plotConfig {
 	return plotConfig{
 		BedSize: 256, CurrentX: 128, CurrentY: 128, PaperWidth: 256, PaperHeight: 256,
 		PaperX: 0, PaperY: 0, ImageX: 0, ImageY: 0, ImageWidth: 256, ImageHeight: 256,
-		ImageScale: 1, Margin: 5, PenWidth: .35, MinStrokeMM: defaultMinStrokeMM,
-		PenDownZ: 0, PenUpZ: 4, CurrentZ: 90, DrawFeed: 1200, TravelFeed: 3000, ZFeed: 1200,
+		ImageScale: 1, Margin: 5, PenWidth: .35, ArcTolerance: defaultArcToleranceMM,
+		MinStrokeMM: defaultMinStrokeMM,
+		PenDownZ:    0, PenUpZ: 4, CurrentZ: 90, DrawFeed: 1200, TravelFeed: 3000, ZFeed: 1200,
 	}
 }
 
@@ -278,7 +286,7 @@ func preparePlotGrouped(ctx context.Context, localPaths [][]point, contourCount 
 	if len(inside) == 0 && len(outContours)+len(outHatches) == 0 {
 		return result, ErrNoPaths
 	}
-	arcPaths, err := fitArcPaths(ctx, inside, cfg.PenWidth/8, bounds, boundsValid)
+	arcPaths, err := fitArcPaths(ctx, inside, cfg.ArcTolerance, bounds, boundsValid)
 	if err != nil {
 		return result, err
 	}
@@ -322,7 +330,7 @@ func newPlotJob(preview plotPreview, approveClipped bool) (plotJob, error) {
 }
 
 func validateConfig(c plotConfig) error {
-	values := []float64{c.BedSize, c.CurrentX, c.CurrentY, c.PaperX, c.PaperY, c.PaperWidth, c.PaperHeight, c.ImageX, c.ImageY, c.ImageWidth, c.ImageHeight, c.ImageScale, c.Margin, c.PenWidth, c.MinStrokeMM, c.PenDownZ, c.PenUpZ, c.CurrentZ, c.DrawFeed, c.TravelFeed, c.ZFeed}
+	values := []float64{c.BedSize, c.CurrentX, c.CurrentY, c.PaperX, c.PaperY, c.PaperWidth, c.PaperHeight, c.ImageX, c.ImageY, c.ImageWidth, c.ImageHeight, c.ImageScale, c.Margin, c.PenWidth, c.ArcTolerance, c.MinStrokeMM, c.PenDownZ, c.PenUpZ, c.CurrentZ, c.DrawFeed, c.TravelFeed, c.ZFeed}
 	for _, v := range values {
 		if !finite(v) {
 			return fmt.Errorf("plot settings must be finite")
@@ -330,6 +338,9 @@ func validateConfig(c plotConfig) error {
 	}
 	if c.BedSize <= 0 || c.CurrentX < 0 || c.CurrentX > c.BedSize || c.CurrentY < 0 || c.CurrentY > c.BedSize || c.PaperWidth <= 0 || c.PaperHeight <= 0 || c.ImageWidth <= 0 || c.ImageHeight <= 0 || c.ImageScale <= 0 || c.Margin < 0 || c.PenWidth <= 0 || c.MinStrokeMM < 0 {
 		return fmt.Errorf("work area, image, and pen dimensions must be positive")
+	}
+	if c.ArcTolerance < minArcToleranceMM || c.ArcTolerance > maxArcToleranceMM {
+		return fmt.Errorf("arc tolerance must be within %.3f..%.1f mm", minArcToleranceMM, maxArcToleranceMM)
 	}
 	if !validPenHeights(c.PenDownZ, c.PenUpZ, c.BedSize) || c.CurrentZ < 0 || c.CurrentZ > c.BedSize {
 		return fmt.Errorf("Z positions must stay within 0–%.0f mm", c.BedSize)
@@ -384,7 +395,7 @@ func arcPathsForJob(job plotJob, paths [][]point) ([][]fittedArc, error) {
 		return nil, nil
 	}
 	bounds, boundsValid := plotBounds(job.Config)
-	tolerance := job.Config.PenWidth / 8
+	tolerance := job.Config.ArcTolerance
 	if !job.DrawBorder && len(job.ArcPaths) == len(paths) {
 		return job.ArcPaths, nil
 	}

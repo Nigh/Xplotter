@@ -226,6 +226,12 @@ func applyBilateralDenoise(ctx context.Context, r *traceRaster, strength float64
 	invSpace2 := -0.5 / (sigmaSpace * sigmaSpace)
 	invRange2 := -0.5 / (sigmaRange * sigmaRange)
 
+	// ponytail: quantize to 1/32 gray level; use finer bins if image paths drift.
+	rangeWeights := make([]float64, 255*32+1)
+	for i := range rangeWeights {
+		delta := float64(i) / 32
+		rangeWeights[i] = math.Exp(delta * delta * invRange2)
+	}
 	const radius = 2
 	var spatial [5][5]float64
 	for dy := -radius; dy <= radius; dy++ {
@@ -249,8 +255,9 @@ func applyBilateralDenoise(ctx context.Context, r *traceRaster, strength float64
 				for dx := -radius; dx <= radius; dx++ {
 					xx := min(w-1, max(0, x+dx))
 					ni := yy*w + xx
-					dl := srcLum[ni] - cLum
-					wt := spatial[dy+radius][dx+radius] * math.Exp(dl*dl*invRange2)
+					dl := math.Abs(srcLum[ni]-cLum) * 32
+					weightIndex := int(dl + 0.5)
+					wt := spatial[dy+radius][dx+radius] * rangeWeights[weightIndex]
 					p := srcPix[ni]
 					sumR += float64(p.r) * wt
 					sumG += float64(p.g) * wt
