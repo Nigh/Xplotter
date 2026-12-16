@@ -1,0 +1,112 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/egoist/mygo/ui"
+)
+
+func TestAppSettingsStoreRoundTrip(t *testing.T) {
+	want := defaultAppSettings()
+	want.Mode = traceModeOptions[1].Label
+	want.RotateSteps = 2
+	want.Brightness = -24
+	want.Contrast = 1.4
+	want.Denoise = 1.25
+	want.PenDownZ = 90
+	want.PenUpZ = 94
+	want.OutlineFirst = true
+
+	path := filepath.Join(t.TempDir(), "Xplotter", "settings.json")
+	if err := writeAppSettingsFile(path, want); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readAppSettingsFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("loaded settings = %+v, want %+v", got, want)
+	}
+}
+
+func TestAppSettingsCapsLegacyFeedValues(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	if err := os.WriteFile(path, []byte(`{"draw_feed":8000,"travel_feed":12000}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readAppSettingsFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DrawFeed != maxDrawFeed || got.TravelFeed != maxTravelFeed {
+		t.Fatalf("legacy feed values = %v/%v, want %v/%v", got.DrawFeed, got.TravelFeed, maxDrawFeed, maxTravelFeed)
+	}
+}
+
+func TestAppSettingsMissingFileUsesDefaultsAndRejectsInvalidValues(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	got, err := readAppSettingsFile(path)
+	if err != nil || got != defaultAppSettings() {
+		t.Fatalf("missing settings = %+v, %v", got, err)
+	}
+	if err := os.WriteFile(path, []byte(`{"brightness":101}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readAppSettingsFile(path); err == nil {
+		t.Fatal("invalid saved settings were accepted")
+	}
+}
+
+func TestAppSettingsRejectsFeedValuesAboveLimits(t *testing.T) {
+	settings := defaultAppSettings()
+	settings.DrawFeed = maxDrawFeed + 1
+	if err := settings.validate(); err == nil {
+		t.Fatal("drawing feed above 5000 mm/min accepted")
+	}
+	settings = defaultAppSettings()
+	settings.TravelFeed = maxTravelFeed + 1
+	if err := settings.validate(); err == nil {
+		t.Fatal("travel feed above 10000 mm/min accepted")
+	}
+}
+
+func TestAppSettingsRestoreIntoSignals(t *testing.T) {
+	configDir := t.TempDir()
+	t.Setenv("APPDATA", configDir)
+	t.Setenv("XDG_CONFIG_HOME", configDir)
+	want := defaultAppSettings()
+	want.Mode = traceModeOptions[1].Label
+	want.Brightness = -30
+	want.Denoise = 2
+	want.PenDownZ = 89.5
+	want.PenUpZ = 94.5
+	path, err := userAppFilePath("settings.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAppSettingsFile(path, want); err != nil {
+		t.Fatal(err)
+	}
+
+	var state *appState
+	tt := ui.NewTester(func() {
+		state = newAppState(ui.Current())
+		ui.Text("settings restored")
+	}, 320, 100)
+	t.Cleanup(func() {
+		tt.Close()
+		if state != nil {
+			state.closeLife()
+		}
+	})
+	tt.Frame()
+	if state.mode.Peek() != want.Mode || state.brightness.Peek() != want.Brightness ||
+		state.denoise.Peek() != want.Denoise || state.penDownZ.Peek() != want.PenDownZ ||
+		state.penUpZ.Peek() != want.PenUpZ {
+		t.Fatalf("restored values: mode=%q brightness=%v denoise=%v pen-down=%v pen-up=%v",
+			state.mode.Peek(), state.brightness.Peek(), state.denoise.Peek(), state.penDownZ.Peek(), state.penUpZ.Peek())
+	}
+}

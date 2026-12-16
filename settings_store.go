@@ -1,0 +1,159 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+)
+
+const maxAppSettingsSize = 16 * 1024
+
+type appSettings struct {
+	Mode            string  `json:"mode"`
+	RotateSteps     int     `json:"rotate_steps"`
+	Brightness      float64 `json:"brightness"`
+	Contrast        float64 `json:"contrast"`
+	Gamma           float64 `json:"gamma"`
+	Denoise         float64 `json:"denoise"`
+	Sharpen         float64 `json:"sharpen"`
+	Invert          bool    `json:"invert"`
+	Hatch           bool    `json:"hatch"`
+	CrossHatch      bool    `json:"cross_hatch"`
+	HatchSpacing    float64 `json:"hatch_spacing"`
+	HatchAngle      float64 `json:"hatch_angle"`
+	EdgeThreshold   float64 `json:"edge_threshold"`
+	WhiteThreshold  float64 `json:"white_threshold"`
+	ContourLevels   float64 `json:"contour_levels"`
+	FlowSpacing     float64 `json:"flow_spacing"`
+	VectorTolerance float64 `json:"vector_tolerance"`
+	PenWidth        float64 `json:"pen_width"`
+	MinStroke       float64 `json:"min_stroke"`
+	PenDownZ        float64 `json:"pen_down_z"`
+	PenUpZ          float64 `json:"pen_up_z"`
+	DrawFeed        float64 `json:"draw_feed"`
+	TravelFeed      float64 `json:"travel_feed"`
+	DrawBorder      bool    `json:"draw_border"`
+	OutlineFirst    bool    `json:"outline_first"`
+}
+
+func defaultAppSettings() appSettings {
+	pre := defaultPreprocessOptions()
+	return appSettings{
+		Mode: traceModeOptions[0].Label, Contrast: pre.Contrast, Gamma: pre.Gamma,
+		Denoise: pre.Denoise, Sharpen: pre.Sharpen, RotateSteps: pre.RotateSteps,
+		VectorTolerance: .08, PenWidth: .35, MinStroke: defaultMinStrokeMM,
+		HatchSpacing: .8, HatchAngle: 45, EdgeThreshold: 80, WhiteThreshold: 242,
+		ContourLevels: 5, FlowSpacing: .9, PenUpZ: 4, DrawFeed: 1200, TravelFeed: 3000,
+	}
+}
+
+func (s appSettings) validate() error {
+	modeOK := false
+	for _, option := range traceModeOptions {
+		if s.Mode == option.Label {
+			modeOK = true
+			break
+		}
+	}
+	if !modeOK || s.RotateSteps < 0 || s.RotateSteps > 3 ||
+		!inSettingsRange(s.Brightness, -100, 100) || !inSettingsRange(s.Contrast, .3, 3) ||
+		!inSettingsRange(s.Gamma, .3, 3) || !inSettingsRange(s.Denoise, 0, 3) ||
+		!inSettingsRange(s.Sharpen, 0, 2) || !inSettingsRange(s.HatchSpacing, .2, 4) ||
+		!inSettingsRange(s.HatchAngle, -90, 90) || !inSettingsRange(s.EdgeThreshold, 10, 240) ||
+		!inSettingsRange(s.WhiteThreshold, 140, 255) || !inSettingsRange(s.ContourLevels, 2, 10) ||
+		!inSettingsRange(s.FlowSpacing, .4, 3) || !inSettingsRange(s.VectorTolerance, 0, .5) ||
+		!inSettingsRange(s.PenWidth, .1, 2) || !inSettingsRange(s.MinStroke, 0, 5) ||
+		!inSettingsRange(s.PenDownZ, 0, 256) || !inSettingsRange(s.PenUpZ, 0, 256) ||
+		!inSettingsRange(s.DrawFeed, 60, maxDrawFeed) || !inSettingsRange(s.TravelFeed, 60, maxTravelFeed) {
+		return errors.New("saved app settings contain invalid values")
+	}
+	return nil
+}
+
+func inSettingsRange(v, min, max float64) bool {
+	return finite(v) && v >= min && v <= max
+}
+
+func (a *appState) settingsSnapshot() appSettings {
+	return appSettings{
+		Mode: a.mode.Get(), RotateSteps: a.rotateSteps.Get(),
+		Brightness: a.brightness.Get(), Contrast: a.contrast.Get(), Gamma: a.gamma.Get(),
+		Denoise: a.denoise.Get(), Sharpen: a.sharpen.Get(), Invert: a.invert.Get(),
+		Hatch: a.hatch.Get(), CrossHatch: a.crossHatch.Get(),
+		HatchSpacing: a.hatchSpacing.Get(), HatchAngle: a.hatchAngle.Get(),
+		EdgeThreshold: a.edgeThreshold.Get(), WhiteThreshold: a.whiteThreshold.Get(),
+		ContourLevels: a.contourLevels.Get(), FlowSpacing: a.flowSpacing.Get(),
+		VectorTolerance: a.vectorTolerance.Get(), PenWidth: a.penWidth.Get(), MinStroke: a.minStroke.Get(),
+		PenDownZ: a.penDownZ.Get(), PenUpZ: a.penUpZ.Get(),
+		DrawFeed: a.drawFeed.Get(), TravelFeed: a.travelFeed.Get(),
+		DrawBorder: a.drawBorder.Get(), OutlineFirst: a.outlineFirst.Get(),
+	}
+}
+
+func loadAppSettings() (appSettings, error) {
+	path, err := userAppFilePath("settings.json")
+	if err != nil {
+		return defaultAppSettings(), err
+	}
+	return readAppSettingsFile(path)
+}
+
+func saveAppSettings(settings appSettings) error {
+	path, err := userAppFilePath("settings.json")
+	if err != nil {
+		return err
+	}
+	return writeAppSettingsFile(path, settings)
+}
+
+func readAppSettingsFile(path string) (appSettings, error) {
+	settings := defaultAppSettings()
+	file, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return settings, nil
+	}
+	if err != nil {
+		return settings, fmt.Errorf("open app settings: %w", err)
+	}
+	defer file.Close()
+
+	data, err := io.ReadAll(io.LimitReader(file, maxAppSettingsSize+1))
+	if err != nil {
+		return settings, fmt.Errorf("read app settings: %w", err)
+	}
+	if len(data) > maxAppSettingsSize {
+		return settings, errors.New("app settings exceed size limit")
+	}
+	if err := json.Unmarshal(data, &settings); err != nil {
+		return settings, fmt.Errorf("decode app settings: %w", err)
+	}
+	settings.DrawFeed = min(settings.DrawFeed, maxDrawFeed)
+	settings.TravelFeed = min(settings.TravelFeed, maxTravelFeed)
+	if err := settings.validate(); err != nil {
+		return defaultAppSettings(), err
+	}
+	return settings, nil
+}
+
+func writeAppSettingsFile(path string, settings appSettings) error {
+	if err := settings.validate(); err != nil {
+		return err
+	}
+	data, err := json.Marshal(settings)
+	if err != nil {
+		return fmt.Errorf("encode app settings: %w", err)
+	}
+	if len(data) > maxAppSettingsSize {
+		return errors.New("app settings exceed size limit")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("create app settings directory: %w", err)
+	}
+	if err := writeFileAtomic(path, data); err != nil {
+		return fmt.Errorf("save app settings: %w", err)
+	}
+	return nil
+}

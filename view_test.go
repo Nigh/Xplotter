@@ -1,0 +1,553 @@
+package main
+
+import (
+	"crypto/tls"
+	"image"
+	"math"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+)
+
+func TestWriteFileAtomicReplacesExistingContent(t *testing.T) {
+	dir := t.TempDir()
+	existing := filepath.Join(dir, "existing.gcode")
+	if err := os.WriteFile(existing, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileAtomic(existing, []byte("replacement")); err != nil {
+		t.Fatalf("atomic overwrite failed: %v", err)
+	}
+	got, err := os.ReadFile(existing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "replacement" {
+		t.Fatalf("existing file = %q, want replacement", got)
+	}
+	created := filepath.Join(dir, "new.gcode")
+	if err := writeFileAtomic(created, []byte("plot")); err != nil {
+		t.Fatal(err)
+	}
+	got, err = os.ReadFile(created)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "plot" {
+		t.Fatalf("new file = %q", got)
+	}
+}
+
+func TestNativeViewKeepsMotionDisabledWithoutPrinter(t *testing.T) {
+	configDir := t.TempDir()
+	t.Setenv("APPDATA", configDir)
+	t.Setenv("XDG_CONFIG_HOME", configDir)
+	tt := ui.NewTester(view, 1420, 900)
+	t.Cleanup(tt.Close)
+	if !tt.HasText("XPLOTTER") || !tt.HasText("图像前处理（亮度 / 对比度 / 降噪）") {
+		t.Fatalf("native plotter view missing key controls: %v", tt.Texts())
+	}
+	tt.Resize(1120, 720)
+	tt.SetScale(1.25)
+	if !tt.HasText("XPLOTTER") || !tt.HasText("落笔 Z 高度 mm") || !tt.HasText("抬笔 Z 高度 mm") || !tt.HasText("绘制边框（先画边框，再画内容）") {
+		t.Fatalf("native view lost controls after resize and scale: %v", tt.Texts())
+	}
+	importButton, ok := tt.AccessByRole(ui.RoleButton, "导入图片")
+	if !ok || importButton.Disabled {
+		t.Fatalf("image import must stay available offline: %+v", importButton)
+	}
+	for _, required := range []string{"亮度", "对比度", "Gamma（中间调）", "保边降噪", "最小落笔长度 mm", "最密排线间距 mm", "纯白留白阈值", "未就绪：请先连接打印机"} {
+		if !tt.HasText(required) {
+			t.Errorf("missing expected control/explanation %q", required)
+		}
+	}
+	for _, unwanted := range []string{"回执不是运动完成反馈", "指令位置，非实测", "局域网中间人", "读取 MQTT / FTPS 证书指纹", "纸张定位"} {
+		if tt.HasText(unwanted) {
+			t.Errorf("unwanted defensive or removed text remains: %q", unwanted)
+		}
+	}
+	if connect, ok := tt.AccessByRole(ui.RoleButton, "连接"); !ok || connect.Disabled {
+		t.Fatalf("direct connection must stay enabled: %+v", connect)
+	}
+	for _, name := range []string{"走边框对位", "直接绘制", "上传 SD 卡并绘制", "归零并移至中心", "确认已归零（不移动）", "Z− 靠近纸面", "将当前 Z 设为抬笔高度", "将当前 Z 设为落笔高度"} {
+		button, ok := tt.AccessByRole(ui.RoleButton, name)
+		if !ok || !button.Disabled {
+			t.Errorf("%q button available without connection or calibration: %+v", name, button)
+		}
+	}
+	if writes := tt.OwnedWrites(); len(writes) > 0 {
+		t.Errorf("reactive computations wrote signals: %v", writes)
+	}
+}
+
+func TestDrawingAcceptsAbsolutePenCalibration(t *testing.T) {
+	printer := newPrinterClient(nil)
+	printer.snapshot = printerSnapshot{Connected: true, State: "FINISH", StateAt: time.Now()}
+	state := &appState{
+		printer: printer, deviceState: ui.NewSignal("FINISH"),
+		connected: ui.NewSignal(true), homed: ui.NewSignal(true), zeroSet: ui.NewSignal(false),
+		surfaceReady: ui.NewSignal(true), penDownZ: ui.NewSignal(90.0), penUpZ: ui.NewSignal(94.0),
+		penHeightsConfirmed: ui.NewSignal(true),
+	}
+	if state.drawingConfiguredReason() != "" {
+		t.Fatal("valid absolute pen-down/up Z calibration blocked drawing")
+	}
+	state.penUpZ.Set(89)
+	if state.drawingConfiguredReason() == "" {
+		t.Fatal("pen-up Z below pen-down Z allowed drawing")
+	}
+	state.penDownZ.Set(91)
+	state.penUpZ.Set(95)
+	if got := state.drawingConfiguredReason(); got != "自动归位 Z90 低于落笔高度" {
+		t.Fatalf("unsafe Z90 return blocker = %q", got)
+	}
+}
+
+func TestConfirmHomeWithoutAwaitingHomeCommand(t *testing.T) {
+	state := &appState{
+		connected: ui.NewSignal(true), homed: ui.NewSignal(false), busy: ui.NewSignal(false), sdActive: ui.NewSignal(false),
+		machineX: ui.NewSignal(0.0), machineY: ui.NewSignal(0.0), machineZ: ui.NewSignal(0.0),
+		zeroSet: ui.NewSignal(false), awaitingHome: ui.NewSignal(false), status: ui.NewSignal(""),
+	}
+	state.confirmHome()
+	if !state.homed.Peek() || state.awaitingHome.Peek() ||
+		state.machineX.Peek() != 128 || state.machineY.Peek() != 128 || state.machineZ.Peek() != 90 {
+		t.Fatalf("manual home confirmation state: homed=%v awaiting=%v XYZ=(%v,%v,%v)",
+			state.homed.Peek(), state.awaitingHome.Peek(), state.machineX.Peek(), state.machineY.Peek(), state.machineZ.Peek())
+	}
+
+	blocked := &appState{
+		connected: ui.NewSignal(true), homed: ui.NewSignal(false), busy: ui.NewSignal(true), sdActive: ui.NewSignal(false),
+		machineX: ui.NewSignal(0.0), machineY: ui.NewSignal(0.0), machineZ: ui.NewSignal(0.0),
+		zeroSet: ui.NewSignal(false), awaitingHome: ui.NewSignal(false), status: ui.NewSignal(""),
+	}
+	blocked.confirmHome()
+	if blocked.homed.Peek() || blocked.machineX.Peek() != 0 {
+		t.Fatal("manual confirmation moved machine state while operation busy")
+	}
+}
+
+func TestManualHomeConfirmationAvailableAfterRestart(t *testing.T) {
+	configDir := t.TempDir()
+	t.Setenv("APPDATA", configDir)
+	t.Setenv("XDG_CONFIG_HOME", configDir)
+	var state *appState
+	tt := ui.NewTester(func() {
+		state = newAppState(ui.Current())
+		state.printer = newPrinterClient(nil)
+		state.printer.snapshot = printerSnapshot{Connected: true}
+		state.connected.Set(true)
+		devicePanel(state)
+	}, 500, 1400)
+	t.Cleanup(func() {
+		tt.Close()
+		if state != nil {
+			state.closeLife()
+		}
+	})
+	tt.Frame()
+
+	for _, label := range []string{"落笔和抬笔高度已确认", "绘制边框（先画边框，再画内容）", "先绘制轮廓"} {
+		if _, ok := tt.AccessByRole(ui.RoleCheckBox, label); !ok {
+			t.Errorf("device drawing checkbox %q missing", label)
+		}
+	}
+	trial, trialOK := tt.AccessByRole(ui.RoleButton, "试落笔")
+	confirmation, confirmOK := tt.AccessByRole(ui.RoleCheckBox, "落笔和抬笔高度已确认")
+	title, titleOK := tt.AccessByRole(ui.RoleText, "开始绘制")
+	border, borderOK := tt.AccessByRole(ui.RoleCheckBox, "绘制边框（先画边框，再画内容）")
+	outlineFirst, outlineOK := tt.AccessByRole(ui.RoleCheckBox, "先绘制轮廓")
+	if !trialOK || !confirmOK || confirmation.Bounds.Y <= trial.Bounds.Y ||
+		!titleOK || !borderOK || border.Bounds.Y <= title.Bounds.Y ||
+		!outlineOK || outlineFirst.Bounds.Y <= border.Bounds.Y {
+		t.Fatalf("drawing controls are out of order: trial=%+v confirmed=%+v title=%+v border=%+v outline=%+v",
+			trial.Bounds, confirmation.Bounds, title.Bounds, border.Bounds, outlineFirst.Bounds)
+	}
+	button, ok := tt.AccessByRole(ui.RoleButton, "确认已归零（不移动）")
+	if !ok || button.Disabled {
+		t.Fatalf("manual home confirmation unavailable: %+v", button)
+	}
+	state.confirmHome()
+	if !state.homed.Peek() || state.machineX.Peek() != 128 || state.machineZ.Peek() != 90 {
+		t.Fatalf("manual home confirmation did not restore known center: %+v", state)
+	}
+}
+
+func TestMotionSettingsShowSpeedLimitsAndHelp(t *testing.T) {
+	configDir := t.TempDir()
+	t.Setenv("APPDATA", configDir)
+	t.Setenv("XDG_CONFIG_HOME", configDir)
+	var state *appState
+	tt := ui.NewTester(func() {
+		state = newAppState(ui.Current())
+		state.openPreprocess.Set(false)
+		state.openStyle.Set(false)
+		state.openVector.Set(false)
+		settingsPanel(state)
+	}, 800, 800)
+	t.Cleanup(func() {
+		tt.Close()
+		if state != nil {
+			state.closeLife()
+		}
+	})
+	tt.Frame()
+
+	draw, drawOK := tt.AccessByRole(ui.RoleTextField, "绘制速度 mm/min")
+	travel, travelOK := tt.AccessByRole(ui.RoleTextField, "空移速度 mm/min")
+	help, helpOK := tt.AccessByRole(ui.RoleText, "绘制速度控制落笔路径；空移速度控制抬笔移动。速度过高可能导致笔尖跳动或线条偏移。")
+	if !drawOK || draw.Max != maxDrawFeed || !travelOK || travel.Max != maxTravelFeed ||
+		!helpOK || help.Bounds.H <= 0 {
+		t.Fatalf("speed controls/help missing or clipped: draw=%+v travel=%+v help=%+v", draw, travel, help)
+	}
+}
+
+func TestSDUploadStatus(t *testing.T) {
+	state := &appState{
+		outlineActive: ui.NewSignal(false), busy: ui.NewSignal(true), sdActive: ui.NewSignal(false),
+		status: ui.NewSignal("正在上传到 SD 卡…"), deviceState: ui.NewSignal("RUNNING"),
+	}
+	tt := ui.NewTester(func() { ui.Text(state.drawingStatus) }, 360, 100)
+	t.Cleanup(tt.Close)
+	if !tt.HasText("正在上传到 SD 卡…") {
+		t.Fatal(tt.Texts())
+	}
+	state.sdActive.Set(true)
+	state.busy.Set(false)
+	tt.Frame()
+	if !tt.HasText("SD 卡任务：RUNNING") {
+		t.Fatal(tt.Texts())
+	}
+}
+
+func TestSDButtonTracksCalibration(t *testing.T) {
+	printer := newPrinterClient(nil)
+	printer.snapshot = printerSnapshot{Connected: true, State: "IDLE", StateAt: time.Now()}
+	state := &appState{
+		printer: printer, previewBusy: ui.NewSignal(false), busy: ui.NewSignal(false), sdActive: ui.NewSignal(false),
+		preview:   ui.NewSignalFunc(plotPreview{}, func(plotPreview, plotPreview) bool { return false }),
+		connected: ui.NewSignal(false), homed: ui.NewSignal(false), zeroSet: ui.NewSignal(false),
+		surfaceReady: ui.NewSignal(false), penDownZ: ui.NewSignal(90.0), penUpZ: ui.NewSignal(94.0),
+		penHeightsConfirmed: ui.NewSignal(false),
+	}
+	tt := ui.NewTester(func() {
+		ui.Button("上传 SD 卡并绘制").Disabled(func() bool { return state.drawingUnavailableReason() != "" })
+	}, 300, 100)
+	t.Cleanup(tt.Close)
+	tt.Frame()
+	button, ok := tt.AccessByRole(ui.RoleButton, "上传 SD 卡并绘制")
+	if !ok || !button.Disabled {
+		t.Fatalf("draw button enabled before calibration: %+v", button)
+	}
+
+	printer.snapshot.StateAt = time.Now().Add(-time.Minute)
+	state.connected.Set(true)
+	state.homed.Set(true)
+	state.surfaceReady.Set(true)
+	state.penHeightsConfirmed.Set(true)
+	tt.Frame()
+	button, ok = tt.AccessByRole(ui.RoleButton, "上传 SD 卡并绘制")
+	if !ok || button.Disabled {
+		t.Fatalf("draw button stayed disabled after calibration: %+v", button)
+	}
+
+	state.sdActive.Set(true)
+	tt.Frame()
+	button, ok = tt.AccessByRole(ui.RoleButton, "上传 SD 卡并绘制")
+	if !ok || !button.Disabled {
+		t.Fatalf("draw button stayed enabled during motion: %+v", button)
+	}
+}
+
+func TestDrawingBlockerAllowsFreshStateCheck(t *testing.T) {
+	printer := newPrinterClient(nil)
+	printer.snapshot = printerSnapshot{Connected: true, State: "RUNNING", StateAt: time.Now().Add(-time.Hour)}
+	state := &appState{
+		printer:   printer,
+		connected: ui.NewSignal(true), homed: ui.NewSignal(true), zeroSet: ui.NewSignal(true),
+		surfaceReady: ui.NewSignal(true), penDownZ: ui.NewSignal(90.0), penUpZ: ui.NewSignal(94.0),
+		penHeightsConfirmed: ui.NewSignal(true),
+		previewBusy:         ui.NewSignal(false), busy: ui.NewSignal(false), sdActive: ui.NewSignal(false),
+		preview:      ui.NewSignalFunc(plotPreview{}, func(plotPreview, plotPreview) bool { return false }),
+		clipApproved: ui.NewSignal(false),
+	}
+	if reason := state.drawingUnavailableReason(); reason != "" {
+		t.Fatalf("stale printer state blocked a fresh motion check: %q", reason)
+	}
+	state.preview.Set(plotPreview{OutSegments: 1})
+	if reason := state.drawingUnavailableReason(); reason != "存在越界路径，请先勾选允许裁切" {
+		t.Fatalf("clipped preview blocker = %q", reason)
+	}
+	state.clipApproved.Set(true)
+	if reason := state.drawingUnavailableReason(); reason != "" {
+		t.Fatalf("confirmed clipped preview remained blocked: %q", reason)
+	}
+}
+
+func TestAppendDashedLineBreaksAtGaps(t *testing.T) {
+	points := appendDashedLine(nil, [2]float32{0, 0}, [2]float32{12, 0})
+	if len(points) != 6 || points[0] != [2]float32{0, 0} || points[1] != [2]float32{4, 0} || points[3] != [2]float32{8, 0} || points[4] != [2]float32{12, 0} {
+		t.Fatalf("dashed line points = %v", points)
+	}
+	for _, i := range []int{2, 5} {
+		if !math.IsNaN(float64(points[i][0])) || !math.IsNaN(float64(points[i][1])) {
+			t.Errorf("separator %d = %v, want NaN", i, points[i])
+		}
+	}
+}
+
+func TestDrawPlotPreviewRendersPolyline(t *testing.T) {
+	state := &appState{
+		image:  ui.NewSignalFunc[image.Image](image.NewRGBA(image.Rect(0, 0, 20, 10)), func(a, b image.Image) bool { return a == b }),
+		imageX: ui.NewSignal(80.0), imageY: ui.NewSignal(80.0), imageScale: ui.NewSignal(40.0),
+		outlineFirst: ui.NewSignal(false),
+		penWidth:     ui.NewSignal(.35), minStroke: ui.NewSignal(0.5), penDownZ: ui.NewSignal(0.0), penUpZ: ui.NewSignal(4.0),
+		drawFeed: ui.NewSignal(1200.0), travelFeed: ui.NewSignal(3000.0), homed: ui.NewSignal(false), zeroSet: ui.NewSignal(false),
+		rotateSteps: ui.NewSignal(0),
+		preview: ui.NewSignalFunc(plotPreview{
+			Paths: [][]point{{{100, 100}, {150, 100}}}, ContourPaths: [][]point{{{100, 100}, {150, 100}}},
+		}, func(plotPreview, plotPreview) bool { return false }),
+	}
+	tt := ui.NewTester(func() {
+		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Draw(func(p *ui.Painter, r ui.Rect) {
+			drawPlotPreview(state, p, r)
+		})
+	}, 256, 256)
+	t.Cleanup(tt.Close)
+
+	tt.Frame()
+	img := tt.Image()
+	darkPixels := 0
+	for y := 0; y < img.Bounds().Dy(); y++ {
+		for x := 0; x < img.Bounds().Dx(); x++ {
+			r, g, b, _ := img.At(x, y).RGBA()
+			if r < 25000 && g < 30000 && b < 34000 {
+				darkPixels++
+			}
+		}
+	}
+	if darkPixels < 10 {
+		t.Fatalf("preview rendered only %d dark pixels", darkPixels)
+	}
+}
+
+func TestFinalPreviewHidesTravelAndClippedPaths(t *testing.T) {
+	state := &appState{
+		image:  ui.NewSignalFunc[image.Image](image.NewRGBA(image.Rect(0, 0, 20, 10)), func(a, b image.Image) bool { return a == b }),
+		imageX: ui.NewSignal(80.0), imageY: ui.NewSignal(80.0), imageScale: ui.NewSignal(40.0),
+		outlineFirst: ui.NewSignal(false),
+		penWidth:     ui.NewSignal(.35), minStroke: ui.NewSignal(.5), penDownZ: ui.NewSignal(0.0), penUpZ: ui.NewSignal(4.0),
+		drawFeed: ui.NewSignal(1200.0), travelFeed: ui.NewSignal(3000.0), homed: ui.NewSignal(false), zeroSet: ui.NewSignal(false),
+		rotateSteps: ui.NewSignal(0), showUnderlay: ui.NewSignal(true),
+		showContours: ui.NewSignal(true), showHatches: ui.NewSignal(false),
+		showTravel: ui.NewSignal(true), finalPreview: ui.NewSignal(true),
+		preview: ui.NewSignalFunc(plotPreview{}, func(plotPreview, plotPreview) bool { return false }),
+	}
+	state.preview.Set(plotPreview{
+		Paths:               [][]point{{{80, 100}, {100, 100}}, {{160, 100}, {180, 100}}},
+		ContourPaths:        [][]point{{{80, 100}, {100, 100}}},
+		HatchPaths:          [][]point{{{160, 100}, {180, 100}}},
+		OutOfBoundsContours: [][]point{{{80, 160}, {180, 160}}},
+		Config:              state.plotConfig(),
+	})
+	render := func() *ui.Tester {
+		return ui.NewTester(func() {
+			ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Draw(func(p *ui.Painter, r ui.Rect) {
+				drawPlotPreview(state, p, r)
+			})
+		}, 256, 256)
+	}
+	tt := render()
+	t.Cleanup(func() {
+		if tt != nil {
+			tt.Close()
+		}
+	})
+	tt.Frame()
+
+	img := tt.Image()
+	redPixels := 0
+	for y := range img.Bounds().Dy() {
+		for x := range img.Bounds().Dx() {
+			r, g, b, _ := img.At(x, y).RGBA()
+			if r > 30000 && r > g*2 && r > b*2 {
+				redPixels++
+			}
+		}
+	}
+	if redPixels != 0 {
+		t.Fatalf("final preview shows %d clipped red pixels", redPixels)
+	}
+	bed := layoutPreviewBed(ui.Rect{W: 256, H: 256}, 256)
+	lineY := int(bed.y + (bed.size-100)*bed.scale)
+	contourX, hatchX := int(bed.x+90*bed.scale), int(bed.x+170*bed.scale)
+	isDark := func(x, y int) bool {
+		r, g, b, _ := img.At(x, y).RGBA()
+		return r < 25000 && g < 30000 && b < 34000
+	}
+	isPaper := func(x, y int) bool {
+		r, g, b, _ := img.At(x, y).RGBA()
+		return r > 60000 && g > 60000 && b > 60000
+	}
+	if !isDark(contourX, lineY) || !isPaper(hatchX, lineY) {
+		t.Fatal("contour-only preview did not hide hatch paths")
+	}
+	if !isPaper(int(bed.x+130*bed.scale), lineY) {
+		t.Fatal("final preview shows travel path")
+	}
+
+	tt.Close()
+	state.showContours.Set(false)
+	state.showHatches.Set(true)
+	tt = render()
+	tt.Frame()
+	img = tt.Image()
+	if !isPaper(contourX, lineY) || !isDark(hatchX, lineY) {
+		t.Fatal("hatch-only preview did not hide contour paths")
+	}
+}
+
+func TestPreviewZoomClipsToCanvasBounds(t *testing.T) {
+	state := &appState{
+		image:  ui.NewSignalFunc[image.Image](nil, func(a, b image.Image) bool { return a == b }),
+		imageX: ui.NewSignal(0.0), imageY: ui.NewSignal(0.0), imageScale: ui.NewSignal(100.0),
+		outlineFirst: ui.NewSignal(false), penWidth: ui.NewSignal(.35), minStroke: ui.NewSignal(.5),
+		penDownZ: ui.NewSignal(0.0), penUpZ: ui.NewSignal(4.0), drawFeed: ui.NewSignal(1200.0), travelFeed: ui.NewSignal(3000.0),
+		homed: ui.NewSignal(false), zeroSet: ui.NewSignal(false), rotateSteps: ui.NewSignal(0), previewZoom: 8,
+		preview:      ui.NewSignalFunc(plotPreview{}, func(plotPreview, plotPreview) bool { return false }),
+		showUnderlay: ui.NewSignal(true), showContours: ui.NewSignal(true), showHatches: ui.NewSignal(true),
+		showTravel: ui.NewSignal(true), finalPreview: ui.NewSignal(false),
+	}
+	tt := ui.NewTester(func() {
+		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Draw(func(p *ui.Painter, r ui.Rect) {
+			p.Fill(r, s.Hex("#00aa00"), 0)
+			drawPlotPreview(state, p, ui.Rect{X: r.X, Y: r.Y, W: r.W / 2, H: r.H})
+		})
+	}, 256, 256)
+	t.Cleanup(tt.Close)
+	tt.Frame()
+
+	r, g, b, _ := tt.Image().At(200, 128).RGBA()
+	if r > 1000 || g < 40000 || b > 1000 {
+		t.Fatalf("adjacent panel pixel changed to (%d,%d,%d)", r, g, b)
+	}
+}
+
+func TestCanvasDragMovesAndScalesImage(t *testing.T) {
+	bed := previewBedLayout{scale: 1, size: 256}
+	move := imageDragState{
+		mode: imageDragMove, start: ui.Point{X: 50, Y: 50},
+		x: 10, y: 20, scale: 100, previewX: 10, previewY: 20, previewScale: 100,
+	}
+	moved := updateImageDrag(move, ui.Point{X: 60, Y: 55}, bed, 1, .5)
+	if moved.previewX != 20 || moved.previewY != 15 || moved.previewScale != 100 {
+		t.Fatalf("move transform = %+v", moved)
+	}
+
+	resize := imageDragState{mode: imageDragScale, x: 10, y: 20, scale: 100}
+	resized := updateImageDrag(resize, ui.Point{X: 120, Y: 241}, bed, 1, .5)
+	if resized.previewScale != 110 || resized.previewX != 10 || resized.previewY != 15 {
+		t.Fatalf("proportional resize = %+v", resized)
+	}
+}
+
+func TestCanvasCtrlWheelZoomsAtPointer(t *testing.T) {
+	state := &appState{previewZoom: 1}
+	tt := ui.NewTester(func() {
+		state.canvas = ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Ref(&state.canvas).OnScroll(state.handleCanvasScroll)
+	}, 256, 256)
+	t.Cleanup(tt.Close)
+
+	p := ui.Point{X: 128, Y: 128}
+	tt.MoveTo(p)
+	bounds := state.canvas.Bounds()
+	before := state.previewBed(bounds, 256)
+	anchorX, anchorY := float64(bounds.X+p.X), float64(bounds.Y+p.Y)
+	worldX := (anchorX - float64(before.x)) / float64(before.scale)
+	worldY := (anchorY - float64(before.y)) / float64(before.scale)
+
+	tt.HoldModifiers(ui.Ctrl)
+	tt.Scroll(p, 0, -120)
+	if state.previewZoom <= 1 {
+		t.Fatalf("Ctrl+wheel zoom = %v, want > 1", state.previewZoom)
+	}
+	after := state.previewBed(bounds, 256)
+	if got := (anchorX - float64(after.x)) / float64(after.scale); math.Abs(got-worldX) > 1e-5 {
+		t.Fatalf("zoom moved anchored X from %v to %v", worldX, got)
+	}
+	if got := (anchorY - float64(after.y)) / float64(after.scale); math.Abs(got-worldY) > 1e-5 {
+		t.Fatalf("zoom moved anchored Y from %v to %v", worldY, got)
+	}
+
+	tt.HoldModifiers(0)
+	zoom := state.previewZoom
+	tt.Scroll(p, 0, -120)
+	if state.previewZoom != zoom {
+		t.Fatalf("wheel without Ctrl changed zoom to %v", state.previewZoom)
+	}
+	state.resetPreviewZoom()
+	if state.previewZoom != 1 || state.previewPanX != 0 || state.previewPanY != 0 {
+		t.Fatalf("reset view = zoom %v, pan (%v,%v)", state.previewZoom, state.previewPanX, state.previewPanY)
+	}
+}
+
+func TestPreviewVisibilityControlsRender(t *testing.T) {
+	var state *appState
+	tt := ui.NewTester(func() {
+		state = newAppState(ui.Current())
+		previewPanel(state)
+	}, 900, 600)
+	t.Cleanup(func() {
+		tt.Close()
+		state.closeLife()
+	})
+	tt.Frame()
+	for _, label := range []string{"底图对照", "轮廓", "排线", "空驶", "最终效果预览"} {
+		if _, ok := tt.AccessByRole(ui.RoleCheckBox, label); !ok {
+			t.Errorf("preview checkbox %q missing", label)
+		}
+	}
+}
+
+func TestSupportedDropFormatsAndRotateCentering(t *testing.T) {
+	for _, p := range []string{"a.svg", "a.png", "b.JPG", "c.jpeg", "d.gif", "e.webp", "f.bmp"} {
+		if !isSupportedImagePath(p) {
+			t.Errorf("%q should be supported", p)
+		}
+	}
+	if isSupportedImagePath("doc.txt") {
+		t.Error("txt should not be supported")
+	}
+
+	state := &appState{
+		image:       ui.NewSignalFunc[image.Image](image.NewRGBA(image.Rect(0, 0, 200, 100)), func(a, b image.Image) bool { return a == b }),
+		rotateSteps: ui.NewSignal(0),
+		imageX:      ui.NewSignal(50.0),
+		imageY:      ui.NewSignal(50.0),
+		imageScale:  ui.NewSignal(100.0),
+	}
+	state.rotateBy(1)
+	if state.rotateSteps.Peek() != 1 {
+		t.Fatalf("rotateSteps = %d, want 1", state.rotateSteps.Peek())
+	}
+	dw, dh := state.rotatedImageSize()
+	if dw != 100 || dh != 200 {
+		t.Fatalf("rotated size = %dx%d, want 100x200", dw, dh)
+	}
+	// Center before rotation: (50 + 100/2, 50 + 50/2) = (100, 75)
+	// After 90 deg rotation (ratios 0.5 x 1.0, scale 100 -> 50 x 100): X=75, Y=25
+	if math.Abs(state.imageX.Peek()-75) > 1e-6 || math.Abs(state.imageY.Peek()-25) > 1e-6 {
+		t.Fatalf("rotated placement = (%v, %v), want (75, 25)", state.imageX.Peek(), state.imageY.Peek())
+	}
+}
+
+func TestDirectTLSUsesEncryptionWithoutCertificateVerification(t *testing.T) {
+	cfg := unverifiedTLS()
+	if cfg.MinVersion != tls.VersionTLS12 || !cfg.InsecureSkipVerify || cfg.VerifyConnection != nil {
+		t.Fatalf("direct TLS configuration = %+v", cfg)
+	}
+}

@@ -1,0 +1,26 @@
+# Go build artifacts
+/xplotter
+*.exe
+*.test
+*.out
+/dist/
+/build/
+
+# Local credentials and settings
+.env
+.env.*
+!.env.example
+*.local
+last-connection.json
+
+# Generated printer jobs
+*.gcode
+*.3mf
+
+# IDE and OS files
+.idea/
+.vscode/
+.vs/
+.DS_Store
+Thumbs.db
+*.suo
