@@ -155,7 +155,9 @@ type plotPreview struct {
 	Paths               [][]point // ordered printer positions used by drawing and travel preview
 	ArcPaths            [][]fittedArc
 	ContourPaths        [][]point
+	ContourArcPaths     [][]fittedArc
 	HatchPaths          [][]point
+	HatchArcPaths       [][]fittedArc
 	OutOfBoundsContours [][]point
 	OutOfBoundsHatches  [][]point
 	OutSegments         int
@@ -290,6 +292,14 @@ func preparePlotGrouped(ctx context.Context, localPaths [][]point, contourCount 
 	if err != nil {
 		return result, err
 	}
+	contourArcPaths, err := fitArcPaths(ctx, contours, cfg.ArcTolerance, bounds, boundsValid)
+	if err != nil {
+		return result, err
+	}
+	hatchArcPaths, err := fitArcPaths(ctx, hatches, cfg.ArcTolerance, bounds, boundsValid)
+	if err != nil {
+		return result, err
+	}
 	segmentsBefore, err := segmentCount(ctx, inside)
 	if err != nil {
 		return result, err
@@ -308,7 +318,8 @@ func preparePlotGrouped(ctx context.Context, localPaths [][]point, contourCount 
 	}
 	outSegments += hatchSegments
 	result = plotPreview{
-		Paths: inside, ArcPaths: arcPaths, ContourPaths: contours, HatchPaths: hatches,
+		Paths: inside, ArcPaths: arcPaths, ContourPaths: contours, ContourArcPaths: contourArcPaths,
+		HatchPaths: hatches, HatchArcPaths: hatchArcPaths,
 		OutOfBoundsContours: outContours, OutOfBoundsHatches: outHatches,
 		OutSegments: outSegments, SegmentsBefore: segmentsBefore, SegmentsAfter: segmentsAfter, Config: cfg,
 	}

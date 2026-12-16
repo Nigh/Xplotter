@@ -880,6 +880,7 @@ func drawPlotPreviewContent(a *appState, p *ui.Painter, r ui.Rect) {
 
 	preview := a.preview.Peek()
 	finalOnly := a.finalPreview != nil && a.finalPreview.Peek()
+	arcFitting := a.arcFitting != nil && a.arcFitting.Peek()
 	showContours := a.showContours == nil || a.showContours.Peek()
 	showHatches := a.showHatches == nil || a.showHatches.Peek()
 	showTravel := a.showTravel == nil || a.showTravel.Peek()
@@ -934,19 +935,25 @@ func drawPlotPreviewContent(a *appState, p *ui.Painter, r ui.Rect) {
 		}
 
 		if showContours || showHatches {
+			contourArcs, hatchArcs := [][]fittedArc(nil), [][]fittedArc(nil)
+			if arcFitting {
+				contourArcs, hatchArcs = preview.ContourArcPaths, preview.HatchArcPaths
+			}
 			capacity := 0
 			if showContours {
-				capacity += previewPathPointCount(preview.ContourPaths)
+				capacity += previewPathPointCount(preview.ContourPaths) +
+					previewArcExtraPointCount(contourArcs, preview.Config, imageScale, bed)
 			}
 			if showHatches {
-				capacity += previewPathPointCount(preview.HatchPaths)
+				capacity += previewPathPointCount(preview.HatchPaths) +
+					previewArcExtraPointCount(hatchArcs, preview.Config, imageScale, bed)
 			}
 			paths := make([][2]float32, 0, capacity)
 			if showContours {
-				paths = appendPreviewPaths(paths, preview.ContourPaths, preview.Config, imageX, imageY, imageScale, bed)
+				paths = appendPreviewPaths(paths, preview.ContourPaths, contourArcs, preview.Config, imageX, imageY, imageScale, bed)
 			}
 			if showHatches {
-				paths = appendPreviewPaths(paths, preview.HatchPaths, preview.Config, imageX, imageY, imageScale, bed)
+				paths = appendPreviewPaths(paths, preview.HatchPaths, hatchArcs, preview.Config, imageX, imageY, imageScale, bed)
 			}
 			if len(paths) > 0 {
 				p.StrokePolyline(paths, max(1.0, float32(a.penWidth.Peek())*bed.scale), s.Hex("#173143"))
@@ -963,10 +970,10 @@ func drawPlotPreviewContent(a *appState, p *ui.Painter, r ui.Rect) {
 			}
 			outOfBounds := make([][2]float32, 0, capacity)
 			if showContours {
-				outOfBounds = appendPreviewPaths(outOfBounds, preview.OutOfBoundsContours, preview.Config, imageX, imageY, imageScale, bed)
+				outOfBounds = appendPreviewPaths(outOfBounds, preview.OutOfBoundsContours, nil, preview.Config, imageX, imageY, imageScale, bed)
 			}
 			if showHatches {
-				outOfBounds = appendPreviewPaths(outOfBounds, preview.OutOfBoundsHatches, preview.Config, imageX, imageY, imageScale, bed)
+				outOfBounds = appendPreviewPaths(outOfBounds, preview.OutOfBoundsHatches, nil, preview.Config, imageX, imageY, imageScale, bed)
 			}
 			if len(outOfBounds) > 0 {
 				p.StrokePolyline(outOfBounds, max(1.2, float32(a.penWidth.Peek())*bed.scale), s.Hex("#b33d32"))
@@ -1010,18 +1017,77 @@ func previewPathPointCount(paths [][]point) int {
 	return count
 }
 
-func appendPreviewPaths(dst [][2]float32, paths [][]point, source plotConfig, x, y, imageScale float64, bed previewBedLayout) [][2]float32 {
+func appendPreviewPaths(dst [][2]float32, paths [][]point, arcPaths [][]fittedArc, source plotConfig, x, y, imageScale float64, bed previewBedLayout) [][2]float32 {
 	nan := float32(math.NaN())
-	for _, poly := range paths {
+	pixelsPerMM := previewPixelsPerMM(source, imageScale, bed)
+	for pathIndex, poly := range paths {
 		if len(poly) < 2 {
 			continue
 		}
-		for _, v := range poly {
-			dst = append(dst, previewCanvasPoint(v, source, x, y, imageScale, bed))
+		var arcs []fittedArc
+		if pathIndex < len(arcPaths) {
+			arcs = arcPaths[pathIndex]
+		}
+		current, hasArc := 0, false
+		for _, arc := range arcs {
+			if arc.start < current || arc.end < arc.start || arc.end >= len(poly) {
+				continue
+			}
+			start := current
+			if hasArc {
+				start++
+			}
+			for i := start; i <= arc.start; i++ {
+				dst = append(dst, previewCanvasPoint(poly[i], source, x, y, imageScale, bed))
+			}
+			steps := previewArcSteps(arc, pixelsPerMM)
+			startAngle := math.Atan2(arc.startPoint.y-arc.center.y, arc.startPoint.x-arc.center.x)
+			for i := 1; i <= steps; i++ {
+				v := arc.endPoint
+				if i < steps {
+					angle := startAngle + arc.sweep*float64(i)/float64(steps)
+					v = point{arc.center.x + arc.radius*math.Cos(angle), arc.center.y + arc.radius*math.Sin(angle)}
+				}
+				dst = append(dst, previewCanvasPoint(v, source, x, y, imageScale, bed))
+			}
+			current, hasArc = arc.end, true
+		}
+		if hasArc {
+			current++
+		}
+		for i := current; i < len(poly); i++ {
+			dst = append(dst, previewCanvasPoint(poly[i], source, x, y, imageScale, bed))
 		}
 		dst = append(dst, [2]float32{nan, nan})
 	}
 	return dst
+}
+
+func previewPixelsPerMM(source plotConfig, imageScale float64, bed previewBedLayout) float64 {
+	scale := float64(bed.scale)
+	if source.ImageScale > 0 && imageScale > 0 {
+		scale *= imageScale / source.ImageScale
+	}
+	return scale
+}
+
+func previewArcSteps(arc fittedArc, pixelsPerMM float64) int {
+	sweep := math.Abs(arc.sweep)
+	steps := max(1, int(math.Ceil(sweep/(math.Pi/36))))
+	return max(steps, int(math.Ceil(sweep*arc.radius*pixelsPerMM/4)))
+}
+
+func previewArcExtraPointCount(arcPaths [][]fittedArc, source plotConfig, imageScale float64, bed previewBedLayout) int {
+	pixelsPerMM := previewPixelsPerMM(source, imageScale, bed)
+	extra := 0
+	for _, arcs := range arcPaths {
+		for _, arc := range arcs {
+			if n := previewArcSteps(arc, pixelsPerMM) - (arc.end - arc.start); n > 0 {
+				extra += n
+			}
+		}
+	}
+	return extra
 }
 
 func appendDashedLine(dst [][2]float32, from, to [2]float32) [][2]float32 {
