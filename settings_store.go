@@ -27,8 +27,6 @@ type appSettings struct {
 	HatchInsetMultiplier float64 `json:"hatch_inset_multiplier"`
 	EdgeThreshold        float64 `json:"edge_threshold"`
 	WhiteThreshold       float64 `json:"white_threshold"`
-	ContourLevels        float64 `json:"contour_levels"`
-	FlowSpacing          float64 `json:"flow_spacing"`
 	VectorTolerance      float64 `json:"vector_tolerance"`
 	ArcTolerance         float64 `json:"arc_tolerance_mm"`
 	PenWidth             float64 `json:"pen_width"`
@@ -49,7 +47,7 @@ func defaultAppSettings() appSettings {
 		VectorTolerance: .08, PenWidth: .35, MinStroke: defaultMinStrokeMM,
 		HatchSpacing: .8, HatchAngle: 45, HatchInsetMultiplier: defaultHatchInsetMultiplier,
 		EdgeThreshold: 80, WhiteThreshold: 242,
-		ContourLevels: 5, FlowSpacing: .9, ArcTolerance: defaultArcToleranceMM,
+		ArcTolerance: defaultArcToleranceMM,
 		PenUpZ: 4, DrawFeed: 1200, TravelFeed: 3000,
 	}
 }
@@ -69,8 +67,7 @@ func (s appSettings) validate() error {
 		!inSettingsRange(s.HatchAngle, -90, 90) ||
 		!inSettingsRange(s.HatchInsetMultiplier, minHatchInsetMultiplier, maxHatchInsetMultiplier) ||
 		!inSettingsRange(s.EdgeThreshold, 10, 240) ||
-		!inSettingsRange(s.WhiteThreshold, 140, 255) || !inSettingsRange(s.ContourLevels, 2, 10) ||
-		!inSettingsRange(s.FlowSpacing, .4, 3) || !inSettingsRange(s.VectorTolerance, 0, .5) ||
+		!inSettingsRange(s.WhiteThreshold, 140, 255) || !inSettingsRange(s.VectorTolerance, 0, .5) ||
 		!inSettingsRange(s.ArcTolerance, minArcToleranceMM, maxArcToleranceMM) ||
 		!inSettingsRange(s.PenWidth, .1, 2) || !inSettingsRange(s.MinStroke, 0, 5) ||
 		!inSettingsRange(s.PenDownZ, 0, 256) || !inSettingsRange(s.PenUpZ, 0, 256) ||
@@ -93,7 +90,6 @@ func (a *appState) settingsSnapshot() appSettings {
 		HatchSpacing: a.hatchSpacing.Get(), HatchAngle: a.hatchAngle.Get(),
 		HatchInsetMultiplier: a.hatchInsetMultiplier.Get(),
 		EdgeThreshold:        a.edgeThreshold.Get(), WhiteThreshold: a.whiteThreshold.Get(),
-		ContourLevels: a.contourLevels.Get(), FlowSpacing: a.flowSpacing.Get(),
 		VectorTolerance: a.vectorTolerance.Get(), ArcTolerance: a.arcTolerance.Get(),
 		PenWidth: a.penWidth.Get(), MinStroke: a.minStroke.Get(),
 		PenDownZ: a.penDownZ.Get(), PenUpZ: a.penUpZ.Get(),
@@ -139,6 +135,19 @@ func readAppSettingsFile(path string) (appSettings, error) {
 	if err := json.Unmarshal(data, &settings); err != nil {
 		return settings, fmt.Errorf("decode app settings: %w", err)
 	}
+	// Older versions saved the display label rather than a stable mode ID.
+	switch settings.Mode {
+	case "动漫 · 色块分层轮廓", "anime-cel-contours":
+		settings.Mode = string(modeAnimeLineHatch)
+	case "现实 · 流场线条画", "realistic-flow":
+		settings.Mode = string(modeRealisticSketch)
+	}
+	for _, option := range traceModeOptions {
+		if settings.Mode == string(option.Mode) {
+			settings.Mode = option.Label
+			break
+		}
+	}
 	settings.DrawFeed = min(settings.DrawFeed, maxDrawFeed)
 	settings.TravelFeed = min(settings.TravelFeed, maxTravelFeed)
 	if err := settings.validate(); err != nil {
@@ -151,6 +160,7 @@ func writeAppSettingsFile(path string, settings appSettings) error {
 	if err := settings.validate(); err != nil {
 		return err
 	}
+	settings.Mode = string(selectedMode(settings.Mode))
 	data, err := json.Marshal(settings)
 	if err != nil {
 		return fmt.Errorf("encode app settings: %w", err)

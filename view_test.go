@@ -49,7 +49,7 @@ func TestNativeViewKeepsMotionDisabledWithoutPrinter(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", configDir)
 	tt := ui.NewTester(view, 1420, 900)
 	t.Cleanup(tt.Close)
-	if !tt.HasText("XPLOTTER") || !tt.HasText("图像前处理（亮度 / 对比度 / 降噪）") {
+	if !tt.HasText("XPLOTTER") || !tt.HasText("图像前处理") {
 		t.Fatalf("native plotter view missing key controls: %v", tt.Texts())
 	}
 	tt.Resize(1120, 720)
@@ -119,6 +119,36 @@ func TestHatchInsetMultiplierSliderRangeAndInput(t *testing.T) {
 	tt.Frame()
 	if got := state.hatchInsetMultiplier.Peek(); got <= defaultHatchInsetMultiplier || got > maxHatchInsetMultiplier {
 		t.Fatalf("slider input set multiplier to %v", got)
+	}
+}
+
+func TestSketchControlsDoNotDependOnOptionalAnimeHatching(t *testing.T) {
+	configDir := t.TempDir()
+	t.Setenv("APPDATA", configDir)
+	t.Setenv("XDG_CONFIG_HOME", configDir)
+	var state *appState
+	tt := ui.NewTester(func() {
+		state = newAppState(ui.Current())
+		state.mode.Set("动漫 · XDoG 单线线稿")
+		settingsPanel(state)
+	}, 420, 900)
+	t.Cleanup(func() {
+		tt.Close()
+		state.closeLife()
+	})
+	tt.Frame()
+	if _, ok := tt.AccessByRole(ui.RoleSlider, "主排线角度"); ok {
+		t.Fatal("hatch controls shown for plain line art")
+	}
+	state.mode.Set("现实 · 素描交叉排线")
+	tt.Frame()
+	for _, label := range []string{"轮廓阈值（灵敏度）", "主排线角度", "最密排线间距 mm", "纯白留白阈值"} {
+		if slider, ok := tt.AccessByRole(ui.RoleSlider, label); !ok || slider.Disabled {
+			t.Errorf("missing sketch adjustment: %s", label)
+		}
+	}
+	if _, ok := tt.AccessByRole(ui.RoleCheckBox, "深暗部追加交叉排线"); ok {
+		t.Fatal("sketch offers an ineffective extra crosshatch toggle")
 	}
 }
 
@@ -401,7 +431,7 @@ func TestDrawPlotPreviewRendersPolyline(t *testing.T) {
 		arcTolerance: ui.NewSignal(defaultArcToleranceMM), arcFitting: ui.NewSignal(false),
 		penWidth: ui.NewSignal(.35), minStroke: ui.NewSignal(0.5), penDownZ: ui.NewSignal(0.0), penUpZ: ui.NewSignal(4.0),
 		drawFeed: ui.NewSignal(1200.0), travelFeed: ui.NewSignal(3000.0), homed: ui.NewSignal(false), zeroSet: ui.NewSignal(false),
-		rotateSteps: ui.NewSignal(0),
+		rotateSteps: ui.NewSignal(0), previewZoom: ui.NewSignal(1.0),
 		preview: ui.NewSignalFunc(plotPreview{
 			Paths: [][]point{{{100, 100}, {150, 100}}}, ContourPaths: [][]point{{{100, 100}, {150, 100}}},
 		}, func(plotPreview, plotPreview) bool { return false }),
@@ -458,7 +488,7 @@ func TestDrawPlotPreviewFollowsArcFittingToggle(t *testing.T) {
 		drawFeed: ui.NewSignal(1200.0), travelFeed: ui.NewSignal(3000.0),
 		homed: ui.NewSignal(false), zeroSet: ui.NewSignal(true), outlineFirst: ui.NewSignal(false), drawBorder: ui.NewSignal(false),
 		showUnderlay: ui.NewSignal(false), showContours: ui.NewSignal(true), showHatches: ui.NewSignal(true),
-		showTravel: ui.NewSignal(false), finalPreview: ui.NewSignal(true),
+		showTravel: ui.NewSignal(false), finalPreview: ui.NewSignal(true), previewZoom: ui.NewSignal(1.0),
 		preview: ui.NewSignalFunc(preview, func(plotPreview, plotPreview) bool { return false }),
 	}
 	tt := ui.NewTester(func() {
@@ -507,7 +537,7 @@ func TestFinalPreviewHidesTravelAndClippedPaths(t *testing.T) {
 		drawFeed: ui.NewSignal(1200.0), travelFeed: ui.NewSignal(3000.0), homed: ui.NewSignal(false), zeroSet: ui.NewSignal(false),
 		rotateSteps: ui.NewSignal(0), showUnderlay: ui.NewSignal(true),
 		showContours: ui.NewSignal(true), showHatches: ui.NewSignal(false),
-		showTravel: ui.NewSignal(true), finalPreview: ui.NewSignal(true),
+		showTravel: ui.NewSignal(true), finalPreview: ui.NewSignal(true), previewZoom: ui.NewSignal(1.0),
 		preview: ui.NewSignalFunc(plotPreview{}, func(plotPreview, plotPreview) bool { return false }),
 	}
 	state.preview.Set(plotPreview{
@@ -581,7 +611,7 @@ func TestPreviewZoomClipsToCanvasBounds(t *testing.T) {
 		outlineFirst: ui.NewSignal(false), arcTolerance: ui.NewSignal(defaultArcToleranceMM),
 		penWidth: ui.NewSignal(.35), minStroke: ui.NewSignal(.5),
 		penDownZ: ui.NewSignal(0.0), penUpZ: ui.NewSignal(4.0), drawFeed: ui.NewSignal(1200.0), travelFeed: ui.NewSignal(3000.0),
-		homed: ui.NewSignal(false), zeroSet: ui.NewSignal(false), rotateSteps: ui.NewSignal(0), previewZoom: 8,
+		homed: ui.NewSignal(false), zeroSet: ui.NewSignal(false), rotateSteps: ui.NewSignal(0), previewZoom: ui.NewSignal(8.0),
 		preview:      ui.NewSignalFunc(plotPreview{}, func(plotPreview, plotPreview) bool { return false }),
 		showUnderlay: ui.NewSignal(true), showContours: ui.NewSignal(true), showHatches: ui.NewSignal(true),
 		showTravel: ui.NewSignal(true), finalPreview: ui.NewSignal(false),
@@ -620,7 +650,7 @@ func TestCanvasDragMovesAndScalesImage(t *testing.T) {
 }
 
 func TestCanvasCtrlWheelZoomsAtPointer(t *testing.T) {
-	state := &appState{previewZoom: 1}
+	state := &appState{previewZoom: ui.NewSignal(1.0)}
 	tt := ui.NewTester(func() {
 		state.canvas = ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Ref(&state.canvas).OnScroll(state.handleCanvasScroll)
 	}, 256, 256)
@@ -636,8 +666,8 @@ func TestCanvasCtrlWheelZoomsAtPointer(t *testing.T) {
 
 	tt.HoldModifiers(ui.Ctrl)
 	tt.Scroll(p, 0, -120)
-	if state.previewZoom <= 1 {
-		t.Fatalf("Ctrl+wheel zoom = %v, want > 1", state.previewZoom)
+	if state.previewZoom.Peek() <= 1 {
+		t.Fatalf("Ctrl+wheel zoom = %v, want > 1", state.previewZoom.Peek())
 	}
 	after := state.previewBed(bounds, 256)
 	if got := (anchorX - float64(after.x)) / float64(after.scale); math.Abs(got-worldX) > 1e-5 {
@@ -648,14 +678,61 @@ func TestCanvasCtrlWheelZoomsAtPointer(t *testing.T) {
 	}
 
 	tt.HoldModifiers(0)
-	zoom := state.previewZoom
+	zoom := state.previewZoom.Peek()
 	tt.Scroll(p, 0, -120)
-	if state.previewZoom != zoom {
-		t.Fatalf("wheel without Ctrl changed zoom to %v", state.previewZoom)
+	if state.previewZoom.Peek() != zoom {
+		t.Fatalf("wheel without Ctrl changed zoom to %v", state.previewZoom.Peek())
 	}
 	state.resetPreviewZoom()
-	if state.previewZoom != 1 || state.previewPanX != 0 || state.previewPanY != 0 {
-		t.Fatalf("reset view = zoom %v, pan (%v,%v)", state.previewZoom, state.previewPanX, state.previewPanY)
+	if state.previewZoom.Peek() != 1 || state.previewPanX != 0 || state.previewPanY != 0 {
+		t.Fatalf("reset view = zoom %v, pan (%v,%v)", state.previewZoom.Peek(), state.previewPanX, state.previewPanY)
+	}
+}
+
+func TestPreviewPanAndZoomLeaveImagePlacementUnchanged(t *testing.T) {
+	var state *appState
+	tt := ui.NewTester(func() {
+		state = newAppState(ui.Current())
+		state.image.Set(image.NewGray(image.Rect(0, 0, 10, 10)))
+		state.imageX.Set(78)
+		state.imageY.Set(78)
+		previewPanel(state)
+	}, 420, 600)
+	t.Cleanup(func() {
+		tt.Close()
+		state.closeLife()
+	})
+	tt.Frame()
+	click := func(label string) {
+		t.Helper()
+		button, ok := tt.AccessByRole(ui.RoleButton, label)
+		if !ok || button.Disabled {
+			t.Fatalf("preview button %q unavailable", label)
+		}
+		b := button.Bounds
+		tt.ClickAt(ui.Point{X: b.X + b.W/2, Y: b.Y + b.H/2})
+		tt.Frame()
+	}
+	click("放大")
+	if state.previewZoom.Peek() <= 1 {
+		t.Fatal("zoom button did not enlarge the preview")
+	}
+	x, y := state.previewPanX, state.previewPanY
+	b := state.canvas.Bounds()
+	center := ui.Point{X: b.X + b.W/2, Y: b.Y + b.H/2}
+	end := ui.Point{X: center.X + 20, Y: center.Y - 10}
+	tt.Press(center, ui.Ctrl)
+	tt.MoveTo(end)
+	tt.Release(end)
+	if state.previewPanX != x+20 || state.previewPanY != y-10 {
+		t.Fatalf("pan = %v, %v", state.previewPanX-x, state.previewPanY-y)
+	}
+	if state.imageX.Peek() != 78 || state.imageY.Peek() != 78 || state.imageScale.Peek() != 100 {
+		t.Fatal("preview navigation changed the physical image placement")
+	}
+	click("适配")
+	if state.previewZoom.Peek() != 1 || state.previewPanX != 0 || state.previewPanY != 0 {
+		t.Fatal("fit button did not reset zoom and pan")
 	}
 }
 
