@@ -11,6 +11,7 @@ import (
 	_ "image/png"
 	"io"
 	"math"
+	"slices"
 )
 
 const traceMaxPixels = 32_000_000
@@ -51,14 +52,14 @@ func decodeTraceImage(src io.Reader) (image.Image, error) {
 	return img, nil
 }
 
-// Sample five pixels across the nib, retaining the old detail floor.
+// Sample five pixels across the nib; keep enough pixels for small curves.
 func traceSide(b image.Rectangle, opt traceOptions) int {
 	opt = opt.withDefaults()
 	side := max(b.Dx(), b.Dy())
 	target := max(opt.WidthMM, opt.HeightMM) * 5 / opt.PenWidthMM
 	// Bound simultaneous gradient, Gaussian and path buffers on square images.
 	limit := math.Sqrt(10_000_000 * float64(side) / float64(min(b.Dx(), b.Dy())))
-	return min(side, int(min(4096, limit, max(traceMaxSide, math.Ceil(target)))))
+	return min(side, int(min(4096, limit, max(384, math.Ceil(target)))))
 }
 
 func (r traceRaster) pixelScale() float64 {
@@ -189,11 +190,15 @@ func (cache *scaleCache) trace(ctx context.Context, src image.Image, opt traceOp
 		}
 	}
 	paths := tracePaths(ctx, mask, r.w, r.h, opt.WidthMM, opt.HeightMM)
-	paths, err = assemblePolylines(ctx, paths, join)
+	paths, err = assemblePolylines(ctx, paths, min(join, opt.PenWidthMM*.35))
 	if err != nil {
 		return nil, err
 	}
-	paths = filterShortPaths(paths, minStroke)
+	pixel := max(opt.WidthMM/float64(r.w-2), opt.HeightMM/float64(r.h-2))
+	paths, err = printableContours(ctx, paths, opt, pixel)
+	if err != nil {
+		return nil, err
+	}
 	contourCount := len(paths)
 	var hatch [][]point
 	if opt.Mode == modeRealisticSketch {
@@ -209,6 +214,111 @@ func (cache *scaleCache) trace(ctx context.Context, src image.Image, opt traceOp
 		*contourCountOut = contourCount
 	}
 	return paths, nil
+}
+
+// Work in paper millimeters, before hatching so discarded edges leave no gaps.
+func printableContours(ctx context.Context, paths [][]point, opt traceOptions, pixel float64) ([][]point, error) {
+	pen := opt.PenWidthMM
+	type stroke struct {
+		points []point
+		length float64
+	}
+	strokes := make([]stroke, 0, len(paths))
+	for _, poly := range paths {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if samePoint(poly[0], poly[len(poly)-1]) {
+			lo, hi := poly[0], poly[0]
+			for _, p := range poly {
+				lo.x, lo.y = min(lo.x, p.x), min(lo.y, p.y)
+				hi.x, hi.y = max(hi.x, p.x), max(hi.y, p.y)
+			}
+			if math.Hypot(hi.x-lo.x, hi.y-lo.y) < pen {
+				continue
+			}
+		}
+		if pixel < pen {
+			var err error
+			poly, err = simplify(ctx, poly, min(pen*.14, pixel*.8))
+			if err != nil {
+				return nil, err
+			}
+		}
+		if length := polylineLength(poly); length >= opt.MinStrokeMM {
+			strokes = append(strokes, stroke{poly, length})
+		}
+	}
+	kept := paths[:0]
+	if len(strokes) < 2 || pixel >= pen {
+		for _, s := range strokes {
+			kept = append(kept, s.points)
+		}
+		return kept, nil
+	}
+
+	// Prefer long strokes. Index only accepted ink, never the current
+	// contour itself: a tight bend must not erase its returning side.
+	type sample struct{ p, dir point }
+	type cell struct{ x, y int }
+	radius := pen * .55
+	grid := make(map[cell][]sample)
+	slices.SortStableFunc(strokes, func(a, b stroke) int {
+		if a.length > b.length {
+			return -1
+		}
+		if a.length < b.length {
+			return 1
+		}
+		return 0
+	})
+	var samples []sample
+	for _, stroke := range strokes {
+		poly := stroke.points
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		samples = samples[:0]
+		for i := 1; i < len(poly); i++ {
+			a, b := poly[i-1], poly[i]
+			dx, dy := b.x-a.x, b.y-a.y
+			length := math.Hypot(dx, dy)
+			if length == 0 {
+				continue
+			}
+			dir := point{dx / length, dy / length}
+			n := int(math.Ceil(length / (radius * .5)))
+			for j := range n {
+				t := (float64(j) + .5) / float64(n)
+				samples = append(samples, sample{point{a.x + t*dx, a.y + t*dy}, dir})
+			}
+		}
+		covered := 0
+	lookup:
+		for _, s := range samples {
+			x, y := int(s.p.x/radius), int(s.p.y/radius)
+			for i := x - 1; i <= x+1; i++ {
+				for j := y - 1; j <= y+1; j++ {
+					for _, q := range grid[cell{i, j}] {
+						dx, dy := s.p.x-q.p.x, s.p.y-q.p.y
+						if dx*dx+dy*dy <= radius*radius && math.Abs(s.dir.x*q.dir.x+s.dir.y*q.dir.y) >= .94 {
+							covered++
+							continue lookup
+						}
+					}
+				}
+			}
+		}
+		if covered*10 >= len(samples)*9 {
+			continue
+		}
+		kept = append(kept, poly)
+		for _, s := range samples {
+			k := cell{int(s.p.x / radius), int(s.p.y / radius)}
+			grid[k] = append(grid[k], s)
+		}
+	}
+	return kept, nil
 }
 
 func finiteTrace(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
@@ -482,7 +592,8 @@ func tracePaths(ctx context.Context, mask []bool, w, h int, widthMM, heightMM fl
 		return uint64(a)*uint64(n) + uint64(b)
 	}
 	pointAt := func(i int) point {
-		x, y := float64(i%w-1), float64(i/w-1)
+		// Pixel centers match the bitmap and bilinear hatch sampling.
+		x, y := float64(i%w)-.5, float64(i/w)-.5
 		x = max(0, min(float64(w-2), x))
 		y = max(0, min(float64(h-2), y))
 		return point{x * widthMM / float64(w-2), heightMM - y*heightMM/float64(h-2)}

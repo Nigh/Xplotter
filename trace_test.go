@@ -249,6 +249,15 @@ func TestAnimeAdaptiveSkeletonHandlesShadedBackground(t *testing.T) {
 	}
 }
 
+func TestTraceRegistersAtPixelCenters(t *testing.T) {
+	mask := make([]bool, 36)
+	mask[8], mask[14] = true, true
+	paths := tracePaths(context.Background(), mask, 6, 6, 40, 40)
+	if len(paths) != 1 || !samePoint(paths[0][0], point{15, 35}) || !samePoint(paths[0][1], point{15, 25}) {
+		t.Fatalf("line does not match bitmap pixel centers: %v", paths)
+	}
+}
+
 func TestTraceCrossingKeepsStraightStrokes(t *testing.T) {
 	const w = 15
 	mask := make([]bool, w*w)
@@ -690,8 +699,84 @@ func TestAdaptiveSampling(t *testing.T) {
 		t.Fatal("sampling budget exceeded")
 	}
 	opt.PenWidthMM = 1
-	if traceSide(b, opt) != 1600 || traceSide(image.Rect(0, 0, 800, 400), opt) != 800 {
+	if traceSide(b, opt) != 1200 || traceSide(image.Rect(0, 0, 800, 400), opt) != 800 {
 		t.Fatal("unexpected upscaling or detail loss")
+	}
+}
+
+func TestSmallPaperSampling(t *testing.T) {
+	opt := traceTestOptions(modeAnimeSkeleton)
+	for mm, want := range map[float64]int{100: 1429, 50: 715, 30: 429, 10: 384} {
+		opt.WidthMM, opt.HeightMM = mm, mm/2
+		if got := traceSide(image.Rect(0, 0, 6000, 3000), opt); got != want {
+			t.Fatalf("%g mm: %d px", mm, got)
+		}
+	}
+}
+
+func TestSmallPrintSeparatesOnlyVisibleLines(t *testing.T) {
+	img := image.NewGray(image.Rect(0, 0, 3000, 300))
+	for i := range img.Pix {
+		x, y := i%3000, i/3000
+		img.Pix[i] = 255
+		if x > 100 && x < 2900 && (y >= 70 && y < 78 || y >= 85 && y < 93 || y >= 200 && y < 208) {
+			img.Pix[i] = 0
+		}
+	}
+	opt := traceTestOptions(modeAnimeSkeleton)
+	opt.WidthMM, opt.HeightMM = 30, 3
+	paths, err := trace(context.Background(), img, opt)
+	if err != nil || len(paths) != 2 {
+		t.Fatalf("30 mm print: %d strokes, %v", len(paths), err)
+	}
+	for _, p := range paths {
+		if polylineLength(p) < 26 {
+			t.Fatal("lost continuous stroke")
+		}
+	}
+	opt.MinStrokeMM = 29
+	paths, err = trace(context.Background(), img, opt)
+	if err != nil || len(paths) != 0 {
+		t.Fatalf("29 mm minimum: %d strokes, %v", len(paths), err)
+	}
+}
+
+func TestPrintableContours(t *testing.T) {
+	opt := traceTestOptions(modeAnimeSkeleton)
+	paths := [][]point{
+		{{0, 1}, {1, 1.03}, {2, 1}},
+		{{2, 1.1}, {0, 1.1}},
+		{{0, 1.5}, {2, 1.5}},
+		{{1, 0}, {1, 2}},
+		{{3, 3}, {3.2, 3}, {3.2, 3.2}, {3, 3.2}, {3, 3}},
+		{{4, 4}, {4.49, 4}},
+		{{5, 5}, {5.5, 5}},
+	}
+	got, err := printableContours(context.Background(), paths, opt, .07)
+	if err != nil || len(got) != 4 {
+		t.Fatalf("printable contours %v, %v", got, err)
+	}
+	for _, p := range got {
+		if len(p) != 2 || polylineLength(p) < .5 || p[0].y == 1.1 {
+			t.Fatalf("unexpected contour %v", p)
+		}
+	}
+}
+
+func TestFragmentJoinDirection(t *testing.T) {
+	for _, tc := range []struct {
+		next []point
+		want int
+	}{
+		{[]point{{.35, 0}, {.65, 0}}, 1},
+		{[]point{{.3, .05}, {.6, .05}}, 2},
+		{[]point{{.3, 0}, {.3, .3}}, 2},
+		{[]point{{.35, 0}, {.1, 0}}, 2},
+	} {
+		got, err := assemblePolylines(context.Background(), [][]point{{{0, 0}, {.3, 0}}, tc.next}, .1)
+		if err != nil || len(got) != tc.want {
+			t.Fatalf("join %v: %v, %v", tc.next, got, err)
+		}
 	}
 }
 

@@ -185,6 +185,14 @@ func plotBounds(cfg plotConfig) (rect, bool) {
 	return bounds, bounds.minX < bounds.maxX && bounds.minY < bounds.maxY
 }
 
+// Anchor the image frame, including its blank margins, not the ink bounds.
+func (cfg plotConfig) placementOffset() point {
+	if cfg.CenterAtCurrentXY {
+		return point{cfg.CurrentX - cfg.BedSize/2, cfg.CurrentY - cfg.BedSize/2}
+	}
+	return point{}
+}
+
 func preparePlotGrouped(ctx context.Context, localPaths [][]point, contourCount int, cfg plotConfig) (plotPreview, error) {
 	var result plotPreview
 	if ctx == nil {
@@ -206,30 +214,7 @@ func preparePlotGrouped(ctx context.Context, localPaths [][]point, contourCount 
 	if !boundsValid {
 		return result, fmt.Errorf("work area and safe bed area do not overlap")
 	}
-	centerDX, centerDY := 0.0, 0.0
-	if cfg.CenterAtCurrentXY {
-		contentBounds := rect{math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)}
-		for _, poly := range localPaths {
-			if len(poly) < 2 {
-				continue
-			}
-			for _, p := range poly {
-				if !finite(p.x) || !finite(p.y) || p.x < -1e-6 || p.y < -1e-6 || p.x > cfg.ImageWidth+1e-6 || p.y > cfg.ImageHeight+1e-6 {
-					return result, fmt.Errorf("path coordinate outside image or not finite")
-				}
-				x, y := cfg.ImageX+p.x, cfg.ImageY+p.y
-				contentBounds.minX, contentBounds.maxX = math.Min(contentBounds.minX, x), math.Max(contentBounds.maxX, x)
-				contentBounds.minY, contentBounds.maxY = math.Min(contentBounds.minY, y), math.Max(contentBounds.maxY, y)
-			}
-		}
-		if math.IsInf(contentBounds.minX, 0) {
-			return result, ErrNoPaths
-		}
-		centerDX = cfg.CurrentX - (contentBounds.minX+contentBounds.maxX)/2 +
-			cfg.ImageX + cfg.ImageWidth/2 - cfg.BedSize/2
-		centerDY = cfg.CurrentY - (contentBounds.minY+contentBounds.maxY)/2 +
-			cfg.ImageY + cfg.ImageHeight/2 - cfg.BedSize/2
-	}
+	offset := cfg.placementOffset()
 	contours := make([][]point, 0, contourCount)
 	hatches := make([][]point, 0, len(localPaths)-contourCount)
 	outContours, outHatches := make([][]point, 0), make([][]point, 0)
@@ -253,7 +238,7 @@ func preparePlotGrouped(ctx context.Context, localPaths [][]point, contourCount 
 			if !finite(p.x) || !finite(p.y) || p.x < -1e-6 || p.y < -1e-6 || p.x > cfg.ImageWidth+1e-6 || p.y > cfg.ImageHeight+1e-6 {
 				return result, fmt.Errorf("path coordinate outside image or not finite")
 			}
-			mapped[i] = point{cfg.ImageX + p.x + centerDX, cfg.ImageY + p.y + centerDY}
+			mapped[i] = point{cfg.ImageX + p.x + offset.x, cfg.ImageY + p.y + offset.y}
 		}
 		mapped, err := simplify(ctx, mapped, simplifyTolerance)
 		if err != nil {
@@ -1087,6 +1072,21 @@ func filterShortPaths(paths [][]point, minLenMM float64) [][]point {
 	return out
 }
 
+// Both tangents must continue forward, including across any uninked gap.
+func strokeContinues(prev, tail, target, next point) bool {
+	aligned := func(ax, ay, bx, by float64) bool {
+		dot := ax*bx + ay*by
+		return dot > 0 && 2*dot*dot >= (ax*ax+ay*ay)*(bx*bx+by*by)
+	}
+	ax, ay := tail.x-prev.x, tail.y-prev.y
+	bx, by := next.x-target.x, next.y-target.y
+	if !aligned(ax, ay, bx, by) {
+		return false
+	}
+	dx, dy := target.x-tail.x, target.y-tail.y
+	return samePoint(tail, target) || aligned(ax, ay, dx, dy) && aligned(dx, dy, bx, by)
+}
+
 // assemblePolylines merges adjacent polyline endpoints within tolMM using a spatial grid.
 func assemblePolylines(ctx context.Context, paths [][]point, tolMM float64) ([][]point, error) {
 	if tolMM <= 0 || len(paths) < 2 {
@@ -1115,11 +1115,12 @@ func assemblePolylines(ctx context.Context, paths [][]point, tolMM float64) ([][
 			continue
 		}
 		id := len(orderIDs)
-		cp := append([]point(nil), p...)
-		active[id] = cp
+		active[id] = p
 		orderIDs = append(orderIDs, id)
-		addEndpoint(id, false, cp[0])
-		addEndpoint(id, true, cp[len(cp)-1])
+		if !samePoint(p[0], p[len(p)-1]) {
+			addEndpoint(id, false, p[0])
+			addEndpoint(id, true, p[len(p)-1])
+		}
 	}
 
 	for _, id := range orderIDs {
@@ -1130,7 +1131,7 @@ func assemblePolylines(ctx context.Context, paths [][]point, tolMM float64) ([][
 		}
 		for {
 			poly, ok := active[id]
-			if !ok {
+			if !ok || samePoint(poly[0], poly[len(poly)-1]) {
 				break
 			}
 			tail := poly[len(poly)-1]
@@ -1146,12 +1147,15 @@ func assemblePolylines(ctx context.Context, paths [][]point, tolMM float64) ([][
 						if !exists {
 							continue
 						}
-						target := other[0]
+						if samePoint(other[0], other[len(other)-1]) {
+							continue
+						}
+						target, next := other[0], other[1]
 						if ref.end {
-							target = other[len(other)-1]
+							target, next = other[len(other)-1], other[len(other)-2]
 						}
 						ddx, ddy := tail.x-target.x, tail.y-target.y
-						if d2 := ddx*ddx + ddy*ddy; d2 <= bestD2 {
+						if d2 := ddx*ddx + ddy*ddy; d2 <= bestD2 && strokeContinues(poly[len(poly)-2], tail, target, next) {
 							bestID, bestEnd, bestD2 = ref.id, ref.end, d2
 						}
 					}
