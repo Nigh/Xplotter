@@ -387,13 +387,18 @@ func TestPreparePlotCentersAtCurrentXYAndTracksImagePlacement(t *testing.T) {
 	}
 	center := centerOf(preview.Paths)
 	want := point{
-		cfg.CurrentX + cfg.ImageX + cfg.ImageWidth/2 - cfg.BedSize/2,
-		cfg.CurrentY + cfg.ImageY + cfg.ImageHeight/2 - cfg.BedSize/2,
+		cfg.CurrentX + cfg.ImageX + 25 - cfg.BedSize/2,
+		cfg.CurrentY + cfg.ImageY + 40 - cfg.BedSize/2,
 	}
 	if !samePoint(center, want) {
 		t.Fatalf("content center = %+v, want selection-relative center %+v", center, want)
 	}
 
+	// The same mark stays registered when another mark changes the ink bounds.
+	withMargin, err := preparePlot(context.Background(), append(local, []point{{80, 80}, {95, 95}}), cfg)
+	if err != nil || !samePoint(centerOf(withMargin.ContourPaths[:1]), want) {
+		t.Fatalf("asymmetric margins shifted the original stroke: %v, %v", withMargin.ContourPaths, err)
+	}
 	cfg.ImageX += 20
 	moved, err := preparePlot(context.Background(), local, cfg)
 	if err != nil {

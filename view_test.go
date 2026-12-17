@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"image"
@@ -56,6 +57,10 @@ func TestNativeViewKeepsMotionDisabledWithoutPrinter(t *testing.T) {
 	tt.SetScale(1.25)
 	if !tt.HasText("XPLOTTER") || !tt.HasText("落笔 Z 高度 mm") || !tt.HasText("抬笔 Z 高度 mm") || !tt.HasText("绘制边框（先画边框，再画内容）") {
 		t.Fatalf("native view lost controls after resize and scale: %v", tt.Texts())
+	}
+	clip, ok := tt.AccessByRole(ui.RoleCheckBox, "允许裁切")
+	if !ok || !clip.Disabled || clip.Bounds.Empty() {
+		t.Fatalf("inactive clipping control must keep its space: %+v", clip)
 	}
 	importButton, ok := tt.AccessByRole(ui.RoleButton, "导入图片")
 	if !ok || importButton.Disabled {
@@ -177,7 +182,8 @@ func TestDrawingAcceptsAbsolutePenCalibration(t *testing.T) {
 
 func TestConfirmHomeWithoutAwaitingHomeCommand(t *testing.T) {
 	state := &appState{
-		connected: ui.NewSignal(true), homed: ui.NewSignal(false), busy: ui.NewSignal(false), sdActive: ui.NewSignal(false),
+		placementXY: ui.NewSignal(point{}),
+		connected:   ui.NewSignal(true), homed: ui.NewSignal(false), busy: ui.NewSignal(false), sdActive: ui.NewSignal(false),
 		machineX: ui.NewSignal(0.0), machineY: ui.NewSignal(0.0), machineZ: ui.NewSignal(0.0),
 		zeroSet: ui.NewSignal(false), awaitingHome: ui.NewSignal(false), status: ui.NewSignal(""),
 	}
@@ -733,6 +739,111 @@ func TestPreviewPanAndZoomLeaveImagePlacementUnchanged(t *testing.T) {
 	click("适配")
 	if state.previewZoom.Peek() != 1 || state.previewPanX != 0 || state.previewPanY != 0 {
 		t.Fatal("fit button did not reset zoom and pan")
+	}
+}
+
+func TestOutlineKeepsPreviewPlacement(t *testing.T) {
+	t.Setenv("APPDATA", t.TempDir())
+	var a *appState
+	tt := ui.NewTester(func() {
+		a = newAppState(ui.Current())
+		a.homed.Set(true)
+		a.placementXY.Set(point{140, 130})
+		a.machineX.Set(140)
+		a.machineY.Set(130)
+		a.image.Set(image.NewGray(image.Rect(0, 0, 100, 100)))
+		a.imageX.Set(78)
+		a.imageY.Set(78)
+		previewPanel(a)
+	}, 600, 600)
+	defer tt.Close()
+	defer a.closeLife()
+	tt.Frame()
+	cfg := a.plotConfig()
+	preview, err := preparePlot(context.Background(), [][]point{{{10, 10}, {90, 90}}}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.preview.Set(preview)
+	a.busy.Set(true)
+	a.canvas.Repaint()
+	tt.Frame()
+	before := append([]byte(nil), tt.Image().Pix...)
+	for _, pos := range []point{{100, 90}, {180, 90}, {180, 170}} {
+		a.outlineActive.Set(true)
+		a.machineX.Set(pos.x)
+		a.machineY.Set(pos.y)
+		a.canvas.Repaint()
+		tt.Frame()
+		if a.plotConfig().placementOffset() != (point{12, 2}) || !bytes.Equal(before, tt.Image().Pix) {
+			t.Fatal("outline moved preview")
+		}
+	}
+	a.outlineActive.Set(false)
+	a.busy.Set(false)
+	tt.Frame()
+	bed := a.previewBed(a.canvas.Bounds(), 256)
+	center := previewPoint(point{180, 170}, bed.x, bed.y, bed.scale, bed.size)
+	r, g, b, _ := tt.Image().At(int(center[0]), int(center[1])).RGBA()
+	if r <= g || g <= b || bytes.Equal(before, tt.Image().Pix) {
+		t.Fatal("missing head marker at stopped bed position")
+	}
+	a.busy.Set(true)
+	tt.Frame()
+	if !bytes.Equal(before, tt.Image().Pix) {
+		t.Fatal("marker remained during motion")
+	}
+	a.busy.Set(false)
+	tt.Frame()
+	a.homed.Set(false)
+	tt.Frame()
+	r, g, b, _ = tt.Image().At(int(center[0]), int(center[1])).RGBA()
+	if r > g && g > b && b < 10000 {
+		t.Fatal("marker remained after position invalidation")
+	}
+	a.homed.Set(true)
+	job, err := a.currentJob()
+	if err != nil || job.Config.CurrentX != 180 || job.Config.CurrentY != 170 || a.plotConfig().placementOffset() != (point{12, 2}) {
+		t.Fatalf("stopped outline lost placement or motion start: %+v, %v", job.Config, err)
+	}
+}
+
+func TestPreviewRegistrationDuringScale(t *testing.T) {
+	cfg := defaultPlotConfig()
+	cfg.CenterAtCurrentXY = true
+	cfg.CurrentX, cfg.CurrentY = 160, 140
+	cfg.ImageX, cfg.ImageY, cfg.ImageScale = 50, 50, 100
+	// Image origin is (82,62) on the bed. Scaling must not scale the XY offset.
+	if got := transformPreviewPoint(point{92, 82}, cfg, 82, 62, 50); !samePoint(got, point{87, 72}) {
+		t.Fatalf("scaled image and path disagree: %v", got)
+	}
+}
+
+func TestManualStopConfirmationPanel(t *testing.T) {
+	t.Setenv("APPDATA", t.TempDir())
+	var a *appState
+	tt := ui.NewTester(func() {
+		a = newAppState(ui.Current())
+		a.printer = newPrinterClient(nil)
+		a.printer.snapshot.Connected = true
+		a.printer.handleReport([]byte(`{"print":{"gcode_state":"FAILED","fail_reason":"","print_error":0,"hms":[]}}`))
+		a.connected.Set(true)
+		a.deviceState.Set("FAILED")
+		a.needsStopConfirmation.Set(a.printer.Snapshot().manualStop)
+		devicePanel(a)
+	}, 360, 800)
+	defer tt.Close()
+	defer a.closeLife()
+	tt.Frame()
+	button, ok := tt.AccessByRole(ui.RoleButton, "确认已手动停止（不移动）")
+	if !ok || button.Disabled || button.Bounds.Empty() {
+		t.Fatal("missing confirmation")
+	}
+	b := button.Bounds
+	tt.ClickAt(ui.Point{X: b.X + b.W/2, Y: b.Y + b.H/2})
+	tt.Frame()
+	if !a.printer.Snapshot().idle() || a.printer.motion || a.needsStopConfirmation.Peek() {
+		t.Fatal("confirmation must not start motion")
 	}
 }
 

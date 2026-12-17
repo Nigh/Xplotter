@@ -90,19 +90,17 @@ func runOutline(
 	if err := moveXY(rectangle[0]); err != nil {
 		return moved, err
 	}
-	if stopped != nil && stopped() {
-		return moved, nil
-	}
-	for _, corner := range rectangle[1:] {
-		if err := moveXY(corner); err != nil {
-			return moved, err
+	for {
+		for _, corner := range rectangle[1:] {
+			if err := ctx.Err(); err != nil {
+				return moved, err
+			}
+			if stopped != nil && stopped() {
+				return moved, nil
+			}
+			if err := moveXY(corner); err != nil {
+				return moved, err
+			}
 		}
-		if stopped != nil && stopped() {
-			return moved, nil
-		}
 	}
-	if err := moveXY(start); err != nil {
-		return moved, err
-	}
-	return moved, nil
 }

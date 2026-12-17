@@ -22,10 +22,22 @@ const printerStateMaxAge = 15 * time.Second
 var serialPattern = regexp.MustCompile(`^[A-Za-z0-9]+$`)
 
 type printerSnapshot struct {
-	Connected bool
-	State     string
-	StateAt   time.Time
-	LastError string
+	reportNumber           uint64
+	Connected              bool
+	State                  string
+	StateAt                time.Time
+	LastError              string
+	cancelled              bool
+	manualStop, confirmed  bool
+	failReason, printError string
+}
+
+func (s printerSnapshot) idle() bool {
+	return s.State == "IDLE" || s.State == "FINISH" || s.State == "FAILED" && (s.cancelled || s.manualStop && s.confirmed)
+}
+
+func (s printerSnapshot) fresh() bool {
+	return s.Connected && !s.StateAt.IsZero() && time.Since(s.StateAt) <= printerStateMaxAge
 }
 
 type printerClient struct {
@@ -126,6 +138,7 @@ func (p *printerClient) Disconnect() {
 	p.connected = nil
 	p.snapshot.Connected = false
 	p.snapshot.State = ""
+	p.snapshot.manualStop, p.snapshot.confirmed, p.snapshot.cancelled = false, false, false
 	p.snapshot.StateAt = time.Time{}
 	p.serial = ""
 	p.motion = false
@@ -137,6 +150,17 @@ func (p *printerClient) Disconnect() {
 		c.Disconnect(0)
 	}
 	p.notify(s)
+}
+
+func (p *printerClient) confirmManualStop() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.snapshot.Connected || !p.snapshot.manualStop || p.busy || p.activeTask || p.motion {
+		return false
+	}
+	// Permission alone never refreshes StateAt. Motion still requires pushall.
+	p.snapshot.confirmed = true
+	return true
 }
 
 func (p *printerClient) Snapshot() printerSnapshot {
@@ -223,10 +247,11 @@ func (p *printerClient) RequestFreshState(ctx context.Context) error {
 }
 
 func (p *printerClient) refreshIdle(ctx context.Context) error {
+	previous := p.Snapshot().reportNumber
 	if err := p.RequestFreshState(ctx); err != nil {
 		return err
 	}
-	return p.WaitForFreshIdle(ctx)
+	return p.waitIdleSince(ctx, &previous)
 }
 
 func (p *printerClient) startFreshMotion(ctx context.Context) error {
@@ -237,6 +262,10 @@ func (p *printerClient) startFreshMotion(ctx context.Context) error {
 }
 
 func (p *printerClient) WaitForFreshIdle(ctx context.Context) error {
+	return p.waitIdleSince(ctx, nil)
+}
+
+func (p *printerClient) waitIdleSince(ctx context.Context, previous *uint64) error {
 	timer := time.NewTimer(8 * time.Second)
 	defer timer.Stop()
 	ticker := time.NewTicker(100 * time.Millisecond)
@@ -246,11 +275,17 @@ func (p *printerClient) WaitForFreshIdle(ctx context.Context) error {
 		if !snapshot.Connected {
 			return errors.New("printer disconnected")
 		}
-		if !snapshot.StateAt.IsZero() && time.Since(snapshot.StateAt) <= printerStateMaxAge {
-			if snapshot.State == "IDLE" || snapshot.State == "FINISH" {
+		if snapshot.fresh() && (previous == nil || snapshot.reportNumber != *previous) {
+			if snapshot.idle() {
 				return nil
 			}
-			return errors.New("printer is not idle")
+			if snapshot.State == "FAILED" {
+				if snapshot.manualStop {
+					return errors.New("上次任务显示 FAILED。若为手动中断，请在设备面板确认打印头已停稳且机身无告警")
+				}
+				return fmt.Errorf("打印机状态 FAILED，无法确认安全停止（fail_reason=%s，print_error=%s），请在机身检查并清除告警", snapshot.failReason, snapshot.printError)
+			}
+			return fmt.Errorf("打印机未空闲（%s）", snapshot.State)
 		}
 		select {
 		case <-ctx.Done():
@@ -268,7 +303,7 @@ func (p *printerClient) StartMotion(ctx context.Context) error {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.busy || p.motion || p.activeTask || !p.snapshot.Connected || p.snapshot.StateAt.IsZero() || time.Since(p.snapshot.StateAt) > printerStateMaxAge || p.snapshot.State != "IDLE" && p.snapshot.State != "FINISH" {
+	if p.busy || p.motion || p.activeTask || !p.snapshot.fresh() || !p.snapshot.idle() {
 		return errors.New("printer state is not freshly idle")
 	}
 	p.motion = true
@@ -294,7 +329,7 @@ func (p *printerClient) EndSDTask() {
 
 func (p *printerClient) send(ctx context.Context, topic string, fields map[string]any, allowMotion bool) error {
 	p.mu.Lock()
-	freshIdle := p.snapshot.Connected && !p.snapshot.StateAt.IsZero() && time.Since(p.snapshot.StateAt) <= printerStateMaxAge && (p.snapshot.State == "IDLE" || p.snapshot.State == "FINISH")
+	freshIdle := p.snapshot.fresh() && p.snapshot.idle()
 	activeTask := p.motion || p.activeTask
 	if !freshIdle && !(allowMotion && activeTask && p.snapshot.Connected) {
 		p.mu.Unlock()
@@ -354,6 +389,9 @@ func (p *printerClient) handleReport(data []byte) {
 	var report struct {
 		Print struct {
 			State      string          `json:"gcode_state"`
+			FailReason json.RawMessage `json:"fail_reason"`
+			PrintError json.RawMessage `json:"print_error"`
+			HMS        json.RawMessage `json:"hms"`
 			SequenceID json.RawMessage `json:"sequence_id"`
 			Result     json.RawMessage `json:"result"`
 			Error      json.RawMessage `json:"error"`
@@ -365,8 +403,27 @@ func (p *printerClient) handleReport(data []byte) {
 	p.mu.Lock()
 	changed := false
 	if report.Print.State != "" {
-		p.snapshot.State = report.Print.State
+		p.snapshot.State = strings.ToUpper(strings.TrimSpace(report.Print.State))
+		p.snapshot.failReason = strings.Trim(string(report.Print.FailReason), `"`)
+		p.snapshot.printError = strings.Trim(string(report.Print.PrintError), `"`)
+		// 0x0300400C means task cancelled. Require an explicit clear
+		// alarm list in the same report; never treat generic FAILED as idle.
+		clear := p.snapshot.State == "FAILED" && strings.Join(strings.Fields(string(report.Print.HMS)), "") == "[]"
+		p.snapshot.cancelled = clear && p.snapshot.failReason == "50348044" &&
+			(p.snapshot.printError == "0" || p.snapshot.printError == "50348044")
+		p.snapshot.manualStop = clear && p.snapshot.failReason == "" && p.snapshot.printError == "0"
+		if !p.snapshot.manualStop {
+			p.snapshot.confirmed = false
+		}
+		p.snapshot.reportNumber++
 		p.snapshot.StateAt = time.Now()
+		changed = true
+	}
+	if report.Print.State == "" && (p.snapshot.cancelled || p.snapshot.manualStop) &&
+		(report.Print.HMS != nil && strings.Join(strings.Fields(string(report.Print.HMS)), "") != "[]" ||
+			report.Print.PrintError != nil && strings.Trim(string(report.Print.PrintError), `"`) != p.snapshot.printError ||
+			report.Print.FailReason != nil && strings.Trim(string(report.Print.FailReason), `"`) != p.snapshot.failReason) {
+		p.snapshot.cancelled, p.snapshot.manualStop, p.snapshot.confirmed = false, false, false
 		changed = true
 	}
 	var ack *commandResult
@@ -467,6 +524,7 @@ func (p *printerClient) disconnected(err error) {
 	p.mu.Lock()
 	p.snapshot.Connected = false
 	p.snapshot.State = ""
+	p.snapshot.manualStop, p.snapshot.confirmed, p.snapshot.cancelled = false, false, false
 	p.snapshot.StateAt = time.Time{}
 	p.motion = false
 	p.activeTask = false

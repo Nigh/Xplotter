@@ -95,14 +95,14 @@ func TestRunOutlineStopsAfterCompletedEdge(t *testing.T) {
 	start, final := point{15, 15}, point{}
 	moved, err = runOutline(context.Background(), p,
 		[5]point{{10, 10}, {20, 10}, {20, 20}, {10, 20}, {10, 10}},
-		start, 104, 256, 104, maxTravelFeed, nil,
+		start, 104, 256, 104, maxTravelFeed, func() bool { return len(commands) >= 6 },
 		func(position point, _ float64) { final = position },
 	)
-	if err != nil || !moved || !samePoint(final, start) {
-		t.Fatalf("outline ended at %+v, want start %+v; moved=%t, err=%v", final, start, moved, err)
+	if err != nil || !moved || !samePoint(final, point{20, 10}) || p.motion {
+		t.Fatalf("second lap stopped at %+v; moved=%t, motion=%t, err=%v", final, moved, p.motion, err)
 	}
-	if len(commands) == 0 || !strings.Contains(commands[len(commands)-1], "G0 X15.000 Y15.000") {
-		t.Fatalf("outline did not return to center: %q", commands)
+	if len(commands) != 6 || commands[4] != commands[0] || commands[5] != commands[1] {
+		t.Fatalf("expected a second lap without returning to center: %q", commands)
 	}
 	if _, err := runOutline(context.Background(), p,
 		[5]point{{10, 10}, {20, 10}, {20, 20}, {10, 20}, {10, 10}},
@@ -145,8 +145,86 @@ func TestWaitForFreshIdleWaitsForStatusReport(t *testing.T) {
 func TestWaitForFreshIdleRejectsFreshBusyState(t *testing.T) {
 	p := newPrinterClient(nil)
 	p.snapshot = printerSnapshot{Connected: true, State: "RUNNING", StateAt: time.Now()}
-	if err := p.WaitForFreshIdle(context.Background()); err == nil || err.Error() != "printer is not idle" {
+	if err := p.WaitForFreshIdle(context.Background()); err == nil || !strings.Contains(err.Error(), "RUNNING") {
 		t.Fatalf("busy state error = %v", err)
+	}
+}
+
+func TestRefreshAfterForcedStop(t *testing.T) {
+	p := newPrinterClient(nil)
+	p.snapshot = printerSnapshot{Connected: true, State: "RUNNING", StateAt: time.Now()}
+	p.connected = func() bool { return true }
+	p.publish = func(context.Context, string, []byte) error {
+		time.AfterFunc(time.Millisecond, func() {
+			p.handleReport([]byte(`{"print":{"gcode_state":"FAILED","fail_reason":"50348044","print_error":0,"hms":[]}}`))
+		})
+		return nil
+	}
+	if err := p.startFreshMotion(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	p.EndMotion()
+	p.handleReport([]byte(`{"print":{"hms":[{"code":1}]}}`))
+	if p.StartMotion(context.Background()) == nil {
+		t.Fatal("alarm did not revoke cancellation clearance")
+	}
+	for _, fields := range []string{
+		`"gcode_state":"FAILED"`,
+		`"gcode_state":"FAILED","fail_reason":50348044,"print_error":42,"hms":[]`,
+		`"gcode_state":"FAILED","fail_reason":50348044,"print_error":0`,
+		`"gcode_state":"PAUSE","fail_reason":50348044,"print_error":0,"hms":[]`,
+	} {
+		p.handleReport([]byte(`{"print":{` + fields + `}}`))
+		if p.StartMotion(context.Background()) == nil {
+			t.Fatalf("unsafe state allowed: %s", fields)
+		}
+	}
+}
+
+func TestManualStopWithoutReason(t *testing.T) {
+	p := newPrinterClient(nil)
+	p.snapshot.Connected = true
+	p.connected = func() bool { return true }
+	report := []byte(`{"print":{"gcode_state":"FAILED","print_error":0,"hms":[]}}`)
+	p.publish = func(context.Context, string, []byte) error { p.handleReport(report); return nil }
+	p.handleReport(report)
+	if p.StartMotion(context.Background()) == nil || !p.confirmManualStop() {
+		t.Fatal("missing manual confirmation gate")
+	}
+	if err := p.startFreshMotion(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	p.EndMotion()
+	p.handleReport([]byte(`{"print":{"hms":[{"code":1}]}}`))
+	if p.confirmManualStop() || p.StartMotion(context.Background()) == nil {
+		t.Fatal("active alarm accepted")
+	}
+	p.handleReport(report)
+	if p.Snapshot().idle() {
+		t.Fatal("confirmation survived alarm")
+	}
+	for _, msg := range []string{
+		`{"print":{"gcode_state":"FAILED","print_error":0}}`,
+		`{"print":{"gcode_state":"FAILED","print_error":1,"hms":[]}}`,
+		`{"print":{"gcode_state":"FAILED","print_error":0,"fail_reason":"42","hms":[]}}`,
+		`{"print":{"gcode_state":"RUNNING","print_error":0,"hms":[]}}`,
+	} {
+		p.handleReport([]byte(msg))
+		if p.confirmManualStop() {
+			t.Fatal(msg)
+		}
+	}
+}
+
+func TestRefreshNeverReusesCachedIdle(t *testing.T) {
+	p := newPrinterClient(nil)
+	p.snapshot = printerSnapshot{Connected: true, State: "IDLE", StateAt: time.Now().Add(-time.Second)}
+	p.connected = func() bool { return true }
+	p.publish = func(context.Context, string, []byte) error { return nil }
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	if err := p.refreshIdle(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("cached status accepted: %v", err)
 	}
 }
 
