@@ -221,6 +221,31 @@ func TestPreparePlotFitsCircularPathsAndEmitsArcs(t *testing.T) {
 	}
 }
 
+func TestPreparePlotRejectsArcThatBulgesFromStraightSVGEdge(t *testing.T) {
+	svg := `<svg width="800" height="600" xmlns="http://www.w3.org/2000/svg"><path d="m174.7,340.21436l0,2.4l-29.3,0c0,-0.3 -0.1,-0.7 -0.1,-1l0,-1.4l29.4,0z"/></svg>`
+	art, err := decodeSVG(strings.NewReader(svg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	options := traceOptions{WidthMM: 100, HeightMM: 75}
+	paths, err := traceSVGPaths(context.Background(), art, options, .08)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := defaultPlotConfig()
+	cfg.ImageWidth, cfg.ImageHeight = 100, 75
+	cfg.ArcTolerance, cfg.OutlineFirst = .02, true
+	preview, err := preparePlot(context.Background(), paths, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, arc := range preview.ArcPaths[0] {
+		if arc.start <= 1 && arc.end >= 2 {
+			t.Fatalf("arc %+v replaces straight SVG edge", arc)
+		}
+	}
+}
+
 func TestArcToleranceControlsSegmentReduction(t *testing.T) {
 	poly := make([]point, 65)
 	for i := range poly {
@@ -256,7 +281,11 @@ func TestArcFittingRejectsSharpCornersAndUnsafeBulges(t *testing.T) {
 	if _, err := fitPathArcs(ctx, corner, 0.1, bounds, true); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled arc fit error = %v", err)
 	}
-	clockwise := []point{{128, 100}, {120.929, 102.929}, {118, 110}, {120.929, 117.071}}
+	clockwise := make([]point, 32)
+	for i := range clockwise {
+		angle := -math.Pi/2 - 3*math.Pi/4*float64(i)/float64(len(clockwise)-1)
+		clockwise[i] = point{128 + 10*math.Cos(angle), 110 + 10*math.Sin(angle)}
+	}
 	if arcs, err := fitPathArcs(context.Background(), clockwise, 0.01, bounds, true); err != nil || len(arcs) != 1 || arcs[0].sweep >= 0 {
 		t.Fatalf("clockwise circle arcs = %v, error = %v", arcs, err)
 	}

@@ -283,13 +283,7 @@ func view() {
 		}
 	}, func(a, b appSettings) bool { return a == b })
 
-	ui.WatchFunc(func() [6]bool {
-		return [6]bool{a.showUnderlay.Get(), a.showContours.Get(), a.showHatches.Get(), a.showTravel.Get(), a.finalPreview.Get(), a.drawBorder.Get()}
-	}, func(_, _ [6]bool) {
-		if a.canvas.Valid() {
-			a.canvas.Repaint()
-		}
-	}, nil)
+	watchPreviewRepaint(a)
 
 	ui.WatchFunc(func() traceInput {
 		src := a.image.Get()
@@ -439,6 +433,16 @@ func view() {
 		preview := a.preview.Peek()
 		if len(preview.Paths) > 0 {
 			a.status.Set(previewReadyStatus(preview, a.arcFitting.Peek(), a.drawBorder.Peek()))
+		}
+	}, nil)
+}
+
+func watchPreviewRepaint(a *appState) {
+	ui.WatchFunc(func() [7]bool {
+		return [7]bool{a.showUnderlay.Get(), a.showContours.Get(), a.showHatches.Get(), a.showTravel.Get(), a.finalPreview.Get(), a.drawBorder.Get(), a.arcFitting.Get()}
+	}, func(_, _ [7]bool) {
+		if a.canvas.Valid() {
+			a.canvas.Repaint()
 		}
 	}, nil)
 }

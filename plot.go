@@ -515,6 +515,10 @@ func fitArcAt(ctx context.Context, poly []point, start int, tolerance, maxRadius
 		if math.Abs(nextSweep) > math.Pi+1e-9 {
 			break
 		}
+		// Circle-fitting vertices alone can turn a long straight chord into a bulging arc.
+		if radius-distanceToSegment(center, previous, p) > tolerance {
+			break
+		}
 		candidate := fittedArc{start: start, end: i, startPoint: p0, endPoint: p, center: center, radius: radius, sweep: nextSweep}
 		if uniquePoints >= 4 {
 			if !arcWithinBounds(candidate, bounds) {

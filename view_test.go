@@ -394,16 +394,22 @@ func TestDrawPlotPreviewRendersPolyline(t *testing.T) {
 
 func TestDrawPlotPreviewFollowsArcFittingToggle(t *testing.T) {
 	cfg := defaultPlotConfig()
-	poly := make([]point, 4)
-	for i, angle := range []float64{0, math.Pi / 6, math.Pi / 3, math.Pi / 2} {
-		poly[i] = point{128 + 70*math.Cos(angle), 128 + 70*math.Sin(angle)}
+	cfg.ArcTolerance = 0.5
+	makeArc := func(center point) []point {
+		path := make([]point, 8)
+		for i := range path {
+			angle := math.Pi / 2 * float64(i) / float64(len(path)-1)
+			path[i] = point{center.x + 70*math.Cos(angle), center.y + 70*math.Sin(angle)}
+		}
+		return path
 	}
-	preview, err := preparePlot(context.Background(), [][]point{poly}, cfg)
+	preview, err := preparePlotGrouped(context.Background(), [][]point{makeArc(point{128, 128}), makeArc(point{70, 70})}, 1, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(preview.ContourArcPaths) != 1 || len(preview.ContourArcPaths[0]) == 0 {
-		t.Fatalf("preview cached contour arcs = %v", preview.ContourArcPaths)
+	if len(preview.ContourArcPaths) != 1 || len(preview.ContourArcPaths[0]) == 0 ||
+		len(preview.HatchArcPaths) != 1 || len(preview.HatchArcPaths[0]) == 0 {
+		t.Fatal("preview did not cache contour and hatch arcs")
 	}
 
 	state := &appState{
@@ -413,42 +419,45 @@ func TestDrawPlotPreviewFollowsArcFittingToggle(t *testing.T) {
 		penWidth: ui.NewSignal(.35), minStroke: ui.NewSignal(.5),
 		penDownZ: ui.NewSignal(0.0), penUpZ: ui.NewSignal(4.0),
 		drawFeed: ui.NewSignal(1200.0), travelFeed: ui.NewSignal(3000.0),
-		homed: ui.NewSignal(false), zeroSet: ui.NewSignal(true), outlineFirst: ui.NewSignal(false),
-		showUnderlay: ui.NewSignal(false), showContours: ui.NewSignal(true), showHatches: ui.NewSignal(false),
+		homed: ui.NewSignal(false), zeroSet: ui.NewSignal(true), outlineFirst: ui.NewSignal(false), drawBorder: ui.NewSignal(false),
+		showUnderlay: ui.NewSignal(false), showContours: ui.NewSignal(true), showHatches: ui.NewSignal(true),
 		showTravel: ui.NewSignal(false), finalPreview: ui.NewSignal(true),
 		preview: ui.NewSignalFunc(preview, func(plotPreview, plotPreview) bool { return false }),
 	}
-	render := func(enabled bool) image.Image {
-		state.arcFitting.Set(enabled)
-		tt := ui.NewTester(func() {
-			ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Draw(func(p *ui.Painter, r ui.Rect) {
-				drawPlotPreview(state, p, r)
-			})
-		}, 256, 256)
-		tt.Frame()
-		img := tt.Image()
-		tt.Close()
-		return img
+	tt := ui.NewTester(func() {
+		state.canvas = ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).
+			Ref(&state.canvas).
+			Draw(func(p *ui.Painter, r ui.Rect) { drawPlotPreview(state, p, r) })
+		watchPreviewRepaint(state)
+	}, 1024, 1024)
+	t.Cleanup(tt.Close)
+	tt.Frame()
+
+	bed := layoutPreviewBed(ui.Rect{W: 1024, H: 1024}, cfg.BedSize)
+	pixelForArc := func(center point) (int, int) {
+		curvePoint := point{center.x + 70*math.Cos(math.Pi/28), center.y + 70*math.Sin(math.Pi/28)}
+		canvasPoint := previewCanvasPoint(curvePoint, cfg, 0, 0, 1, bed)
+		return int(math.Round(float64(canvasPoint[0]))), int(math.Round(float64(canvasPoint[1])))
 	}
-	bed := layoutPreviewBed(ui.Rect{W: 256, H: 256}, cfg.BedSize)
-	angle := math.Pi / 12
-	curvePoint := point{128 + 70*math.Cos(angle), 128 + 70*math.Sin(angle)}
-	canvasPoint := previewCanvasPoint(curvePoint, cfg, 0, 0, 1, bed)
-	x, y := int(math.Round(float64(canvasPoint[0]))), int(math.Round(float64(canvasPoint[1])))
-	isDark := func(img image.Image) bool {
+	contourX, contourY := pixelForArc(point{128, 128})
+	hatchX, hatchY := pixelForArc(point{70, 70})
+	isDark := func(img image.Image, x, y int) bool {
 		r, g, b, _ := img.At(x, y).RGBA()
 		return r < 50000 && g < 55000 && b < 60000
 	}
-	offImage, onImage := render(false), render(true)
-	if isDark(offImage) {
-		t.Fatal("arc fitting off preview shows fitted curve")
+	check := func(img image.Image, expected bool) {
+		t.Helper()
+		if isDark(img, contourX, contourY) != expected || isDark(img, hatchX, hatchY) != expected {
+			t.Fatalf("contour/hatch arc pixels do not match enabled=%v", expected)
+		}
 	}
-	if !isDark(onImage) {
-		t.Fatal("arc fitting on preview does not show fitted curve")
-	}
-	if isDark(render(false)) {
-		t.Fatal("disabling arc fitting did not restore original polyline")
-	}
+	check(tt.Image(), false)
+	state.arcFitting.Set(true)
+	tt.Frame()
+	check(tt.Image(), true)
+	state.arcFitting.Set(false)
+	tt.Frame()
+	check(tt.Image(), false)
 }
 
 func TestFinalPreviewHidesTravelAndClippedPaths(t *testing.T) {
