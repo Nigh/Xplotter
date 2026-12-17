@@ -138,7 +138,7 @@ type appState struct {
 	imageX, imageY, imageScale                                            *ui.Signal[float64]
 	vectorTolerance                                                       *ui.Signal[float64]
 	arcTolerance, penWidth, minStroke                                     *ui.Signal[float64]
-	hatchSpacing, hatchAngle, edgeThreshold                               *ui.Signal[float64]
+	hatchSpacing, hatchAngle, hatchInsetMultiplier, edgeThreshold         *ui.Signal[float64]
 	whiteThreshold, contourLevels, flowSpacing                            *ui.Signal[float64]
 	penDownZ, penUpZ                                                      *ui.Signal[float64]
 	drawFeed, travelFeed                                                  *ui.Signal[float64]
@@ -311,18 +311,19 @@ func view() {
 					Sharpen:     a.sharpen.Get(),
 					Invert:      a.invert.Get(),
 				},
-				Hatch:          a.hatch.Get(),
-				CrossHatch:     a.crossHatch.Get(),
-				WidthMM:        width,
-				HeightMM:       height,
-				HatchSpacingMM: a.hatchSpacing.Get(),
-				HatchAngleDeg:  a.hatchAngle.Get(),
-				PenWidthMM:     a.penWidth.Get(),
-				EdgeThreshold:  a.edgeThreshold.Get(),
-				WhiteThreshold: a.whiteThreshold.Get(),
-				ContourLevels:  int(math.Round(a.contourLevels.Get())),
-				FlowSpacingMM:  a.flowSpacing.Get(),
-				MinStrokeMM:    a.minStroke.Get(),
+				Hatch:                a.hatch.Get(),
+				CrossHatch:           a.crossHatch.Get(),
+				WidthMM:              width,
+				HeightMM:             height,
+				HatchSpacingMM:       a.hatchSpacing.Get(),
+				HatchAngleDeg:        a.hatchAngle.Get(),
+				HatchInsetMultiplier: a.hatchInsetMultiplier.Get(),
+				PenWidthMM:           a.penWidth.Get(),
+				EdgeThreshold:        a.edgeThreshold.Get(),
+				WhiteThreshold:       a.whiteThreshold.Get(),
+				ContourLevels:        int(math.Round(a.contourLevels.Get())),
+				FlowSpacingMM:        a.flowSpacing.Get(),
+				MinStrokeMM:          a.minStroke.Get(),
 			},
 		}
 	}, func(input, _ traceInput) {
@@ -495,7 +496,8 @@ func newAppState(ctx *ui.Context) *appState {
 		imageX:          ui.NewSignal(0.0), imageY: ui.NewSignal(0.0), imageScale: ui.NewSignal(100.0),
 		arcTolerance: ui.NewSignal(settings.ArcTolerance),
 		penWidth:     ui.NewSignal(settings.PenWidth), minStroke: ui.NewSignal(settings.MinStroke),
-		hatchSpacing: ui.NewSignal(settings.HatchSpacing), hatchAngle: ui.NewSignal(settings.HatchAngle), edgeThreshold: ui.NewSignal(settings.EdgeThreshold),
+		hatchSpacing: ui.NewSignal(settings.HatchSpacing), hatchAngle: ui.NewSignal(settings.HatchAngle),
+		hatchInsetMultiplier: ui.NewSignal(settings.HatchInsetMultiplier), edgeThreshold: ui.NewSignal(settings.EdgeThreshold),
 		whiteThreshold: ui.NewSignal(settings.WhiteThreshold), contourLevels: ui.NewSignal(settings.ContourLevels), flowSpacing: ui.NewSignal(settings.FlowSpacing),
 		penDownZ: ui.NewSignal(settings.PenDownZ), penUpZ: ui.NewSignal(settings.PenUpZ),
 		drawFeed: ui.NewSignal(settings.DrawFeed), travelFeed: ui.NewSignal(settings.TravelFeed),
@@ -679,6 +681,9 @@ func settingsPanel(a *appState) {
 					labeledSlider("主排线角度", a.hatchAngle, -90, 90, 5,
 						func(v float64) string { return fmt.Sprintf("%.0f°", v) },
 						"单向排线或写实素描第一遍排线的倾斜方向，默认 45°", locked)
+					labeledSlider("排线端点收缩倍数", a.hatchInsetMultiplier, minHatchInsetMultiplier, maxHatchInsetMultiplier, 0.05,
+						func(v float64) string { return fmt.Sprintf("%.2f×", v) },
+						"每端内缩量 = 笔尖线宽 × 此倍数；范围 0.5–2 倍", locked)
 					ui.Show(func() bool {
 						return selectedMode(a.mode.Get()) == modeAnimeLineHatch
 					}, func() {

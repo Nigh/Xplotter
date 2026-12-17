@@ -19,6 +19,9 @@ const traceMaxPixels = 32_000_000
 const traceMaxSide = 1600
 const traceMaxBytes = 128 << 20
 const defaultMinStrokeMM = 0.5
+const defaultHatchInsetMultiplier = 1.0
+const minHatchInsetMultiplier = 0.5
+const maxHatchInsetMultiplier = 2.0
 
 func decodeTraceImage(src io.Reader) (image.Image, error) {
 	if src == nil {
@@ -84,6 +87,9 @@ func (opt traceOptions) withDefaults() traceOptions {
 	if opt.PenWidthMM == 0 {
 		opt.PenWidthMM = 0.35
 	}
+	if opt.HatchInsetMultiplier == 0 {
+		opt.HatchInsetMultiplier = defaultHatchInsetMultiplier
+	}
 	if opt.WhiteThreshold == 0 {
 		opt.WhiteThreshold = 242
 	}
@@ -148,6 +154,9 @@ func traceWithContourCount(ctx context.Context, src image.Image, opt traceOption
 
 	minStroke := opt.MinStrokeMM
 	opt = opt.withDefaults()
+	if !finiteTrace(opt.HatchInsetMultiplier) || opt.HatchInsetMultiplier < minHatchInsetMultiplier || opt.HatchInsetMultiplier > maxHatchInsetMultiplier {
+		return nil, errors.New("trace: hatch inset multiplier must be within 0.5..2")
+	}
 
 	r, err := buildTraceRaster(ctx, src, opt.Preprocess, traceMaxSide)
 	if err != nil {
@@ -182,7 +191,7 @@ func traceWithContourCount(ctx context.Context, src image.Image, opt traceOption
 			return nil, err
 		}
 		contourCount = len(paths)
-		hatch := hatchPaths(ctx, r, opt, true)
+		hatch := hatchPaths(ctx, r, opt, true, paths)
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -200,7 +209,7 @@ func traceWithContourCount(ctx context.Context, src image.Image, opt traceOption
 		}
 		contourCount = len(paths)
 		if opt.Hatch {
-			paths = append(paths, hatchPaths(ctx, r, opt, true)...)
+			paths = append(paths, hatchPaths(ctx, r, opt, true, paths)...)
 		}
 
 	case modeAnimeSkeleton:
@@ -215,7 +224,7 @@ func traceWithContourCount(ctx context.Context, src image.Image, opt traceOption
 		}
 		contourCount = len(paths)
 		if opt.Hatch {
-			paths = append(paths, hatchPaths(ctx, r, opt, true)...)
+			paths = append(paths, hatchPaths(ctx, r, opt, true, paths)...)
 		}
 
 	case modeAnimeCelContours:
@@ -225,7 +234,7 @@ func traceWithContourCount(ctx context.Context, src image.Image, opt traceOption
 		}
 		contourCount = len(paths)
 		if opt.Hatch {
-			paths = append(paths, hatchPaths(ctx, r, opt, true)...)
+			paths = append(paths, hatchPaths(ctx, r, opt, true, paths)...)
 		}
 
 	case modeRealisticSketch:
@@ -245,7 +254,7 @@ func traceWithContourCount(ctx context.Context, src image.Image, opt traceOption
 			return nil, err
 		}
 		contourCount = len(paths)
-		hatch := crossHatchPaths(ctx, r, opt)
+		hatch := crossHatchPaths(ctx, r, opt, paths)
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -624,7 +633,7 @@ func sampleLumBilinear(r traceRaster, xMM, yMM, widthMM, heightMM, white float64
 	return (v00*(1-tx)+v10*tx)*(1-ty) + (v01*(1-tx)+v11*tx)*ty
 }
 
-func scanDirectionalHatch(ctx context.Context, r traceRaster, widthMM, heightMM, spacingMM, angleDeg, white, stepMM float64, accept func(lineIdx int, lum float64) bool) [][]point {
+func scanDirectionalHatch(ctx context.Context, r traceRaster, widthMM, heightMM, spacingMM, angleDeg, white, stepMM float64, accept func(lineIdx int, lum float64) bool, clearanceMask []bool) [][]point {
 	if spacingMM <= 0 || widthMM <= 0 || heightMM <= 0 {
 		return nil
 	}
@@ -674,6 +683,8 @@ func scanDirectionalHatch(ctx context.Context, r traceRaster, widthMM, heightMM,
 		}
 		steps := max(1, int(math.Ceil(span/stepMM)))
 		var current []point
+		var previousColor tracePixel
+		hasPreviousColor := false
 		flush := func() {
 			if len(current) > 1 {
 				out = append(out, current)
@@ -691,21 +702,210 @@ func scanDirectionalHatch(ctx context.Context, r traceRaster, widthMM, heightMM,
 			x = max(0, min(widthMM, x))
 			y = max(0, min(heightMM, y))
 			lum := sampleLumBilinear(r, x, y, widthMM, heightMM, white)
-			if !accept(lineIdx, lum) {
+			pixelIndex := hatchPixelIndex(r, x, y, widthMM, heightMM)
+			if !accept(lineIdx, lum) || clearanceMaskAt(clearanceMask, pixelIndex) {
 				flush()
+				hasPreviousColor = false
 				continue
+			}
+			color := r.pix[pixelIndex]
+			if hasPreviousColor && hatchColorsDiffer(previousColor, color) {
+				flush()
 			}
 			p := point{x, heightMM - y}
 			if len(current) == 0 || !samePoint(current[len(current)-1], p) {
 				current = append(current, p)
 			}
+			previousColor, hasPreviousColor = color, true
 		}
 		flush()
 	}
 	return out
 }
 
-func hatchPaths(ctx context.Context, r traceRaster, opt traceOptions, celTones bool) [][]point {
+func hatchPixelIndex(r traceRaster, xMM, yMM, widthMM, heightMM float64) int {
+	cw, ch := r.w-2, r.h-2
+	px := min(cw-1, max(0, int(xMM/widthMM*float64(cw))))
+	py := min(ch-1, max(0, int(yMM/heightMM*float64(ch))))
+	return (py+1)*r.w + px + 1
+}
+
+func clearanceMaskAt(mask []bool, index int) bool {
+	return index >= 0 && index < len(mask) && mask[index]
+}
+
+// ponytail: ignore opponent-color deltas below 16 levels; expose threshold only if real inputs need softer boundaries.
+func hatchColorsDiffer(a, b tracePixel) bool {
+	dr := (int(a.r) - int(a.g)) - (int(b.r) - int(b.g))
+	dg := (int(a.g) - int(a.b)) - (int(b.g) - int(b.b))
+	db := (int(a.b) - int(a.r)) - (int(b.b) - int(b.r))
+	return dr*dr+dg*dg+db*db > 3*16*16
+}
+
+func trimHatchPaths(paths [][]point, inset float64) [][]point {
+	if inset <= 0 {
+		return paths
+	}
+	out := paths[:0]
+	for _, poly := range paths {
+		poly = trimPolylineEnds(poly, inset)
+		if len(poly) > 1 {
+			out = append(out, poly)
+		}
+	}
+	return out
+}
+
+func trimPolylineEnds(poly []point, inset float64) []point {
+	if len(poly) < 2 || inset <= 0 {
+		return poly
+	}
+	total := 0.0
+	for i := 1; i < len(poly); i++ {
+		total += math.Hypot(poly[i].x-poly[i-1].x, poly[i].y-poly[i-1].y)
+	}
+	if total <= 2*inset {
+		return nil
+	}
+	start, startIndex, remaining := poly[0], 0, inset
+	for i := 0; i < len(poly)-1; i++ {
+		length := math.Hypot(poly[i+1].x-poly[i].x, poly[i+1].y-poly[i].y)
+		if length <= 1e-12 {
+			continue
+		}
+		if remaining < length {
+			t := remaining / length
+			start = point{poly[i].x + (poly[i+1].x-poly[i].x)*t, poly[i].y + (poly[i+1].y-poly[i].y)*t}
+			startIndex = i
+			break
+		}
+		remaining -= length
+		start, startIndex = poly[i+1], i+1
+	}
+	end, endIndex, remaining := poly[len(poly)-1], len(poly)-1, inset
+	for i := len(poly) - 1; i > 0; i-- {
+		length := math.Hypot(poly[i].x-poly[i-1].x, poly[i].y-poly[i-1].y)
+		if length <= 1e-12 {
+			continue
+		}
+		if remaining < length {
+			t := remaining / length
+			end = point{poly[i].x + (poly[i-1].x-poly[i].x)*t, poly[i].y + (poly[i-1].y-poly[i].y)*t}
+			endIndex = i
+			break
+		}
+		remaining -= length
+		end, endIndex = poly[i-1], i-1
+	}
+	if startIndex == endIndex {
+		poly[startIndex], poly[startIndex+1] = start, end
+		return poly[startIndex : startIndex+2]
+	}
+	if startIndex > endIndex {
+		return nil
+	}
+	trimmed := poly[startIndex : endIndex+1]
+	trimmed[0], trimmed[len(trimmed)-1] = start, end
+	return trimmed
+}
+
+// ponytail: fixed ±22.5° alignment and square dilation; use exact vector clearance if over-clearance matters.
+func hatchContourClearanceMask(ctx context.Context, r traceRaster, contours [][]point, widthMM, heightMM, angleDeg, clearanceMM float64) []bool {
+	cw, ch := r.w-2, r.h-2
+	if len(contours) == 0 || cw <= 0 || ch <= 0 || widthMM <= 0 || heightMM <= 0 || clearanceMM <= 0 {
+		return nil
+	}
+	source := make([]bool, r.w*r.h)
+	aligned := math.Cos(math.Pi / 8)
+	hatchAngle := -angleDeg * math.Pi / 180
+	found := false
+	for pathIndex, poly := range contours {
+		if pathIndex&127 == 0 && ctx.Err() != nil {
+			return nil
+		}
+		for i := 1; i < len(poly); i++ {
+			dx, dy := poly[i].x-poly[i-1].x, poly[i].y-poly[i-1].y
+			if math.Hypot(dx, dy) <= 1e-12 || math.Abs(math.Cos(math.Atan2(dy, dx)-hatchAngle)) < aligned {
+				continue
+			}
+			x0 := 1 + poly[i-1].x/widthMM*float64(cw)
+			y0 := 1 + (heightMM-poly[i-1].y)/heightMM*float64(ch)
+			x1 := 1 + poly[i].x/widthMM*float64(cw)
+			y1 := 1 + (heightMM-poly[i].y)/heightMM*float64(ch)
+			steps := max(1, int(math.Ceil(math.Max(math.Abs(x1-x0), math.Abs(y1-y0)))))
+			for step := 0; step <= steps; step++ {
+				if step&4095 == 0 && ctx.Err() != nil {
+					return nil
+				}
+				t := float64(step) / float64(steps)
+				x := max(0, min(r.w-1, int(math.Round(x0+(x1-x0)*t))))
+				y := max(0, min(r.h-1, int(math.Round(y0+(y1-y0)*t))))
+				source[y*r.w+x] = true
+				found = true
+			}
+		}
+	}
+	if !found {
+		return nil
+	}
+	rx := min(cw, max(0, int(math.Ceil(clearanceMM*float64(cw)/widthMM))))
+	ry := min(ch, max(0, int(math.Ceil(clearanceMM*float64(ch)/heightMM))))
+	return dilateHatchMask(ctx, source, r.w, r.h, rx, ry)
+}
+
+func dilateHatchMask(ctx context.Context, source []bool, width, height, rx, ry int) []bool {
+	horizontal := make([]bool, len(source))
+	result := make([]bool, len(source))
+	for y := 0; y < height; y++ {
+		if y&31 == 0 && ctx.Err() != nil {
+			return nil
+		}
+		count := 0
+		for x := 0; x <= min(rx, width-1); x++ {
+			if source[y*width+x] {
+				count++
+			}
+		}
+		for x := 0; x < width; x++ {
+			horizontal[y*width+x] = count > 0
+			if x+1 < width {
+				remove, add := x-rx, x+rx+1
+				if remove >= 0 && source[y*width+remove] {
+					count--
+				}
+				if add < width && source[y*width+add] {
+					count++
+				}
+			}
+		}
+	}
+	for x := 0; x < width; x++ {
+		if x&31 == 0 && ctx.Err() != nil {
+			return nil
+		}
+		count := 0
+		for y := 0; y <= min(ry, height-1); y++ {
+			if horizontal[y*width+x] {
+				count++
+			}
+		}
+		for y := 0; y < height; y++ {
+			result[y*width+x] = count > 0
+			if y+1 < height {
+				remove, add := y-ry, y+ry+1
+				if remove >= 0 && horizontal[remove*width+x] {
+					count--
+				}
+				if add < height && horizontal[add*width+x] {
+					count++
+				}
+			}
+		}
+	}
+	return result
+}
+
+func hatchPaths(ctx context.Context, r traceRaster, opt traceOptions, celTones bool, contours [][]point) [][]point {
 	spacing := math.Max(opt.HatchSpacingMM, opt.PenWidthMM)
 	if spacing <= 0 {
 		return nil
@@ -715,6 +915,7 @@ func hatchPaths(ctx context.Context, r traceRaster, opt traceOptions, celTones b
 	stepMM = max(0.12, stepMM)
 	angle := opt.HatchAngleDeg
 	white := opt.WhiteThreshold
+	clearance := hatchContourClearanceMask(ctx, r, contours, opt.WidthMM, opt.HeightMM, angle, opt.PenWidthMM)
 
 	primary := scanDirectionalHatch(ctx, r, opt.WidthMM, opt.HeightMM, spacing, angle, white, stepMM, func(lineIdx int, lum float64) bool {
 		if lum >= white {
@@ -737,18 +938,20 @@ func hatchPaths(ctx context.Context, r traceRaster, opt traceOptions, celTones b
 			return lineIdx%2 == 0
 		}
 		return true
-	})
+	}, clearance)
 
 	if !opt.CrossHatch {
-		return primary
+		return trimHatchPaths(primary, opt.PenWidthMM*opt.HatchInsetMultiplier)
 	}
-	cross := scanDirectionalHatch(ctx, r, opt.WidthMM, opt.HeightMM, spacing*1.2, angle-90, white, stepMM, func(lineIdx int, lum float64) bool {
+	crossAngle := angle - 90
+	crossClearance := hatchContourClearanceMask(ctx, r, contours, opt.WidthMM, opt.HeightMM, crossAngle, opt.PenWidthMM)
+	cross := scanDirectionalHatch(ctx, r, opt.WidthMM, opt.HeightMM, spacing*1.2, crossAngle, white, stepMM, func(lineIdx int, lum float64) bool {
 		return lum < white*0.36
-	})
-	return append(primary, cross...)
+	}, crossClearance)
+	return trimHatchPaths(append(primary, cross...), opt.PenWidthMM*opt.HatchInsetMultiplier)
 }
 
-func crossHatchPaths(ctx context.Context, r traceRaster, opt traceOptions) [][]point {
+func crossHatchPaths(ctx context.Context, r traceRaster, opt traceOptions, contours [][]point) [][]point {
 	spacing := math.Max(opt.HatchSpacingMM, opt.PenWidthMM)
 	if spacing <= 0 {
 		return nil
@@ -760,6 +963,7 @@ func crossHatchPaths(ctx context.Context, r traceRaster, opt traceOptions) [][]p
 
 	var all [][]point
 	// Pass 1: primary angle covering midtones + shadows
+	p1Clearance := hatchContourClearanceMask(ctx, r, contours, opt.WidthMM, opt.HeightMM, angle, opt.PenWidthMM)
 	p1 := scanDirectionalHatch(ctx, r, opt.WidthMM, opt.HeightMM, spacing, angle, white, stepMM, func(lineIdx int, lum float64) bool {
 		if lum >= white {
 			return false
@@ -768,19 +972,23 @@ func crossHatchPaths(ctx context.Context, r traceRaster, opt traceOptions) [][]p
 			return lineIdx%2 == 0
 		}
 		return true
-	})
+	}, p1Clearance)
 	all = append(all, p1...)
 
 	// Pass 2: perpendicular cross-hatching in mid-dark and shadow regions
-	p2 := scanDirectionalHatch(ctx, r, opt.WidthMM, opt.HeightMM, spacing*1.15, angle-90, white, stepMM, func(lineIdx int, lum float64) bool {
+	p2Angle := angle - 90
+	p2Clearance := hatchContourClearanceMask(ctx, r, contours, opt.WidthMM, opt.HeightMM, p2Angle, opt.PenWidthMM)
+	p2 := scanDirectionalHatch(ctx, r, opt.WidthMM, opt.HeightMM, spacing*1.15, p2Angle, white, stepMM, func(lineIdx int, lum float64) bool {
 		return lum < white*0.52
-	})
+	}, p2Clearance)
 	all = append(all, p2...)
 
 	// Pass 3: horizontal accent pass only in deepest blacks
-	p3 := scanDirectionalHatch(ctx, r, opt.WidthMM, opt.HeightMM, spacing*1.35, 0, white, stepMM, func(lineIdx int, lum float64) bool {
+	p3Angle := 0.0
+	p3Clearance := hatchContourClearanceMask(ctx, r, contours, opt.WidthMM, opt.HeightMM, p3Angle, opt.PenWidthMM)
+	p3 := scanDirectionalHatch(ctx, r, opt.WidthMM, opt.HeightMM, spacing*1.35, p3Angle, white, stepMM, func(lineIdx int, lum float64) bool {
 		return lum < white*0.22
-	})
+	}, p3Clearance)
 	all = append(all, p3...)
-	return all
+	return trimHatchPaths(all, opt.PenWidthMM*opt.HatchInsetMultiplier)
 }

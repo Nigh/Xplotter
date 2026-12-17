@@ -61,7 +61,7 @@ func TestNativeViewKeepsMotionDisabledWithoutPrinter(t *testing.T) {
 	if !ok || importButton.Disabled {
 		t.Fatalf("image import must stay available offline: %+v", importButton)
 	}
-	for _, required := range []string{"亮度", "对比度", "Gamma（中间调）", "保边降噪", "最小落笔长度 mm", "最密排线间距 mm", "纯白留白阈值", "圆弧拟合（减少 G-code 线段）", "圆弧拟合误差 mm", "未就绪：请先连接打印机"} {
+	for _, required := range []string{"亮度", "对比度", "Gamma（中间调）", "保边降噪", "最小落笔长度 mm", "最密排线间距 mm", "排线端点收缩倍数", "纯白留白阈值", "圆弧拟合（减少 G-code 线段）", "圆弧拟合误差 mm", "未就绪：请先连接打印机"} {
 		if !tt.HasText(required) {
 			t.Errorf("missing expected control/explanation %q", required)
 		}
@@ -82,6 +82,43 @@ func TestNativeViewKeepsMotionDisabledWithoutPrinter(t *testing.T) {
 	}
 	if writes := tt.OwnedWrites(); len(writes) > 0 {
 		t.Errorf("reactive computations wrote signals: %v", writes)
+	}
+}
+
+func TestHatchInsetMultiplierSliderRangeAndInput(t *testing.T) {
+	configDir := t.TempDir()
+	t.Setenv("APPDATA", configDir)
+	t.Setenv("XDG_CONFIG_HOME", configDir)
+
+	var state *appState
+	tt := ui.NewTester(func() {
+		state = newAppState(ui.Current())
+		settingsPanel(state)
+	}, 420, 1800)
+	t.Cleanup(func() {
+		tt.Close()
+		if state != nil {
+			state.closeLife()
+		}
+	})
+	tt.Frame()
+
+	slider, ok := tt.AccessByRole(ui.RoleSlider, "排线端点收缩倍数")
+	if !ok {
+		t.Fatal("hatch inset multiplier slider missing")
+	}
+	if slider.Min != minHatchInsetMultiplier || slider.Max != maxHatchInsetMultiplier ||
+		slider.Step != 0.05 || slider.Now != defaultHatchInsetMultiplier || slider.Bounds.Empty() {
+		t.Fatalf("slider = %+v", slider)
+	}
+
+	tt.ClickAt(ui.Point{
+		X: slider.Bounds.X + slider.Bounds.W*.75,
+		Y: slider.Bounds.Y + slider.Bounds.H/2,
+	})
+	tt.Frame()
+	if got := state.hatchInsetMultiplier.Peek(); got <= defaultHatchInsetMultiplier || got > maxHatchInsetMultiplier {
+		t.Fatalf("slider input set multiplier to %v", got)
 	}
 }
 

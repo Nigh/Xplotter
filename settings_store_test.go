@@ -16,6 +16,7 @@ func TestAppSettingsStoreRoundTrip(t *testing.T) {
 	want.Contrast = 1.4
 	want.Denoise = 1.25
 	want.ArcTolerance = 0.125
+	want.HatchInsetMultiplier = 1.75
 	want.PenDownZ = 90
 	want.PenUpZ = 94
 	want.OutlineFirst = true
@@ -42,8 +43,10 @@ func TestAppSettingsCapsLegacyFeedValues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.DrawFeed != maxDrawFeed || got.TravelFeed != maxTravelFeed || got.ArcTolerance != defaultArcToleranceMM {
-		t.Fatalf("legacy values = feeds %v/%v, arc tolerance %v", got.DrawFeed, got.TravelFeed, got.ArcTolerance)
+	if got.DrawFeed != maxDrawFeed || got.TravelFeed != maxTravelFeed ||
+		got.ArcTolerance != defaultArcToleranceMM || got.HatchInsetMultiplier != defaultHatchInsetMultiplier {
+		t.Fatalf("legacy values = feeds %v/%v, arc tolerance %v, hatch inset multiplier %v",
+			got.DrawFeed, got.TravelFeed, got.ArcTolerance, got.HatchInsetMultiplier)
 	}
 }
 
@@ -58,6 +61,16 @@ func TestAppSettingsMissingFileUsesDefaultsAndRejectsInvalidValues(t *testing.T)
 	}
 	if _, err := readAppSettingsFile(path); err == nil {
 		t.Fatal("invalid saved settings were accepted")
+	}
+}
+
+func TestAppSettingsRejectsHatchInsetMultiplierOutsideRange(t *testing.T) {
+	for _, value := range []float64{minHatchInsetMultiplier - .01, maxHatchInsetMultiplier + .01} {
+		settings := defaultAppSettings()
+		settings.HatchInsetMultiplier = value
+		if err := settings.validate(); err == nil {
+			t.Fatalf("accepted hatch inset multiplier %v", value)
+		}
 	}
 }
 
@@ -83,6 +96,7 @@ func TestAppSettingsRestoreIntoSignals(t *testing.T) {
 	want.Brightness = -30
 	want.Denoise = 2
 	want.ArcTolerance = 0.12
+	want.HatchInsetMultiplier = 1.5
 	want.PenDownZ = 89.5
 	want.PenUpZ = 94.5
 	path, err := userAppFilePath("settings.json")
@@ -107,8 +121,10 @@ func TestAppSettingsRestoreIntoSignals(t *testing.T) {
 	tt.Frame()
 	if state.mode.Peek() != want.Mode || state.brightness.Peek() != want.Brightness ||
 		state.denoise.Peek() != want.Denoise || state.arcTolerance.Peek() != want.ArcTolerance ||
+		state.hatchInsetMultiplier.Peek() != want.HatchInsetMultiplier ||
 		state.penDownZ.Peek() != want.PenDownZ || state.penUpZ.Peek() != want.PenUpZ {
-		t.Fatalf("restored values: mode=%q brightness=%v denoise=%v arc-tolerance=%v pen-down=%v pen-up=%v",
-			state.mode.Peek(), state.brightness.Peek(), state.denoise.Peek(), state.arcTolerance.Peek(), state.penDownZ.Peek(), state.penUpZ.Peek())
+		t.Fatalf("restored values: mode=%q brightness=%v denoise=%v arc-tolerance=%v hatch-inset=%v pen-down=%v pen-up=%v",
+			state.mode.Peek(), state.brightness.Peek(), state.denoise.Peek(), state.arcTolerance.Peek(),
+			state.hatchInsetMultiplier.Peek(), state.penDownZ.Peek(), state.penUpZ.Peek())
 	}
 }

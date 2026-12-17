@@ -17,18 +17,19 @@ import (
 
 func traceTestOptions(mode traceMode) traceOptions {
 	return traceOptions{
-		Mode:           mode,
-		Preprocess:     defaultPreprocessOptions(),
-		WidthMM:        100,
-		HeightMM:       100,
-		HatchSpacingMM: 2,
-		HatchAngleDeg:  45,
-		PenWidthMM:     .35,
-		EdgeThreshold:  50,
-		WhiteThreshold: 245,
-		ContourLevels:  5,
-		FlowSpacingMM:  1.2,
-		MinStrokeMM:    0.5,
+		Mode:                 mode,
+		Preprocess:           defaultPreprocessOptions(),
+		WidthMM:              100,
+		HeightMM:             100,
+		HatchSpacingMM:       2,
+		HatchAngleDeg:        45,
+		HatchInsetMultiplier: defaultHatchInsetMultiplier,
+		PenWidthMM:           .35,
+		EdgeThreshold:        50,
+		WhiteThreshold:       245,
+		ContourLevels:        5,
+		FlowSpacingMM:        1.2,
+		MinStrokeMM:          0.5,
 	}
 }
 
@@ -447,21 +448,21 @@ func TestTraceRecomputesHatchesAtImageScale(t *testing.T) {
 }
 
 func TestHatchSpacingAndWhiteThreshold(t *testing.T) {
-	raster := traceRaster{w: 12, h: 12, lum: make([]float64, 12*12)}
+	raster := traceRaster{w: 12, h: 12, pix: make([]tracePixel, 12*12), lum: make([]float64, 12*12)}
 	options := traceTestOptions(modeAnimeLineHatch)
 	options.WidthMM, options.HeightMM = 10, 10
 	options.HatchSpacingMM = .5
-	dense := hatchPaths(context.Background(), raster, options, true)
+	dense := hatchPaths(context.Background(), raster, options, true, nil)
 	options.HatchSpacingMM = 2
-	sparse := hatchPaths(context.Background(), raster, options, true)
+	sparse := hatchPaths(context.Background(), raster, options, true, nil)
 	if len(dense) <= len(sparse) {
 		t.Fatalf("dense paths %d, sparse paths %d", len(dense), len(sparse))
 	}
 
 	options.HatchSpacingMM, options.PenWidthMM = .1, .5
-	clamped := hatchPaths(context.Background(), raster, options, true)
+	clamped := hatchPaths(context.Background(), raster, options, true, nil)
 	options.HatchSpacingMM = .5
-	penLimited := hatchPaths(context.Background(), raster, options, true)
+	penLimited := hatchPaths(context.Background(), raster, options, true, nil)
 	if len(clamped) != len(penLimited) {
 		t.Fatalf("spacing below pen width changed path count: %d != %d", len(clamped), len(penLimited))
 	}
@@ -470,8 +471,100 @@ func TestHatchSpacingAndWhiteThreshold(t *testing.T) {
 		raster.lum[i] = 200
 	}
 	options.WhiteThreshold = 200
-	if paths := hatchPaths(context.Background(), raster, options, true); len(paths) != 0 {
+	if paths := hatchPaths(context.Background(), raster, options, true, nil); len(paths) != 0 {
 		t.Fatalf("pixels at white threshold produced %d hatch paths", len(paths))
+	}
+}
+
+func solidHatchRaster() traceRaster {
+	r := traceRaster{w: 12, h: 12, pix: make([]tracePixel, 12*12), lum: make([]float64, 12*12)}
+	for i := range r.pix {
+		r.pix[i], r.lum[i] = tracePixel{30, 30, 30}, 30
+	}
+	return r
+}
+
+func TestHatchPathsInsetBothEndpointsByPenWidth(t *testing.T) {
+	raster := solidHatchRaster()
+	options := traceTestOptions(modeAnimeLineHatch)
+	options.WidthMM, options.HeightMM = 10, 10
+	options.HatchAngleDeg, options.HatchSpacingMM, options.PenWidthMM = 0, 20, 1
+	for _, tc := range []struct {
+		multiplier, wantStart, wantEnd float64
+	}{
+		{minHatchInsetMultiplier, .5, 9.5},
+		{1, 1, 9},
+		{maxHatchInsetMultiplier, 2, 8},
+	} {
+		options.HatchInsetMultiplier = tc.multiplier
+		paths := hatchPaths(context.Background(), raster, options, true, nil)
+		if len(paths) != 1 || len(paths[0]) < 2 {
+			t.Fatalf("multiplier %.2f produced %d paths", tc.multiplier, len(paths))
+		}
+		if math.Abs(paths[0][0].x-tc.wantStart) > 1e-6 || math.Abs(paths[0][len(paths[0])-1].x-tc.wantEnd) > 1e-6 {
+			t.Fatalf("multiplier %.2f endpoints = %v, want %.2f..%.2f", tc.multiplier,
+				[]point{paths[0][0], paths[0][len(paths[0])-1]}, tc.wantStart, tc.wantEnd)
+		}
+	}
+}
+
+func TestTraceRejectsHatchInsetMultiplierOutsideRange(t *testing.T) {
+	img := image.NewGray(image.Rect(0, 0, 8, 8))
+	for _, value := range []float64{minHatchInsetMultiplier - .01, maxHatchInsetMultiplier + .01} {
+		options := traceTestOptions(modeAnimeLineHatch)
+		options.HatchInsetMultiplier = value
+		if _, err := trace(context.Background(), img, options); err == nil {
+			t.Fatalf("accepted hatch inset multiplier %v", value)
+		}
+	}
+}
+
+func TestHatchSplitsAtColorChange(t *testing.T) {
+	raster := solidHatchRaster()
+	for y := 0; y < raster.h; y++ {
+		for x := 0; x < raster.w; x++ {
+			index := y*raster.w + x
+			if x < 6 {
+				raster.pix[index], raster.lum[index] = tracePixel{255, 0, 0}, 76
+			} else {
+				raster.pix[index], raster.lum[index] = tracePixel{0, 130, 0}, 76
+			}
+		}
+	}
+	options := traceTestOptions(modeAnimeLineHatch)
+	options.WidthMM, options.HeightMM = 10, 10
+	options.HatchAngleDeg, options.HatchSpacingMM = 0, 5
+	for _, path := range hatchPaths(context.Background(), raster, options, true, nil) {
+		minX, maxX := math.Inf(1), math.Inf(-1)
+		for _, p := range path {
+			minX, maxX = math.Min(minX, p.x), math.Max(maxX, p.x)
+		}
+		if minX < 5 && maxX > 5 {
+			t.Fatalf("hatch connected different color blocks: x range %.2f..%.2f", minX, maxX)
+		}
+	}
+}
+
+func TestHatchClearanceSkipsOnlyParallelContours(t *testing.T) {
+	raster := solidHatchRaster()
+	options := traceTestOptions(modeAnimeLineHatch)
+	options.WidthMM, options.HeightMM = 10, 10
+	options.HatchAngleDeg, options.HatchSpacingMM, options.PenWidthMM = 0, 5, .5
+	hasMiddleLine := func(paths [][]point) bool {
+		for _, path := range paths {
+			if len(path) > 1 && math.Abs(path[0].y-5) < 1e-6 && math.Abs(path[len(path)-1].y-5) < 1e-6 {
+				return true
+			}
+		}
+		return false
+	}
+	parallel := hatchPaths(context.Background(), raster, options, true, [][]point{{{0, 5}, {10, 5}}})
+	perpendicular := hatchPaths(context.Background(), raster, options, true, [][]point{{{5, 0}, {5, 10}}})
+	if hasMiddleLine(parallel) {
+		t.Fatal("parallel hatch overlaps contour clearance")
+	}
+	if !hasMiddleLine(perpendicular) {
+		t.Fatal("perpendicular contour removed horizontal hatch")
 	}
 }
 
