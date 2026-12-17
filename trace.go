@@ -11,8 +11,6 @@ import (
 	_ "image/png"
 	"io"
 	"math"
-
-	xdraw "golang.org/x/image/draw"
 )
 
 const traceMaxPixels = 32_000_000
@@ -50,23 +48,21 @@ func decodeTraceImage(src io.Reader) (image.Image, error) {
 	if decodedFormat != format {
 		return nil, fmt.Errorf("trace: image format changed during decode")
 	}
-	return resizeTraceImage(img), nil
+	return img, nil
 }
 
-func resizeTraceImage(src image.Image) image.Image {
-	if src == nil {
-		return nil
-	}
-	bounds := src.Bounds()
-	width, height := bounds.Dx(), bounds.Dy()
-	if max(width, height) <= traceMaxSide {
-		return src
-	}
-	scale := float64(traceMaxSide) / float64(max(width, height))
-	size := image.Rect(0, 0, max(1, int(math.Round(float64(width)*scale))), max(1, int(math.Round(float64(height)*scale))))
-	dst := image.NewNRGBA(size)
-	xdraw.CatmullRom.Scale(dst, dst.Bounds(), src, bounds, xdraw.Src, nil)
-	return dst
+// Sample five pixels across the nib, retaining the old detail floor.
+func traceSide(b image.Rectangle, opt traceOptions) int {
+	opt = opt.withDefaults()
+	side := max(b.Dx(), b.Dy())
+	target := max(opt.WidthMM, opt.HeightMM) * 5 / opt.PenWidthMM
+	// Bound simultaneous gradient, Gaussian and path buffers on square images.
+	limit := math.Sqrt(10_000_000 * float64(side) / float64(min(b.Dx(), b.Dy())))
+	return min(side, int(min(4096, limit, max(traceMaxSide, math.Ceil(target)))))
+}
+
+func (r traceRaster) pixelScale() float64 {
+	return max(1, float64(max(r.w, r.h)-2)/traceMaxSide)
 }
 
 type tracePixel struct{ r, g, b uint8 }
@@ -93,18 +89,12 @@ func (opt traceOptions) withDefaults() traceOptions {
 	if opt.WhiteThreshold == 0 {
 		opt.WhiteThreshold = 242
 	}
-	if opt.ContourLevels == 0 {
-		opt.ContourLevels = 5
-	}
-	if opt.FlowSpacingMM == 0 {
-		opt.FlowSpacingMM = 0.9
-	}
 	return opt
 }
 
 func validTraceMode(mode traceMode) bool {
 	switch mode {
-	case modeAnimeLineHatch, modeAnimeXDoG, modeAnimeSkeleton, modeAnimeCelContours, modeRealisticSketch, modeRealisticFlow:
+	case modeAnimeLineHatch, modeAnimeXDoG, modeAnimeSkeleton, modeRealisticSketch:
 		return true
 	default:
 		return false
@@ -116,6 +106,10 @@ func trace(ctx context.Context, src image.Image, opt traceOptions) ([][]point, e
 }
 
 func traceWithContourCount(ctx context.Context, src image.Image, opt traceOptions, contourCountOut *int) ([][]point, error) {
+	return new(scaleCache).trace(ctx, src, opt, contourCountOut)
+}
+
+func (cache *scaleCache) trace(ctx context.Context, src image.Image, opt traceOptions, contourCountOut *int) ([][]point, error) {
 	if src == nil {
 		return nil, errors.New("trace: nil image")
 	}
@@ -148,9 +142,6 @@ func traceWithContourCount(ctx context.Context, src image.Image, opt traceOption
 	if opt.WhiteThreshold < 0 || opt.WhiteThreshold > 255 || !finiteTrace(opt.WhiteThreshold) {
 		return nil, errors.New("trace: white threshold must be within 0..255")
 	}
-	if opt.FlowSpacingMM < 0 || !finiteTrace(opt.FlowSpacingMM) {
-		return nil, errors.New("trace: flow spacing cannot be negative")
-	}
 
 	minStroke := opt.MinStrokeMM
 	opt = opt.withDefaults()
@@ -158,128 +149,62 @@ func traceWithContourCount(ctx context.Context, src image.Image, opt traceOption
 		return nil, errors.New("trace: hatch inset multiplier must be within 0.5..2")
 	}
 
-	r, err := buildTraceRaster(ctx, src, opt.Preprocess, traceMaxSide)
+	scaled, err := cache.get(ctx, src, traceSide(b, opt), opt)
+	if err != nil {
+		return nil, err
+	}
+	r, err := buildTraceRaster(ctx, scaled, opt.Preprocess)
 	if err != nil {
 		return nil, err
 	}
 
-	var paths [][]point
-	contourCount := -1
+	var mask []bool
+	join := 0.15
 	switch opt.Mode {
-	case modeAnimeLineHatch:
-		xdog, err := xdogMask(ctx, r, opt.EdgeThreshold)
-		if err != nil {
-			return nil, err
-		}
-		colorEdges := chromaEdgeMask(ctx, r, opt.EdgeThreshold)
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		combined := make([]bool, len(xdog))
-		for i := range combined {
-			combined[i] = xdog[i] || colorEdges[i]
-		}
-		if err := removeSmallMaskComponents(ctx, combined, r.w, r.h, 4); err != nil {
-			return nil, err
-		}
-		if err := thin(ctx, combined, r.w, r.h); err != nil {
-			return nil, err
-		}
-		paths = tracePaths(ctx, combined, r.w, r.h, opt.WidthMM, opt.HeightMM)
-		paths, err = assemblePolylines(ctx, paths, 0.15)
-		if err != nil {
-			return nil, err
-		}
-		contourCount = len(paths)
-		hatch := hatchPaths(ctx, r, opt, true, paths)
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		paths = append(paths, hatch...)
-
-	case modeAnimeXDoG:
-		mask, err := xdogMask(ctx, r, opt.EdgeThreshold)
-		if err != nil {
-			return nil, err
-		}
-		paths = tracePaths(ctx, mask, r.w, r.h, opt.WidthMM, opt.HeightMM)
-		paths, err = assemblePolylines(ctx, paths, 0.15)
-		if err != nil {
-			return nil, err
-		}
-		contourCount = len(paths)
-		if opt.Hatch {
-			paths = append(paths, hatchPaths(ctx, r, opt, true, paths)...)
-		}
-
 	case modeAnimeSkeleton:
-		mask, err := adaptiveSkeletonMask(ctx, r, opt.EdgeThreshold)
-		if err != nil {
-			return nil, err
+		mask, err = adaptiveSkeletonMask(ctx, r, opt.EdgeThreshold)
+		join = 0.12
+	case modeAnimeXDoG, modeAnimeLineHatch:
+		mask, err = xdogMask(ctx, r, opt.EdgeThreshold)
+		if err == nil && opt.Mode == modeAnimeLineHatch {
+			for i, edge := range chromaEdgeMask(ctx, r, opt.EdgeThreshold) {
+				mask[i] = mask[i] || edge
+			}
 		}
-		paths = tracePaths(ctx, mask, r.w, r.h, opt.WidthMM, opt.HeightMM)
-		paths, err = assemblePolylines(ctx, paths, 0.12)
-		if err != nil {
-			return nil, err
-		}
-		contourCount = len(paths)
-		if opt.Hatch {
-			paths = append(paths, hatchPaths(ctx, r, opt, true, paths)...)
-		}
-
-	case modeAnimeCelContours:
-		paths, err = marchingSquaresContours(ctx, r, opt)
-		if err != nil {
-			return nil, err
-		}
-		contourCount = len(paths)
-		if opt.Hatch {
-			paths = append(paths, hatchPaths(ctx, r, opt, true, paths)...)
-		}
-
 	case modeRealisticSketch:
-		mask := edgeMask(ctx, r, opt.EdgeThreshold, true)
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if err := removeSmallMaskComponents(ctx, mask, r.w, r.h, 5); err != nil {
+		mask = sketchEdges(ctx, r, opt.EdgeThreshold, opt.WhiteThreshold)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if opt.Mode == modeAnimeLineHatch || opt.Mode == modeRealisticSketch {
+		if err := removeSmallMaskComponents(ctx, mask, r.w, r.h, int(math.Round(4*r.pixelScale()))); err != nil {
 			return nil, err
 		}
 		if err := thin(ctx, mask, r.w, r.h); err != nil {
 			return nil, err
 		}
-		paths = tracePaths(ctx, mask, r.w, r.h, opt.WidthMM, opt.HeightMM)
-		paths, err = assemblePolylines(ctx, paths, 0.15)
-		if err != nil {
-			return nil, err
-		}
-		contourCount = len(paths)
-		hatch := crossHatchPaths(ctx, r, opt, paths)
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		paths = append(paths, hatch...)
-
-	case modeRealisticFlow:
-		paths, err = flowFieldPaths(ctx, r, opt)
-		if err != nil {
-			return nil, err
-		}
-		contourCount = 0
 	}
-
+	paths := tracePaths(ctx, mask, r.w, r.h, opt.WidthMM, opt.HeightMM)
+	paths, err = assemblePolylines(ctx, paths, join)
+	if err != nil {
+		return nil, err
+	}
+	paths = filterShortPaths(paths, minStroke)
+	contourCount := len(paths)
+	var hatch [][]point
+	if opt.Mode == modeRealisticSketch {
+		hatch = crossHatchPaths(ctx, r, opt, paths)
+	} else if opt.Mode == modeAnimeLineHatch || opt.Hatch {
+		hatch = hatchPaths(ctx, r, opt, paths)
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if contourCount < 0 {
-		contourCount = len(paths)
-	}
-	if minStroke > 0 {
-		contours := filterShortPaths(paths[:contourCount], minStroke)
-		hatches := filterShortPaths(paths[contourCount:], minStroke)
-		paths = append(contours, hatches...)
-		contourCount = len(contours)
-	}
+	paths = append(paths, filterShortPaths(hatch, minStroke)...)
 	if contourCountOut != nil {
 		*contourCountOut = contourCount
 	}
@@ -336,23 +261,25 @@ func thin(ctx context.Context, m []bool, w, h int) error {
 						continue
 					}
 					n := [8]bool{m[i-w], m[i-w+1], m[i+1], m[i+w+1], m[i+w], m[i+w-1], m[i-1], m[i-w-1]}
-					count, transitions := 0, 0
-					for k := range n {
-						if n[k] {
-							count++
-						}
-						if !n[k] && n[(k+1)&7] {
+					// Guo-Hall counts connected neighbor pairs. Opposite
+					// sides of a two-pixel diagonal must not vanish together.
+					transitions, left, right := 0, 0, 0
+					for k := 0; k < 8; k += 2 {
+						if !n[k] && (n[k+1] || n[(k+2)%8]) {
 							transitions++
 						}
+						if n[(k+7)%8] || n[k] {
+							left++
+						}
+						if n[k] || n[k+1] {
+							right++
+						}
 					}
-					if count < 2 || count > 6 || transitions != 1 {
+					if neighbors := min(left, right); transitions != 1 || neighbors < 2 || neighbors > 3 {
 						continue
 					}
-					if phase == 0 {
-						if n[0] && n[2] && n[4] || n[2] && n[4] && n[6] {
-							continue
-						}
-					} else if n[0] && n[2] && n[6] || n[0] && n[4] && n[6] {
+					if phase == 0 && n[6] && (n[4] || n[5] || !n[7]) ||
+						phase == 1 && n[2] && (n[0] || n[1] || !n[3]) {
 						continue
 					}
 					remove = append(remove, i)
@@ -367,33 +294,36 @@ func thin(ctx context.Context, m []bool, w, h int) error {
 	return ctx.Err()
 }
 
-func edgeMask(ctx context.Context, r traceRaster, threshold float64, smooth bool) []bool {
+// Reuse the softened photo for shading. Keep the original white cutoff
+// so smoothing cannot extend strokes into highlights.
+func sketchEdges(ctx context.Context, r traceRaster, threshold, white float64) []bool {
 	w, h := r.w, r.h
-	pixels := r.pix
-	if smooth {
-		pixels = make([]tracePixel, len(r.pix))
-		k := [3]float64{.25, .5, .25}
-		for y := 0; y < h; y++ {
-			if y&31 == 0 && ctx.Err() != nil {
-				return nil
-			}
-			for x := 0; x < w; x++ {
-				var rgb [3]float64
-				for dy := -1; dy <= 1; dy++ {
-					for dx := -1; dx <= 1; dx++ {
-						xx, yy := min(w-1, max(0, x+dx)), min(h-1, max(0, y+dy))
-						p := r.pix[yy*w+xx]
-						weight := k[dx+1] * k[dy+1]
-						rgb[0] += float64(p.r) * weight
-						rgb[1] += float64(p.g) * weight
-						rgb[2] += float64(p.b) * weight
-					}
+	pixels := make([]tracePixel, len(r.pix))
+	k := [3]float64{.25, .5, .25}
+	for y := 0; y < h; y++ {
+		if y&31 == 0 && ctx.Err() != nil {
+			return nil
+		}
+		for x := 0; x < w; x++ {
+			var rgb [3]float64
+			for dy := -1; dy <= 1; dy++ {
+				for dx := -1; dx <= 1; dx++ {
+					xx, yy := min(w-1, max(0, x+dx)), min(h-1, max(0, y+dy))
+					p := r.pix[yy*w+xx]
+					weight := k[dx+1] * k[dy+1]
+					rgb[0] += float64(p.r) * weight
+					rgb[1] += float64(p.g) * weight
+					rgb[2] += float64(p.b) * weight
 				}
-				pixels[y*w+x] = tracePixel{uint8(rgb[0] + .5), uint8(rgb[1] + .5), uint8(rgb[2] + .5)}
+			}
+			i := y*w + x
+			pixels[i] = tracePixel{uint8(rgb[0] + .5), uint8(rgb[1] + .5), uint8(rgb[2] + .5)}
+			if r.lum[i] < white {
+				r.lum[i] = .299*rgb[0] + .587*rgb[1] + .114*rgb[2]
 			}
 		}
 	}
-	mag, gxAll, gyAll := make([]float64, w*h), make([]float64, w*h), make([]float64, w*h)
+	mag, gxAll, gyAll := make([]float64, w*h), make([]int16, w*h), make([]int16, w*h)
 	for y := 1; y < h-1; y++ {
 		if y&31 == 0 && ctx.Err() != nil {
 			return nil
@@ -430,41 +360,60 @@ func edgeMask(ctx context.Context, r traceRaster, threshold float64, smooth bool
 					strongest, dirX, dirY = strength, cx, cy
 				}
 			}
-			gxAll[i], gyAll[i] = dirX, dirY
+			gxAll[i], gyAll[i] = int16(dirX), int16(dirY)
 			// Normalize RMS Sobel magnitude to [0..255] scale so EdgeThreshold behaves intuitively.
 			mag[i] = math.Sqrt((gx2+gy2)/3.0) / 4.0
 		}
 	}
+	return gradientEdges(ctx, w, h, mag, gxAll, gyAll, threshold, true)
+}
+
+// Compare along the gradient in image coordinates (+y down). Break ties
+// on one side so a flat two-pixel ridge produces a single stroke.
+func gradientEdges(ctx context.Context, w, h int, mag []float64, gx, gy []int16, threshold float64, adaptive bool) []bool {
 	nms := make([]float64, w*h)
+	var hist [256]int
+	count := 0
 	for y := 1; y < h-1; y++ {
 		if y&31 == 0 && ctx.Err() != nil {
 			return nil
 		}
 		for x := 1; x < w-1; x++ {
 			i := y*w + x
-			angle := math.Atan2(gyAll[i], gxAll[i]) * 180 / math.Pi
-			if angle < 0 {
-				angle += 180
+			v := mag[i]
+			if v == 0 {
+				continue
 			}
-			var a, b int
-			switch {
-			case angle < 22.5 || angle >= 157.5:
-				a, b = i-1, i+1
-			case angle < 67.5:
-				a, b = i-w+1, i+w-1
-			case angle < 112.5:
-				a, b = i-w, i+w
-			default:
-				a, b = i-w-1, i+w+1
+			dx, dy := math.Abs(float64(gx[i])), math.Abs(float64(gy[i]))
+			a, b := 1, w
+			if dy > dx {
+				dx, dy, a, b = dy, dx, b, a
 			}
-			if mag[i] >= mag[a] && mag[i] >= mag[b] {
-				nms[i] = mag[i]
+			if (gx[i] < 0) != (gy[i] < 0) {
+				b = -b
+			}
+			t := dy / dx
+			if v > mag[i-a]*(1-t)+mag[i-a-b]*t && v >= mag[i+a]*(1-t)+mag[i+a+b]*t {
+				nms[i] = v
+				if adaptive && v >= 4 && x > 2 && y > 2 && x < w-3 && y < h-3 {
+					hist[min(255, int(v))]++
+					count++
+				}
 			}
 		}
 	}
 	high := threshold
-	if high == 0 {
-		high = 80
+	if adaptive {
+		// Ignore the padded frame. Scale the slider against the upper
+		// quartile of local maxima, with a floor for compression noise.
+		target := (3*count + 3) / 4
+		for v, n := range hist {
+			target -= n
+			if target <= 0 {
+				high = threshold / 80 * max(9, min(36, float64(v)*.72))
+				break
+			}
+		}
 	}
 	low := high * 0.45
 	mask, queue := make([]bool, w*h), make([]int, 0)
@@ -548,11 +497,12 @@ func tracePaths(ctx context.Context, mask []bool, w, h int, widthMM, heightMM fl
 			}
 			var ns [8]int
 			count := neighbors(cur, &ns)
-			if count != 2 {
-				break
-			}
 			following := -1
 			for _, j := range ns[:count] {
+				// Continue through crossings only along the incoming tangent.
+				if count > 2 && j-cur != cur-prev {
+					continue
+				}
 				if j != prev && !seen[key(cur, j)] {
 					following = j
 					break
@@ -570,6 +520,18 @@ func tracePaths(ctx context.Context, mask []bool, w, h int, widthMM, heightMM fl
 			for j, id := range ids {
 				p[j] = pointAt(id)
 			}
+			// Smooth pixel stairs, not corners or junctions. Use original
+			// neighbors on both sides to avoid drift along the stroke.
+			prevPoint := p[0]
+			for j := 1; j+1 < len(p); j++ {
+				curPoint, nextPoint := p[j], p[j+1]
+				ax, ay := curPoint.x-prevPoint.x, curPoint.y-prevPoint.y
+				bx, by := nextPoint.x-curPoint.x, nextPoint.y-curPoint.y
+				if ax*bx+ay*by > 0 {
+					p[j] = point{curPoint.x + (bx-ax)*.25, curPoint.y + (by-ay)*.25}
+				}
+				prevPoint = curPoint
+			}
 			paths = append(paths, p)
 		}
 	}
@@ -582,7 +544,8 @@ func tracePaths(ctx context.Context, mask []bool, w, h int, widthMM, heightMM fl
 		}
 		var ns [8]int
 		count := neighbors(i, &ns)
-		if count == 2 {
+		// Start at free ends before visiting junctions and closed loops.
+		if count != 1 {
 			continue
 		}
 		for _, j := range ns[:count] {
@@ -905,7 +868,7 @@ func dilateHatchMask(ctx context.Context, source []bool, width, height, rx, ry i
 	return result
 }
 
-func hatchPaths(ctx context.Context, r traceRaster, opt traceOptions, celTones bool, contours [][]point) [][]point {
+func hatchPaths(ctx context.Context, r traceRaster, opt traceOptions, contours [][]point) [][]point {
 	spacing := math.Max(opt.HatchSpacingMM, opt.PenWidthMM)
 	if spacing <= 0 {
 		return nil
@@ -921,23 +884,10 @@ func hatchPaths(ctx context.Context, r traceRaster, opt traceOptions, celTones b
 		if lum >= white {
 			return false
 		}
-		if celTones {
-			// Quantized tonal bands reduce noisy flicker on anime shading
-			if lum >= white*0.75 {
-				return lineIdx%3 == 0
-			}
-			if lum >= white*0.42 {
-				return lineIdx%2 == 0
-			}
-			return true
-		}
-		if lum >= white*2/3 {
-			return lineIdx%4 == 0
-		}
-		if lum >= white/3 {
-			return lineIdx%2 == 0
-		}
-		return true
+		// Nested bands keep existing strokes continuous as shadows deepen.
+		return lum < white*.42 || lineIdx%4 == 0 ||
+			(lum < white*.76 && lineIdx%2 == 0) ||
+			(lum < white*.58 && lineIdx%4 == 1)
 	}, clearance)
 
 	if !opt.CrossHatch {
@@ -962,33 +912,24 @@ func crossHatchPaths(ctx context.Context, r traceRaster, opt traceOptions, conto
 	white := opt.WhiteThreshold
 
 	var all [][]point
-	// Pass 1: primary angle covering midtones + shadows
-	p1Clearance := hatchContourClearanceMask(ctx, r, contours, opt.WidthMM, opt.HeightMM, angle, opt.PenWidthMM)
-	p1 := scanDirectionalHatch(ctx, r, opt.WidthMM, opt.HeightMM, spacing, angle, white, stepMM, func(lineIdx int, lum float64) bool {
-		if lum >= white {
-			return false
+	// Interleave lines in bit-reversed order. Darker tones keep all
+	// lighter strokes and fill gaps instead of switching entire layers.
+	rank := [...]int{0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15}
+	for _, pass := range []struct{ offset, pitch, start, end float64 }{
+		{0, 1, 0, .65},
+		{-90, 1.15, .28, .92},
+		{-45, 1.35, .67, 1},
+	} {
+		dir := angle + pass.offset
+		clearance := hatchContourClearanceMask(ctx, r, contours, opt.WidthMM, opt.HeightMM, dir, opt.PenWidthMM)
+		var cutoff [16]float64
+		for i, level := range rank {
+			cutoff[i] = white * (1 - pass.start - (pass.end-pass.start)*(float64(level)+.5)/16)
 		}
-		if lum >= white*0.68 {
-			return lineIdx%2 == 0
-		}
-		return true
-	}, p1Clearance)
-	all = append(all, p1...)
-
-	// Pass 2: perpendicular cross-hatching in mid-dark and shadow regions
-	p2Angle := angle - 90
-	p2Clearance := hatchContourClearanceMask(ctx, r, contours, opt.WidthMM, opt.HeightMM, p2Angle, opt.PenWidthMM)
-	p2 := scanDirectionalHatch(ctx, r, opt.WidthMM, opt.HeightMM, spacing*1.15, p2Angle, white, stepMM, func(lineIdx int, lum float64) bool {
-		return lum < white*0.52
-	}, p2Clearance)
-	all = append(all, p2...)
-
-	// Pass 3: horizontal accent pass only in deepest blacks
-	p3Angle := 0.0
-	p3Clearance := hatchContourClearanceMask(ctx, r, contours, opt.WidthMM, opt.HeightMM, p3Angle, opt.PenWidthMM)
-	p3 := scanDirectionalHatch(ctx, r, opt.WidthMM, opt.HeightMM, spacing*1.35, p3Angle, white, stepMM, func(lineIdx int, lum float64) bool {
-		return lum < white*0.22
-	}, p3Clearance)
-	all = append(all, p3...)
+		lines := scanDirectionalHatch(ctx, r, opt.WidthMM, opt.HeightMM, spacing*pass.pitch, dir, white, stepMM, func(lineIdx int, lum float64) bool {
+			return lum < cutoff[lineIdx%16]
+		}, clearance)
+		all = append(all, lines...)
+	}
 	return trimHatchPaths(all, opt.PenWidthMM*opt.HatchInsetMultiplier)
 }

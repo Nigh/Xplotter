@@ -34,6 +34,31 @@ func TestAppSettingsStoreRoundTrip(t *testing.T) {
 	}
 }
 
+func TestAppSettingsMigrateRemovedModes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	for _, tc := range []struct {
+		mode string
+		want traceMode
+	}{
+		{"动漫 · 色块分层轮廓", modeAnimeLineHatch},
+		{"现实 · 流场线条画", modeRealisticSketch},
+		{"realistic-sketch", modeRealisticSketch},
+		{"动漫 · XDoG 单线线稿", modeAnimeXDoG},
+	} {
+		data := `{"mode":"` + tc.mode + `","contour_levels":5,"flow_spacing":0.9,"hatch_angle":-30,"pen_down_z":90,"pen_up_z":94}`
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := readAppSettingsFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if selectedMode(got.Mode) != tc.want || got.HatchAngle != -30 || got.PenDownZ != 90 || got.PenUpZ != 94 {
+			t.Fatalf("migration from %q lost settings: %+v", tc.mode, got)
+		}
+	}
+}
+
 func TestAppSettingsCapsLegacyFeedValues(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "settings.json")
 	if err := os.WriteFile(path, []byte(`{"draw_feed":8000,"travel_feed":12000}`), 0o600); err != nil {

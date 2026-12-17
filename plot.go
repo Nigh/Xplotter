@@ -36,12 +36,10 @@ const (
 type traceMode string
 
 const (
-	modeAnimeLineHatch   traceMode = "anime-line-hatch"
-	modeAnimeXDoG        traceMode = "anime-xdog"
-	modeAnimeSkeleton    traceMode = "anime-skeleton"
-	modeAnimeCelContours traceMode = "anime-cel-contours"
-	modeRealisticSketch  traceMode = "realistic-sketch"
-	modeRealisticFlow    traceMode = "realistic-flow"
+	modeAnimeLineHatch  traceMode = "anime-line-hatch"
+	modeAnimeXDoG       traceMode = "anime-xdog"
+	modeAnimeSkeleton   traceMode = "anime-skeleton"
+	modeRealisticSketch traceMode = "realistic-sketch"
 )
 
 type traceOptions struct {
@@ -55,8 +53,6 @@ type traceOptions struct {
 	HatchInsetMultiplier       float64
 	EdgeThreshold              float64
 	WhiteThreshold             float64
-	ContourLevels              int
-	FlowSpacingMM              float64
 	MinStrokeMM                float64
 }
 
@@ -237,6 +233,9 @@ func preparePlotGrouped(ctx context.Context, localPaths [][]point, contourCount 
 	contours := make([][]point, 0, contourCount)
 	hatches := make([][]point, 0, len(localPaths)-contourCount)
 	outContours, outHatches := make([][]point, 0), make([][]point, 0)
+	// Keep enough samples that simplification alone doesn't flatten a curve
+	// into chords wider than the arc fitter's error budget.
+	simplifyTolerance := math.Min(cfg.PenWidth/4, cfg.ArcTolerance/2)
 	for pathIndex, local := range localPaths {
 		if err := ctx.Err(); err != nil {
 			return result, err
@@ -256,7 +255,7 @@ func preparePlotGrouped(ctx context.Context, localPaths [][]point, contourCount 
 			}
 			mapped[i] = point{cfg.ImageX + p.x + centerDX, cfg.ImageY + p.y + centerDY}
 		}
-		mapped, err := simplify(ctx, mapped, cfg.PenWidth/4)
+		mapped, err := simplify(ctx, mapped, simplifyTolerance)
 		if err != nil {
 			return result, err
 		}
@@ -280,8 +279,9 @@ func preparePlotGrouped(ctx context.Context, localPaths [][]point, contourCount 
 	inside = append(inside, contours...)
 	inside = append(inside, hatches...)
 	var err error
+	var order []int
 	if !cfg.OutlineFirst {
-		inside, err = orderPaths(ctx, inside, point{cfg.CurrentX, cfg.CurrentY})
+		inside, order, err = orderPaths(ctx, inside, point{cfg.CurrentX, cfg.CurrentY})
 		if err != nil {
 			return result, err
 		}
@@ -293,14 +293,15 @@ func preparePlotGrouped(ctx context.Context, localPaths [][]point, contourCount 
 	if err != nil {
 		return result, err
 	}
-	contourArcPaths, err := fitArcPaths(ctx, contours, cfg.ArcTolerance, bounds, boundsValid)
-	if err != nil {
-		return result, err
+	// Fit once in drawing direction: a reversed stroke can split differently.
+	groupedArcs := arcPaths
+	if len(order) > 0 {
+		groupedArcs = make([][]fittedArc, len(order))
+		for i, original := range order {
+			groupedArcs[original] = arcPaths[i]
+		}
 	}
-	hatchArcPaths, err := fitArcPaths(ctx, hatches, cfg.ArcTolerance, bounds, boundsValid)
-	if err != nil {
-		return result, err
-	}
+	contourArcPaths, hatchArcPaths := groupedArcs[:len(contours)], groupedArcs[len(contours):]
 	segmentsBefore, err := segmentCount(ctx, inside)
 	if err != nil {
 		return result, err
@@ -466,87 +467,93 @@ func fitPathArcs(ctx context.Context, poly []point, tolerance float64, bounds re
 }
 
 func fitArcAt(ctx context.Context, poly []point, start int, tolerance, maxRadius float64, bounds rect) (fittedArc, bool, error) {
-	p0, p1, p2 := poly[start], poly[start+1], poly[start+2]
-	center, radius, ok := circleThrough(p0, p1, p2)
-	if !ok || radius > maxRadius {
-		return fittedArc{}, false, nil
-	}
-	orientation := (p1.x-p0.x)*(p2.y-p1.y) - (p1.y-p0.y)*(p2.x-p1.x)
-	if orientation == 0 {
-		return fittedArc{}, false, nil
-	}
-	direction := 1.0
-	if orientation < 0 {
-		direction = -1
-	}
-	startAngle := math.Atan2(p0.y-center.y, p0.x-center.x)
-	previousAngle := startAngle
-	previous := p0
-	sweep, uniquePoints := 0.0, 1
+	// Start beyond the first few (often nearly collinear) samples. Grow
+	// geometrically, then refine the last span without refitting every prefix.
 	best := fittedArc{}
-	found := false
-	for i := start + 1; i < len(poly); i++ {
+	low, high := start+2, len(poly)-1
+	end := min(start+16, high)
+	for low < high {
+		arc, ok, err := fitArcSpan(ctx, poly, start, end, tolerance, maxRadius, bounds)
+		if err != nil {
+			return fittedArc{}, false, err
+		}
+		if ok {
+			best, low = arc, end
+			if high == len(poly)-1 {
+				end = min(high, end+(end-start))
+				continue
+			}
+		} else {
+			high = end - 1
+		}
+		end = low + (high-low+1)/2
+	}
+	return best, best.end > start, nil
+}
+
+func fitArcSpan(ctx context.Context, poly []point, start, end int, tolerance, maxRadius float64, bounds rect) (fittedArc, bool, error) {
+	a, b := poly[start], poly[end]
+	if samePoint(a, b) {
+		return fittedArc{}, false, nil
+	}
+	// Constrain the center to the chord bisector so G2/G3 reaches b at
+	// exactly the starting radius. Fit the offset k by least squares over
+	// all interior samples: |p|² - p·chord = 2k (p·normal), relative to a.
+	dx, dy := b.x-a.x, b.y-a.y
+	var numerator, denominator float64
+	for i := start + 1; i < end; i++ {
 		if i&1023 == 0 {
 			if err := ctx.Err(); err != nil {
 				return fittedArc{}, false, err
 			}
 		}
 		p := poly[i]
-		if samePoint(previous, p) {
-			previous = p
-			continue
+		ux, uy := p.x-poly[i-1].x, p.y-poly[i-1].y
+		vx, vy := poly[i+1].x-p.x, poly[i+1].y-p.y
+		// Never round off a turn of 60 degrees or more, even at loose tolerances.
+		dot := ux*vx + uy*vy
+		if dot <= 0 || 4*dot*dot <= (ux*ux+uy*uy)*(vx*vx+vy*vy) {
+			return fittedArc{}, false, nil
 		}
-		uniquePoints++
-		if math.Abs(math.Hypot(p.x-center.x, p.y-center.y)-radius) > tolerance {
-			break
-		}
-		angle := math.Atan2(p.y-center.y, p.x-center.x)
-		delta := angle - previousAngle
-		if direction > 0 {
-			if delta <= 1e-10 {
-				delta += 2 * math.Pi
-			}
-		} else if delta >= -1e-10 {
-			delta -= 2 * math.Pi
-		}
-		if math.Abs(delta) > math.Pi+1e-9 {
-			break
-		}
-		nextSweep := sweep + delta
-		if math.Abs(nextSweep) > math.Pi+1e-9 {
-			break
-		}
-		// Circle-fitting vertices alone can turn a long straight chord into a bulging arc.
-		if radius-distanceToSegment(center, previous, p) > tolerance {
-			break
-		}
-		candidate := fittedArc{start: start, end: i, startPoint: p0, endPoint: p, center: center, radius: radius, sweep: nextSweep}
-		if uniquePoints >= 4 {
-			if !arcWithinBounds(candidate, bounds) {
-				break
-			}
-			best, found = candidate, true
-		}
-		sweep, previousAngle, previous = nextSweep, angle, p
+		x, y := p.x-a.x, p.y-a.y
+		normal := dx*y - dy*x
+		numerator += normal * (x*(x-dx) + y*(y-dy))
+		denominator += normal * normal
 	}
-	return best, found, nil
-}
+	if denominator == 0 {
+		return fittedArc{}, false, nil
+	}
+	k := numerator / (2 * denominator)
+	center := point{a.x + dx/2 - k*dy, a.y + dy/2 + k*dx}
+	radius := math.Hypot(a.x-center.x, a.y-center.y)
+	if !finite(radius) || radius > maxRadius {
+		return fittedArc{}, false, nil
+	}
 
-func circleThrough(a, b, c point) (point, float64, bool) {
-	bx, by := b.x-a.x, b.y-a.y
-	cx, cy := c.x-a.x, c.y-a.y
-	determinant := 2 * (bx*cy - by*cx)
-	scale := math.Max(math.Hypot(bx, by), math.Hypot(cx, cy))
-	if scale == 0 || math.Abs(determinant) <= 1e-12*scale*scale {
-		return point{}, 0, false
+	sweep := 0.0
+	previous := a
+	for i := start + 1; i <= end; i++ {
+		if i&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return fittedArc{}, false, err
+			}
+		}
+		p := poly[i]
+		x, y := p.x-center.x, p.y-center.y
+		// Bound both extremes of every chord, not just its vertices.
+		if math.Abs(math.Hypot(x, y)-radius) > tolerance || radius-distanceToSegment(center, previous, p) > tolerance {
+			return fittedArc{}, false, nil
+		}
+		u, v := previous.x-center.x, previous.y-center.y
+		delta := math.Atan2(u*y-v*x, u*x+v*y)
+		if math.Abs(delta) <= 1e-10 || delta*sweep < 0 || math.Abs(sweep+delta) > math.Pi+1e-9 {
+			return fittedArc{}, false, nil
+		}
+		sweep += delta
+		previous = p
 	}
-	b2, c2 := bx*bx+by*by, cx*cx+cy*cy
-	center := point{
-		x: a.x + (b2*cy-c2*by)/determinant,
-		y: a.y + (bx*c2-cx*b2)/determinant,
-	}
-	radius := math.Hypot(center.x-a.x, center.y-a.y)
-	return center, radius, finite(center.x) && finite(center.y) && finite(radius)
+	arc := fittedArc{start: start, end: end, startPoint: a, endPoint: b, center: center, radius: radius, sweep: sweep}
+	return arc, arcWithinBounds(arc, bounds), nil
 }
 
 func arcWithinBounds(arc fittedArc, bounds rect) bool {
@@ -1175,9 +1182,11 @@ func assemblePolylines(ctx context.Context, paths [][]point, tolMM float64) ([][
 	return out, nil
 }
 
-func orderPaths(ctx context.Context, paths [][]point, current point) ([][]point, error) {
+// orderPaths orients the clipped strokes in place and returns their travel
+// order and original layer indices. The layer and drawing views share points.
+func orderPaths(ctx context.Context, paths [][]point, current point) ([][]point, []int, error) {
 	if len(paths) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	type cellKey struct{ cx, cy int }
 	type endRef struct {
@@ -1203,10 +1212,11 @@ func orderPaths(ctx context.Context, paths [][]point, current point) ([][]point,
 	}
 
 	out := make([][]point, 0, len(remaining))
+	order := make([]int, 0, len(remaining))
 	for step := 0; len(remaining) > 0; step++ {
 		if step&255 == 0 {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		curCell := cellOf(current)
@@ -1260,16 +1270,16 @@ func orderPaths(ctx context.Context, paths [][]point, current point) ([][]point,
 
 		p := remaining[best]
 		delete(remaining, best)
-		copyPath := append([]point(nil), p...)
 		if reverse {
-			for i, j := 0, len(copyPath)-1; i < j; i, j = i+1, j-1 {
-				copyPath[i], copyPath[j] = copyPath[j], copyPath[i]
+			for i, j := 0, len(p)-1; i < j; i, j = i+1, j-1 {
+				p[i], p[j] = p[j], p[i]
 			}
 		}
-		out = append(out, copyPath)
-		current = copyPath[len(copyPath)-1]
+		out = append(out, p)
+		order = append(order, best)
+		current = p[len(p)-1]
 	}
-	return out, nil
+	return out, order, nil
 }
 
 func samePoint(a, b point) bool { return math.Hypot(a.x-b.x, a.y-b.y) < 1e-7 }

@@ -27,8 +27,6 @@ func traceTestOptions(mode traceMode) traceOptions {
 		PenWidthMM:           .35,
 		EdgeThreshold:        50,
 		WhiteThreshold:       245,
-		ContourLevels:        5,
-		FlowSpacingMM:        1.2,
 		MinStrokeMM:          0.5,
 	}
 }
@@ -43,7 +41,7 @@ func TestTraceWhiteEmptyAndCancelled(t *testing.T) {
 			img.Set(x, y, color.White)
 		}
 	}
-	for _, mode := range []traceMode{modeAnimeLineHatch, modeAnimeXDoG, modeAnimeSkeleton, modeAnimeCelContours, modeRealisticSketch, modeRealisticFlow} {
+	for _, mode := range []traceMode{modeAnimeLineHatch, modeAnimeXDoG, modeAnimeSkeleton, modeRealisticSketch} {
 		paths, err := trace(context.Background(), img, traceTestOptions(mode))
 		if err != nil {
 			t.Fatalf("mode %s failed: %v", mode, err)
@@ -177,7 +175,7 @@ func TestAnimeLineModesAvoidDoubleTracing(t *testing.T) {
 		t.Fatalf("mode anime-xdog midline crossings = %d, want 2 (no double edges)", c)
 	}
 
-	r, err := buildTraceRaster(context.Background(), img, opt.Preprocess, traceMaxSide)
+	r, err := buildTraceRaster(context.Background(), img, opt.Preprocess)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,7 +249,25 @@ func TestAnimeAdaptiveSkeletonHandlesShadedBackground(t *testing.T) {
 	}
 }
 
-func TestAnimeCelContoursAndRealisticModes(t *testing.T) {
+func TestTraceCrossingKeepsStraightStrokes(t *testing.T) {
+	const w = 15
+	mask := make([]bool, w*w)
+	for i := 2; i <= 12; i++ {
+		mask[7*w+i], mask[i*w+7] = true, true
+	}
+	paths := tracePaths(context.Background(), mask, w, w, 13, 13)
+	if len(paths) != 2 {
+		t.Fatalf("crossing split into %d strokes", len(paths))
+	}
+	for _, poly := range paths {
+		a, b := poly[0], poly[len(poly)-1]
+		if math.Hypot(b.x-a.x, b.y-a.y) != 10 {
+			t.Fatalf("stroke turns at crossing: %v", poly)
+		}
+	}
+}
+
+func TestSketchShadedCircle(t *testing.T) {
 	img := image.NewGray(image.Rect(0, 0, 120, 120))
 	for y := 0; y < 120; y++ {
 		for x := 0; x < 120; x++ {
@@ -263,20 +279,81 @@ func TestAnimeCelContoursAndRealisticModes(t *testing.T) {
 			img.SetGray(x, y, color.Gray{Y: v})
 		}
 	}
-	for _, mode := range []traceMode{modeAnimeCelContours, modeRealisticSketch, modeRealisticFlow} {
-		opt := traceTestOptions(mode)
-		paths, err := trace(context.Background(), img, opt)
-		if err != nil {
-			t.Fatalf("mode %s failed: %v", mode, err)
+	opt := traceTestOptions(modeRealisticSketch)
+	opt.EdgeThreshold = 80
+	var count int
+	paths, err := traceWithContourCount(context.Background(), img, opt, &count)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var outline float64
+	for _, poly := range paths[:count] {
+		outline += polylineLength(poly)
+	}
+	if outline < 190 || count == len(paths) {
+		t.Fatalf("expected outline and shading, outline=%.1f mm, hatches=%d", outline, len(paths)-count)
+	}
+	for _, poly := range paths {
+		if len(poly) < 2 || polylineLength(poly) < opt.MinStrokeMM {
+			t.Fatalf("short stroke length=%v", polylineLength(poly))
 		}
-		if len(paths) == 0 {
-			t.Fatalf("mode %s produced no paths for shaded circle", mode)
-		}
-		for _, poly := range paths {
-			if len(poly) < 2 || polylineLength(poly) < opt.MinStrokeMM {
-				t.Fatalf("mode %s emitted short stroke length=%v", mode, polylineLength(poly))
+	}
+}
+
+func TestSketchLowContrastDiagonals(t *testing.T) {
+	for _, reverse := range []bool{false, true} {
+		img := image.NewGray(image.Rect(0, 0, 100, 100))
+		for y := range 100 {
+			boundary := y
+			if reverse {
+				boundary = 99 - y
+			}
+			for x := range 100 {
+				v := uint8(150)
+				if x < boundary {
+					v = 180
+				}
+				img.SetGray(x, y, color.Gray{Y: v})
 			}
 		}
+		opt := traceTestOptions(modeRealisticSketch)
+		opt.EdgeThreshold = 80
+		var count int
+		paths, err := traceWithContourCount(context.Background(), img, opt, &count)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var diagonal float64
+		for _, poly := range paths[:count] {
+			for i, p := range poly {
+				if i > 0 && p.x > 5 && p.x < 95 && p.y > 5 && p.y < 95 {
+					diagonal += math.Hypot(p.x-poly[i-1].x, p.y-poly[i-1].y)
+				}
+			}
+		}
+		if diagonal < 110 || diagonal > 145 {
+			t.Fatalf("reverse=%t: expected one diagonal, got %.1f mm", reverse, diagonal)
+		}
+	}
+}
+
+func TestSketchTonalProgression(t *testing.T) {
+	r := solidHatchRaster()
+	opt := traceTestOptions(modeRealisticSketch)
+	var prev float64
+	for _, gray := range []uint8{230, 210, 190, 170, 150, 130, 110, 90, 70, 50, 30, 10} {
+		for i := range r.lum {
+			r.lum[i] = float64(gray)
+			r.pix[i] = tracePixel{gray, gray, gray}
+		}
+		var ink float64
+		for _, poly := range crossHatchPaths(context.Background(), r, opt, nil) {
+			ink += polylineLength(poly)
+		}
+		if ink <= prev {
+			t.Fatalf("gray %d: ink %.1f mm, previous %.1f mm", gray, ink, prev)
+		}
+		prev = ink
 	}
 }
 
@@ -452,17 +529,17 @@ func TestHatchSpacingAndWhiteThreshold(t *testing.T) {
 	options := traceTestOptions(modeAnimeLineHatch)
 	options.WidthMM, options.HeightMM = 10, 10
 	options.HatchSpacingMM = .5
-	dense := hatchPaths(context.Background(), raster, options, true, nil)
+	dense := hatchPaths(context.Background(), raster, options, nil)
 	options.HatchSpacingMM = 2
-	sparse := hatchPaths(context.Background(), raster, options, true, nil)
+	sparse := hatchPaths(context.Background(), raster, options, nil)
 	if len(dense) <= len(sparse) {
 		t.Fatalf("dense paths %d, sparse paths %d", len(dense), len(sparse))
 	}
 
 	options.HatchSpacingMM, options.PenWidthMM = .1, .5
-	clamped := hatchPaths(context.Background(), raster, options, true, nil)
+	clamped := hatchPaths(context.Background(), raster, options, nil)
 	options.HatchSpacingMM = .5
-	penLimited := hatchPaths(context.Background(), raster, options, true, nil)
+	penLimited := hatchPaths(context.Background(), raster, options, nil)
 	if len(clamped) != len(penLimited) {
 		t.Fatalf("spacing below pen width changed path count: %d != %d", len(clamped), len(penLimited))
 	}
@@ -471,7 +548,7 @@ func TestHatchSpacingAndWhiteThreshold(t *testing.T) {
 		raster.lum[i] = 200
 	}
 	options.WhiteThreshold = 200
-	if paths := hatchPaths(context.Background(), raster, options, true, nil); len(paths) != 0 {
+	if paths := hatchPaths(context.Background(), raster, options, nil); len(paths) != 0 {
 		t.Fatalf("pixels at white threshold produced %d hatch paths", len(paths))
 	}
 }
@@ -497,7 +574,7 @@ func TestHatchPathsInsetBothEndpointsByPenWidth(t *testing.T) {
 		{maxHatchInsetMultiplier, 2, 8},
 	} {
 		options.HatchInsetMultiplier = tc.multiplier
-		paths := hatchPaths(context.Background(), raster, options, true, nil)
+		paths := hatchPaths(context.Background(), raster, options, nil)
 		if len(paths) != 1 || len(paths[0]) < 2 {
 			t.Fatalf("multiplier %.2f produced %d paths", tc.multiplier, len(paths))
 		}
@@ -534,7 +611,7 @@ func TestHatchSplitsAtColorChange(t *testing.T) {
 	options := traceTestOptions(modeAnimeLineHatch)
 	options.WidthMM, options.HeightMM = 10, 10
 	options.HatchAngleDeg, options.HatchSpacingMM = 0, 5
-	for _, path := range hatchPaths(context.Background(), raster, options, true, nil) {
+	for _, path := range hatchPaths(context.Background(), raster, options, nil) {
 		minX, maxX := math.Inf(1), math.Inf(-1)
 		for _, p := range path {
 			minX, maxX = math.Min(minX, p.x), math.Max(maxX, p.x)
@@ -558,8 +635,8 @@ func TestHatchClearanceSkipsOnlyParallelContours(t *testing.T) {
 		}
 		return false
 	}
-	parallel := hatchPaths(context.Background(), raster, options, true, [][]point{{{0, 5}, {10, 5}}})
-	perpendicular := hatchPaths(context.Background(), raster, options, true, [][]point{{{5, 0}, {5, 10}}})
+	parallel := hatchPaths(context.Background(), raster, options, [][]point{{{0, 5}, {10, 5}}})
+	perpendicular := hatchPaths(context.Background(), raster, options, [][]point{{{5, 0}, {5, 10}}})
 	if hasMiddleLine(parallel) {
 		t.Fatal("parallel hatch overlaps contour clearance")
 	}
@@ -601,15 +678,58 @@ func TestTraceIllustrationKeepsEqualLuminanceColorBoundary(t *testing.T) {
 	}
 }
 
-func TestResizeTraceImagePreservesAspectAndCapsLongSide(t *testing.T) {
-	src := image.NewRGBA(image.Rect(3, 5, 2003, 1005))
-	got := resizeTraceImage(src)
-	if got.Bounds().Dx() != traceMaxSide || got.Bounds().Dy() != traceMaxSide/2 {
-		t.Fatalf("resized bounds = %v, want %dx%d", got.Bounds(), traceMaxSide, traceMaxSide/2)
+func TestAdaptiveSampling(t *testing.T) {
+	opt := traceTestOptions(modeAnimeLineHatch)
+	opt.WidthMM = 240
+	b := image.Rect(0, 0, 6000, 3000)
+	if got := traceSide(b, opt); got != 3429 {
+		t.Fatalf("240 mm: %d", got)
 	}
-	small := image.NewRGBA(image.Rect(1, 2, 801, 402))
-	if got := resizeTraceImage(small); got != small {
-		t.Fatal("small image was copied")
+	opt.PenWidthMM = .1
+	if traceSide(b, opt) != 4096 || traceSide(image.Rect(0, 0, 5000, 5000), opt) > 3163 {
+		t.Fatal("sampling budget exceeded")
+	}
+	opt.PenWidthMM = 1
+	if traceSide(b, opt) != 1600 || traceSide(image.Rect(0, 0, 800, 400), opt) != 800 {
+		t.Fatal("unexpected upscaling or detail loss")
+	}
+}
+
+func TestAdaptiveInkAndPhotoScaling(t *testing.T) {
+	src := image.NewNRGBA(image.Rect(3, 5, 2003, 9))
+	for y := 5; y < 9; y++ {
+		src.SetNRGBA(3, y, color.NRGBA{A: 255})
+	}
+	var encoded bytes.Buffer
+	if err := png.Encode(&encoded, src); err != nil {
+		t.Fatal(err)
+	}
+	img, err := decodeTraceImage(&encoded)
+	if err != nil || img.Bounds().Dx() != 2000 {
+		t.Fatalf("lost source resolution: %v", err)
+	}
+	var c scaleCache
+	opt := traceTestOptions(modeAnimeLineHatch)
+	get := func(side int) image.Image {
+		im, e := c.get(context.Background(), img, side, opt)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return im
+	}
+	ink := get(500)
+	if ink.Bounds() != image.Rect(0, 0, 500, 1) || get(500) != ink {
+		t.Fatal("bad aspect or cache miss")
+	}
+	opt.Mode = modeRealisticSketch
+	photo := get(500)
+	a, _, _, _ := ink.At(0, 0).RGBA()
+	p, _, _, _ := photo.At(0, 0).RGBA()
+	if a >= p || p/257 != 191 {
+		t.Fatalf("ink %d photo %d", a/257, p/257)
+	}
+	if get(2000) != img {
+		t.Fatal("native resolution copied")
 	}
 }
 

@@ -246,6 +246,62 @@ func TestPreparePlotRejectsArcThatBulgesFromStraightSVGEdge(t *testing.T) {
 	}
 }
 
+func TestNoisyArcKeepsEndpointsAndContinuousMotion(t *testing.T) {
+	// Alternating radial noise makes the first three points a poor circle
+	// estimate. The beginning is flat, but the entire stroke fits one arc.
+	poly := make([]point, 97)
+	for i := range poly {
+		angle := math.Pi / 2 * float64(i) / float64(len(poly)-1)
+		radius := 24.0
+		if i > 0 && i < len(poly)-1 {
+			radius += .012 * float64(2*(i%2)-1)
+		}
+		poly[i] = point{100 + radius*math.Cos(angle), 100 + radius*math.Sin(angle)}
+	}
+	poly[1] = point{(poly[0].x + poly[2].x) / 2, (poly[0].y + poly[2].y) / 2}
+	cfg := defaultPlotConfig()
+	bounds, valid := plotBounds(cfg)
+	arcs, err := fitPathArcs(context.Background(), poly, cfg.ArcTolerance, bounds, valid)
+	if err != nil || len(arcs) != 1 || arcs[0].start != 0 || arcs[0].end != len(poly)-1 {
+		t.Fatalf("noisy quarter circle split into %+v, error = %v", arcs, err)
+	}
+	arc := arcs[0]
+	if arc.sweep <= 0 || math.Abs(math.Hypot(arc.endPoint.x-arc.center.x, arc.endPoint.y-arc.center.y)-arc.radius) > 1e-9 {
+		t.Fatalf("arc does not reach its endpoint at the commanded radius: %+v", arc)
+	}
+	for i, p := range poly {
+		if drift := math.Abs(math.Hypot(p.x-arc.center.x, p.y-arc.center.y) - arc.radius); drift > cfg.ArcTolerance {
+			t.Fatalf("point %d deviates by %g mm", i, drift)
+		}
+	}
+
+	// Order a short hatch first, then draw the contour backwards.
+	cfg.CurrentX, cfg.CurrentY = 100, 126
+	preview, err := preparePlotGrouped(context.Background(), [][]point{poly, {{100, 126}, {100, 125}}}, 1, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(preview.ContourArcPaths[0]) != 1 || len(preview.ArcPaths[1]) != 1 ||
+		preview.ContourArcPaths[0][0] != preview.ArcPaths[1][0] || preview.ArcPaths[1][0].sweep >= 0 ||
+		!samePoint(preview.ContourPaths[0][0], poly[len(poly)-1]) {
+		t.Fatalf("reversed contour differs from plotted arc: %+v / %+v", preview.ContourArcPaths, preview.ArcPaths)
+	}
+	job, err := newPlotJob(preview, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gcode bytes.Buffer
+	if err := writeGCode(&gcode, job, false); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(gcode.String(), "G2 X") != 1 || strings.Count(gcode.String(), "G1 X") != 1 {
+		t.Fatalf("expected one hatch and one continuous contour:\n%s", gcode.String())
+	}
+	if _, err := gcodePackets(gcode.String(), 800, point{cfg.CurrentX, cfg.CurrentY}, cfg.CurrentZ, 2); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestArcToleranceControlsSegmentReduction(t *testing.T) {
 	poly := make([]point, 65)
 	for i := range poly {
@@ -276,6 +332,12 @@ func TestArcFittingRejectsSharpCornersAndUnsafeBulges(t *testing.T) {
 	if arcs, err := fitPathArcs(context.Background(), corner, 0.1, bounds, true); err != nil || len(arcs) != 0 {
 		t.Fatalf("sharp corner arcs = %v, error = %v", arcs, err)
 	}
+	// All four vertices lie on one circle, with chord errors under 0.1 mm.
+	// The two sharp turns must still survive a permissive tolerance.
+	notch := []point{{10.2, 10}, {10.16, 10.12}, {9.84, 10.12}, {9.8, 10}}
+	if arcs, err := fitPathArcs(context.Background(), notch, 0.1, bounds, true); err != nil || len(arcs) != 0 {
+		t.Fatalf("rounded a sharp notch: arcs = %v, error = %v", arcs, err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, err := fitPathArcs(ctx, corner, 0.1, bounds, true); !errors.Is(err, context.Canceled) {
@@ -296,7 +358,11 @@ func TestArcFittingRejectsSharpCornersAndUnsafeBulges(t *testing.T) {
 		angle := degrees * math.Pi / 180
 		poly[i] = point{10 * math.Cos(angle), 5 + 10*math.Sin(angle)}
 	}
-	if arcs, err := fitPathArcs(context.Background(), poly, 0.01, unsafeBounds, true); err != nil || len(arcs) != 0 {
+	// The arc is close enough to every chord but crosses x = 9.9 between vertices.
+	if arcs, err := fitPathArcs(context.Background(), poly, 0.2, bounds, true); err != nil || len(arcs) != 1 {
+		t.Fatalf("in-bounds control arc = %v, error = %v", arcs, err)
+	}
+	if arcs, err := fitPathArcs(context.Background(), poly, 0.2, unsafeBounds, true); err != nil || len(arcs) != 0 {
 		t.Fatalf("unsafe boundary arcs = %v, error = %v", arcs, err)
 	}
 }
@@ -662,13 +728,6 @@ func TestOrderPathsSpatialGridReducesTravel(t *testing.T) {
 		y := float64((i*53)%200) + 10
 		paths = append(paths, []point{{x, y}, {x + 2, y}})
 	}
-	ordered, err := orderPaths(context.Background(), paths, point{10, 10})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(ordered) != len(paths) {
-		t.Fatalf("ordered %d paths, want %d", len(ordered), len(paths))
-	}
 	travel := func(ps [][]point) float64 {
 		total := 0.0
 		cur := point{10, 10}
@@ -678,7 +737,15 @@ func TestOrderPathsSpatialGridReducesTravel(t *testing.T) {
 		}
 		return total
 	}
-	if travel(ordered) >= travel(paths)*0.3 {
-		t.Fatalf("spatial orderPaths did not reduce travel enough: ordered=%g raw=%g", travel(ordered), travel(paths))
+	raw := travel(paths)
+	ordered, _, err := orderPaths(context.Background(), paths, point{10, 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ordered) != len(paths) {
+		t.Fatalf("ordered %d paths, want %d", len(ordered), len(paths))
+	}
+	if travel(ordered) >= raw*0.3 {
+		t.Fatalf("spatial orderPaths did not reduce travel enough: ordered=%g raw=%g", travel(ordered), raw)
 	}
 }
