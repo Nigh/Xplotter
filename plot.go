@@ -52,6 +52,7 @@ type traceOptions struct {
 	WidthMM, HeightMM          float64
 	HatchSpacingMM, PenWidthMM float64
 	HatchAngleDeg              float64
+	HatchInsetMultiplier       float64
 	EdgeThreshold              float64
 	WhiteThreshold             float64
 	ContourLevels              int

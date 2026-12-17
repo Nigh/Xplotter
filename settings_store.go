@@ -12,32 +12,33 @@ import (
 const maxAppSettingsSize = 16 * 1024
 
 type appSettings struct {
-	Mode            string  `json:"mode"`
-	RotateSteps     int     `json:"rotate_steps"`
-	Brightness      float64 `json:"brightness"`
-	Contrast        float64 `json:"contrast"`
-	Gamma           float64 `json:"gamma"`
-	Denoise         float64 `json:"denoise"`
-	Sharpen         float64 `json:"sharpen"`
-	Invert          bool    `json:"invert"`
-	Hatch           bool    `json:"hatch"`
-	CrossHatch      bool    `json:"cross_hatch"`
-	HatchSpacing    float64 `json:"hatch_spacing"`
-	HatchAngle      float64 `json:"hatch_angle"`
-	EdgeThreshold   float64 `json:"edge_threshold"`
-	WhiteThreshold  float64 `json:"white_threshold"`
-	ContourLevels   float64 `json:"contour_levels"`
-	FlowSpacing     float64 `json:"flow_spacing"`
-	VectorTolerance float64 `json:"vector_tolerance"`
-	ArcTolerance    float64 `json:"arc_tolerance_mm"`
-	PenWidth        float64 `json:"pen_width"`
-	MinStroke       float64 `json:"min_stroke"`
-	PenDownZ        float64 `json:"pen_down_z"`
-	PenUpZ          float64 `json:"pen_up_z"`
-	DrawFeed        float64 `json:"draw_feed"`
-	TravelFeed      float64 `json:"travel_feed"`
-	DrawBorder      bool    `json:"draw_border"`
-	OutlineFirst    bool    `json:"outline_first"`
+	Mode                 string  `json:"mode"`
+	RotateSteps          int     `json:"rotate_steps"`
+	Brightness           float64 `json:"brightness"`
+	Contrast             float64 `json:"contrast"`
+	Gamma                float64 `json:"gamma"`
+	Denoise              float64 `json:"denoise"`
+	Sharpen              float64 `json:"sharpen"`
+	Invert               bool    `json:"invert"`
+	Hatch                bool    `json:"hatch"`
+	CrossHatch           bool    `json:"cross_hatch"`
+	HatchSpacing         float64 `json:"hatch_spacing"`
+	HatchAngle           float64 `json:"hatch_angle"`
+	HatchInsetMultiplier float64 `json:"hatch_inset_multiplier"`
+	EdgeThreshold        float64 `json:"edge_threshold"`
+	WhiteThreshold       float64 `json:"white_threshold"`
+	ContourLevels        float64 `json:"contour_levels"`
+	FlowSpacing          float64 `json:"flow_spacing"`
+	VectorTolerance      float64 `json:"vector_tolerance"`
+	ArcTolerance         float64 `json:"arc_tolerance_mm"`
+	PenWidth             float64 `json:"pen_width"`
+	MinStroke            float64 `json:"min_stroke"`
+	PenDownZ             float64 `json:"pen_down_z"`
+	PenUpZ               float64 `json:"pen_up_z"`
+	DrawFeed             float64 `json:"draw_feed"`
+	TravelFeed           float64 `json:"travel_feed"`
+	DrawBorder           bool    `json:"draw_border"`
+	OutlineFirst         bool    `json:"outline_first"`
 }
 
 func defaultAppSettings() appSettings {
@@ -46,7 +47,8 @@ func defaultAppSettings() appSettings {
 		Mode: traceModeOptions[0].Label, Contrast: pre.Contrast, Gamma: pre.Gamma,
 		Denoise: pre.Denoise, Sharpen: pre.Sharpen, RotateSteps: pre.RotateSteps,
 		VectorTolerance: .08, PenWidth: .35, MinStroke: defaultMinStrokeMM,
-		HatchSpacing: .8, HatchAngle: 45, EdgeThreshold: 80, WhiteThreshold: 242,
+		HatchSpacing: .8, HatchAngle: 45, HatchInsetMultiplier: defaultHatchInsetMultiplier,
+		EdgeThreshold: 80, WhiteThreshold: 242,
 		ContourLevels: 5, FlowSpacing: .9, ArcTolerance: defaultArcToleranceMM,
 		PenUpZ: 4, DrawFeed: 1200, TravelFeed: 3000,
 	}
@@ -64,7 +66,9 @@ func (s appSettings) validate() error {
 		!inSettingsRange(s.Brightness, -100, 100) || !inSettingsRange(s.Contrast, .3, 3) ||
 		!inSettingsRange(s.Gamma, .3, 3) || !inSettingsRange(s.Denoise, 0, 3) ||
 		!inSettingsRange(s.Sharpen, 0, 2) || !inSettingsRange(s.HatchSpacing, .2, 4) ||
-		!inSettingsRange(s.HatchAngle, -90, 90) || !inSettingsRange(s.EdgeThreshold, 10, 240) ||
+		!inSettingsRange(s.HatchAngle, -90, 90) ||
+		!inSettingsRange(s.HatchInsetMultiplier, minHatchInsetMultiplier, maxHatchInsetMultiplier) ||
+		!inSettingsRange(s.EdgeThreshold, 10, 240) ||
 		!inSettingsRange(s.WhiteThreshold, 140, 255) || !inSettingsRange(s.ContourLevels, 2, 10) ||
 		!inSettingsRange(s.FlowSpacing, .4, 3) || !inSettingsRange(s.VectorTolerance, 0, .5) ||
 		!inSettingsRange(s.ArcTolerance, minArcToleranceMM, maxArcToleranceMM) ||
@@ -87,7 +91,8 @@ func (a *appState) settingsSnapshot() appSettings {
 		Denoise: a.denoise.Get(), Sharpen: a.sharpen.Get(), Invert: a.invert.Get(),
 		Hatch: a.hatch.Get(), CrossHatch: a.crossHatch.Get(),
 		HatchSpacing: a.hatchSpacing.Get(), HatchAngle: a.hatchAngle.Get(),
-		EdgeThreshold: a.edgeThreshold.Get(), WhiteThreshold: a.whiteThreshold.Get(),
+		HatchInsetMultiplier: a.hatchInsetMultiplier.Get(),
+		EdgeThreshold:        a.edgeThreshold.Get(), WhiteThreshold: a.whiteThreshold.Get(),
 		ContourLevels: a.contourLevels.Get(), FlowSpacing: a.flowSpacing.Get(),
 		VectorTolerance: a.vectorTolerance.Get(), ArcTolerance: a.arcTolerance.Get(),
 		PenWidth: a.penWidth.Get(), MinStroke: a.minStroke.Get(),
