@@ -27,6 +27,8 @@ var (
 )
 
 type traceResult struct {
+	classes      *ui.Bitmap
+	ids          []int
 	Paths        [][]point
 	ContourCount int
 	Error        string
@@ -35,6 +37,7 @@ type traceResult struct {
 }
 
 type traceInput struct {
+	preprocessHeld  bool
 	image           image.Image
 	svg             *svgArtwork
 	options         traceOptions
@@ -42,8 +45,9 @@ type traceInput struct {
 }
 
 type previewInput struct {
-	result traceResult
-	config plotConfig
+	byRegion bool
+	result   traceResult
+	config   plotConfig
 }
 
 type imageDragMode uint8
@@ -53,11 +57,14 @@ const (
 	imageDragMove
 	imageDragScale
 	previewDragPan
+	correctionDrag
 )
 
 type imageDragState struct {
 	mode                             imageDragMode
 	start                            ui.Point
+	end                              ui.Point
+	box                              ui.Rect
 	x, y, scale                      float64
 	previewX, previewY, previewScale float64
 }
@@ -118,11 +125,18 @@ func modeDescription(label string) string {
 }
 
 type appState struct {
+	contourPasses *ui.Signal[float64]
+	deviceFlow
+	previewFlow
+	strokeStyle, regionAngle, correctionTool                              *ui.Signal[string]
+	protectText, byRegion, showClasses                                    *ui.Signal[bool]
+	correction                                                            *ui.Signal[imageCorrection]
 	ctx                                                                   *ui.Context
 	life                                                                  context.Context
 	closeLife                                                             context.CancelFunc
 	image                                                                 *ui.Signal[image.Image]
 	underlayBitmap                                                        *ui.Signal[*ui.Bitmap]
+	preprocessHeld                                                        *ui.Signal[bool]
 	imageName, imageInfo                                                  *ui.Signal[string]
 	mode                                                                  *ui.Signal[string]
 	hatch, crossHatch, clipApproved, drawBorder, outlineFirst, arcFitting *ui.Signal[bool]
@@ -140,18 +154,21 @@ type appState struct {
 	drawFeed, travelFeed                                                  *ui.Signal[float64]
 	penHeightsConfirmed                                                   *ui.Signal[bool]
 	openPreprocess, openStyle, openMachine, openVector, openPen           *ui.Signal[bool]
+	openOutput                                                            *ui.Signal[bool]
 	showDevice                                                            *ui.Signal[bool]
 	dragOver                                                              *ui.Signal[bool]
 	preview                                                               *ui.Signal[plotPreview]
 	traceResult                                                           *ui.Signal[traceResult]
 	traceBusy, geometryBusy, previewBusy                                  *ui.Signal[bool]
 	previewError, status, errorText                                       *ui.Signal[string]
+	editorStatus, editorError, exportStatus, exportError                  *ui.Signal[string]
+	exporting                                                             *ui.Signal[bool]
 	busy                                                                  *ui.Signal[bool]
 	connected                                                             *ui.Signal[bool]
 	deviceState, deviceError                                              *ui.Signal[string]
 	needsStopConfirmation                                                 *ui.Signal[bool]
 	host, serial, accessCode                                              *ui.Signal[string]
-	clearBed, surfaceReady, homed, zeroSet, xyClear                       *ui.Signal[bool]
+	clearBed, surfaceReady, homed, xyClear                                *ui.Signal[bool]
 	machineX, machineY, machineZ                                          *ui.Signal[float64]
 	placementXY                                                           *ui.Signal[point]
 	jogStep                                                               *ui.Signal[string]
@@ -215,46 +232,7 @@ func view() {
 		}
 	})
 	a.printer = newPrinterClient(func(snapshot printerSnapshot) {
-		a.ctx.Post(func() {
-			a.connected.Set(snapshot.Connected)
-			a.deviceState.Set(snapshot.State)
-			a.needsStopConfirmation.Set(snapshot.Connected && snapshot.manualStop && !snapshot.confirmed)
-			a.deviceError.Set(snapshot.LastError)
-			if !snapshot.Connected {
-				a.homed.Set(false)
-				a.zeroSet.Set(false)
-				a.awaitingHome.Set(false)
-				a.surfaceReady.Set(false)
-				a.clearBed.Set(false)
-				a.xyClear.Set(false)
-				a.machineX.Set(0)
-				a.machineY.Set(0)
-				a.machineZ.Set(0)
-				a.printer.EndSDTask()
-				if a.sdActive.Peek() {
-					a.status.Set("设备已断开（SD 卡上的任务可能仍在继续）")
-				}
-				a.sdActive.Set(false)
-			}
-			if snapshot.State == "FINISH" || snapshot.State == "FAILED" {
-				if a.sdActive.Peek() {
-					if snapshot.State == "FINISH" && a.homed.Peek() {
-						a.recordHomePosition()
-						a.status.Set("绘制完成，已返回 X/Y 128、Z 90")
-					} else {
-						a.homed.Set(false)
-						a.zeroSet.Set(false)
-						if snapshot.State == "FAILED" {
-							a.status.Set("SD 卡任务失败，机器位置未确认")
-						} else {
-							a.status.Set("SD 卡任务结束，机器位置未确认")
-						}
-					}
-				}
-				a.sdActive.Set(false)
-				a.printer.EndSDTask()
-			}
-		})
+		a.ctx.Post(func() { a.applyPrinterSnapshot(snapshot) })
 	})
 
 	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(12), s.Gap(10), s.Background(s.Palette.Surface)).Children(func() {
@@ -267,33 +245,30 @@ func view() {
 		footer(a)
 	})
 
-	ui.Watch(a.surfaceReady.Get, func(ready, _ bool) {
-		if !ready {
-			a.zeroSet.Set(false)
-			a.penHeightsConfirmed.Set(false)
-		}
-	})
-	ui.Watch(func() [2]float64 { return [2]float64{a.penDownZ.Get(), a.penUpZ.Get()} },
-		func(values, previous [2]float64) {
-			if values != previous {
-				a.penHeightsConfirmed.Set(false)
-			}
-		})
 	ui.WatchFunc(a.settingsSnapshot, func(settings, _ appSettings) {
 		if err := saveAppSettings(settings); err != nil {
-			a.errorText.Set("保存上次参数失败：" + err.Error())
+			a.editorError.Set("保存上次参数失败：" + err.Error())
 		}
 	}, func(a, b appSettings) bool { return a == b })
 
 	watchPreviewRepaint(a)
+	watchPreviewCalculation(a)
+}
 
+func watchPreviewCalculation(a *appState) {
 	// Serialize large raster allocations even when a slider cancels a trace.
 	worker := make(chan struct{}, 1)
 	var quickCache, fullCache *scaleCache
-	ui.WatchFunc(func() traceInput {
+	var adjustments chan preprocessOptions
+	var latest preprocessOptions
+	ui.Watch(func() traceInput {
 		src := a.image.Get()
 		vector := svgArtworkFromImage(src)
 		rot := a.rotateSteps.Get()
+		fix := a.correction.Get()
+		if fix.src != src || fix.rotation != rot {
+			fix = imageCorrection{}
+		}
 		width, height := 1.0, 1.0
 		if src != nil {
 			dw, dh := rotatedDimensions(src.Bounds().Dx(), src.Bounds().Dy(), rot)
@@ -302,11 +277,16 @@ func view() {
 			width, height = ratioW*scale, ratioH*scale
 		}
 		return traceInput{
+			preprocessHeld:  src != nil && vector == nil && a.preprocessHeld.Get(),
 			image:           src,
 			svg:             vector,
 			vectorTolerance: a.vectorTolerance.Get(),
 			options: traceOptions{
-				Mode: selectedMode(a.mode.Get()),
+				Mode:        selectedMode(a.mode.Get()),
+				StrokeStyle: a.strokeStyle.Get(), RegionAngle: a.regionAngle.Get(),
+				ContourPasses: int(a.contourPasses.Get()),
+				ProtectText:   a.protectText.Get(), ShowClasses: a.showClasses.Get(),
+				Override: fix.box, OverrideClass: fix.class,
 				Preprocess: preprocessOptions{
 					RotateSteps: rot,
 					Brightness:  a.brightness.Get(),
@@ -330,6 +310,36 @@ func view() {
 			},
 		}
 	}, func(input, previous traceInput) {
+		latest = input.options.Preprocess
+		if input.preprocessHeld != previous.preprocessHeld {
+			a.canvas.Repaint()
+			previous.preprocessHeld = input.preprocessHeld
+			if input == previous {
+				// A press alone changes no geometry. On release, finish the
+				// latest queued adjustment before tracing that same raster.
+				if adjustments != nil {
+					close(adjustments)
+					adjustments = nil
+					a.editorStatus.Set("正在生成路径…")
+				}
+				return
+			}
+		}
+		if adjustments != nil {
+			prev, next := previous.options.Preprocess, input.options.Preprocess
+			previous.options.Preprocess = next
+			if input.preprocessHeld && previous == input && prev.RotateSteps == next.RotateSteps && prev.Invert == next.Invert {
+				// Finish the frame in flight even during continuous motion;
+				// only the newest slider value waits behind it.
+				select {
+				case <-adjustments:
+				default:
+				}
+				adjustments <- next
+				return
+			}
+			adjustments = nil
+		}
 		if input.image != previous.image || quickCache == nil {
 			quickCache, fullCache = new(scaleCache), new(scaleCache)
 		}
@@ -352,7 +362,13 @@ func view() {
 		a.previewBusy.Set(true)
 		a.preview.Set(plotPreview{})
 		a.previewError.Set("")
-		a.status.Set("正在生成路径…")
+		if input.preprocessHeld {
+			adjustments = make(chan preprocessOptions, 1)
+			a.editorStatus.Set("正在预览图像前处理…")
+		} else {
+			a.editorStatus.Set("正在生成路径…")
+		}
+		updates := adjustments
 		a.canvas.Repaint()
 		a.traceResult.Set(traceResult{HasImage: true, Pending: true})
 		side := 0
@@ -364,6 +380,7 @@ func view() {
 		go func() {
 			var paths [][]point
 			var contourCount int
+			var details traceDetails
 			var err error
 			if input.svg != nil {
 				paths, err = traceSVGPaths(calcCtx, *input.svg, input.options, input.vectorTolerance)
@@ -383,14 +400,32 @@ func view() {
 				if e != nil {
 					return
 				}
-				underlay, e := buildPreprocessPreview(calcCtx, small, opt.Preprocess)
-				if e == nil {
-					a.ctx.Post(func() {
-						if version == a.traceVersion {
-							a.underlayBitmap.Set(ui.NewBitmap(underlay))
-							a.canvas.Repaint()
+				for {
+					frame := opt.Preprocess
+					underlay, e := buildPreprocessPreview(calcCtx, small, frame)
+					if e == nil && calcCtx.Err() == nil {
+						bitmap := ui.NewBitmap(underlay)
+						a.ctx.Post(func() {
+							// Don't replay intermediate frames after the slider is released.
+							if version == a.traceVersion && (frame == latest || a.preprocessHeld.Peek()) {
+								a.underlayBitmap.Set(bitmap)
+								a.canvas.Repaint()
+							}
+						})
+					}
+					if updates == nil {
+						break
+					}
+					select {
+					case <-calcCtx.Done():
+						return
+					case next, ok := <-updates:
+						if ok {
+							opt.Preprocess = next
+							continue
 						}
-					})
+					}
+					break
 				}
 				if side > 640 {
 					var n int
@@ -409,9 +444,9 @@ func view() {
 					case <-time.After(150 * time.Millisecond):
 					}
 				}
-				paths, err = full.trace(calcCtx, input.image, opt, &contourCount)
+				paths, err = full.traceArtwork(calcCtx, input.image, opt, &contourCount, &details)
 			}
-			result := traceResult{HasImage: true, Paths: paths, ContourCount: contourCount}
+			result := traceResult{HasImage: true, Paths: paths, ContourCount: contourCount, ids: details.ids}
 			if err != nil {
 				result.Error = err.Error()
 			}
@@ -422,15 +457,23 @@ func view() {
 				if err != nil {
 					a.draft = plotPreview{}
 				}
+				if details.mask != nil {
+					result.classes = ui.NewBitmap(details.mask)
+					a.canvas.Repaint()
+				}
 				a.traceBusy.Set(false)
 				a.traceResult.Set(result)
 			})
 		}()
-	}, nil)
+	})
 
 	ui.WatchFunc(func() previewInput {
-		return previewInput{result: a.traceResult.Get(), config: a.plotConfig()}
-	}, func(input, _ previewInput) {
+		return previewInput{result: a.traceResult.Get(), config: a.plotConfig(), byRegion: a.byRegion.Get()}
+	}, func(input, previous previewInput) {
+		if !sameClipGeometry(input, previous) {
+			a.clipApproved.Set(false)
+		}
+		a.resetPlayback()
 		if a.previewCancel != nil {
 			a.previewCancel()
 		}
@@ -442,7 +485,7 @@ func view() {
 			a.previewError.Set(input.result.Error)
 			a.previewBusy.Set(a.traceBusy.Peek())
 			if input.result.Error != "" {
-				a.status.Set("路径生成失败")
+				a.editorStatus.Set("路径生成失败")
 			}
 			a.canvas.Repaint()
 			return
@@ -452,7 +495,7 @@ func view() {
 		a.geometryBusy.Set(true)
 		a.previewBusy.Set(true)
 		go func() {
-			result, err := preparePlotGrouped(previewCtx, input.result.Paths, input.result.ContourCount, input.config)
+			result, err := prepareRegions(previewCtx, input.result.Paths, input.result.ContourCount, input.config, input.result.ids, input.byRegion)
 			a.ctx.Post(func() {
 				if version != a.previewVersion {
 					return
@@ -467,14 +510,14 @@ func view() {
 					} else {
 						a.previewError.Set(err.Error())
 					}
-					a.status.Set("路径生成失败")
+					a.editorStatus.Set("路径生成失败")
 				} else {
 					if result.OutSegments == 0 {
 						a.clipApproved.Set(false)
 					}
 					a.preview.Set(result)
 					a.previewError.Set("")
-					a.status.Set(previewReadyStatus(result, a.arcFitting.Peek(), a.drawBorder.Peek()))
+					a.editorStatus.Set(previewReadyStatus(result, a.arcFitting.Peek(), a.drawBorder.Peek()))
 				}
 				a.canvas.Repaint()
 			})
@@ -489,7 +532,7 @@ func view() {
 		}
 		preview := a.preview.Peek()
 		if len(preview.Paths) > 0 {
-			a.status.Set(previewReadyStatus(preview, a.arcFitting.Peek(), a.drawBorder.Peek()))
+			a.editorStatus.Set(previewReadyStatus(preview, a.arcFitting.Peek(), a.drawBorder.Peek()))
 		}
 	}, nil)
 }
@@ -529,6 +572,7 @@ func newAppState(ctx *ui.Context) *appState {
 		ctx: ctx, life: life, closeLife: cancel,
 		image:                 ui.NewSignalFunc[image.Image](nil, func(a, b image.Image) bool { return a == b }),
 		underlayBitmap:        ui.NewSignalFunc[*ui.Bitmap](nil, func(a, b *ui.Bitmap) bool { return a == b }),
+		preprocessHeld:        ui.NewSignal(false),
 		imageName:             ui.NewSignal("未导入图片"),
 		imageInfo:             ui.NewSignal("支持 SVG / PNG / JPEG / GIF / WebP / BMP，可直接拖入画布"),
 		mode:                  ui.NewSignal(settings.Mode),
@@ -560,6 +604,7 @@ func newAppState(ctx *ui.Context) *appState {
 		drawFeed: ui.NewSignal(settings.DrawFeed), travelFeed: ui.NewSignal(settings.TravelFeed),
 		penHeightsConfirmed: ui.NewSignal(false),
 		openPreprocess:      ui.NewSignal(true), openStyle: ui.NewSignal(true), openMachine: ui.NewSignal(true), openVector: ui.NewSignal(true),
+		openOutput:  ui.NewSignal(true),
 		openPen:     ui.NewSignal(true),
 		showDevice:  ui.NewSignal(true),
 		dragOver:    ui.NewSignal(false),
@@ -567,15 +612,23 @@ func newAppState(ctx *ui.Context) *appState {
 		preview:     ui.NewSignalFunc(plotPreview{}, func(plotPreview, plotPreview) bool { return false }),
 		traceResult: ui.NewSignalFunc(traceResult{}, func(traceResult, traceResult) bool { return false }),
 		traceBusy:   ui.NewSignal(false), geometryBusy: ui.NewSignal(false), previewBusy: ui.NewSignal(false),
-		previewError: ui.NewSignal(""), status: ui.NewSignal(status), errorText: ui.NewSignal(errorText),
+		previewError: ui.NewSignal(""), status: ui.NewSignal(""), errorText: ui.NewSignal(""),
+		editorStatus: ui.NewSignal(status), editorError: ui.NewSignal(errorText),
+		exportStatus: ui.NewSignal(""), exportError: ui.NewSignal(""), exporting: ui.NewSignal(false),
 		busy: ui.NewSignal(false), connected: ui.NewSignal(false), deviceState: ui.NewSignal("未连接"), deviceError: ui.NewSignal(""),
 		host: ui.NewSignal(host), serial: ui.NewSignal(serial), accessCode: ui.NewSignal(accessCode),
-		clearBed: ui.NewSignal(false), surfaceReady: ui.NewSignal(false), homed: ui.NewSignal(false), zeroSet: ui.NewSignal(false), xyClear: ui.NewSignal(false),
+		clearBed: ui.NewSignal(false), surfaceReady: ui.NewSignal(false), homed: ui.NewSignal(false), xyClear: ui.NewSignal(false),
 		machineX: ui.NewSignal(0.0), machineY: ui.NewSignal(0.0), machineZ: ui.NewSignal(0.0), jogStep: ui.NewSignal("0.1"),
 		placementXY:  ui.NewSignal(point{plotHomeX, plotHomeY}),
 		awaitingHome: ui.NewSignal(false), sdActive: ui.NewSignal(false), directActive: ui.NewSignal(false), paused: ui.NewSignal(false),
 		outlineActive: ui.NewSignal(false), progress: ui.NewSignal(""),
+		strokeStyle: ui.NewSignal(settings.StrokeStyle), regionAngle: ui.NewSignal(settings.RegionAngle),
+		contourPasses: ui.NewSignal(float64(settings.ContourPasses)),
+		protectText:   ui.NewSignal(settings.ProtectText), byRegion: ui.NewSignal(settings.ByRegion),
+		showClasses: ui.NewSignal(false), correctionTool: ui.NewSignal("移动图像"), correction: ui.NewSignal(imageCorrection{}),
 	}
+	a.initDeviceFlow()
+	a.initPreviewFlow()
 	return a
 }
 
@@ -591,15 +644,17 @@ func (a *appState) plotConfig() plotConfig {
 	c := defaultPlotConfig()
 	c.PenWidth, c.MinStrokeMM = a.penWidth.Get(), a.minStroke.Get()
 	c.ArcTolerance = a.arcTolerance.Get()
-	c.PenDownZ, c.PenUpZ = a.penDownZ.Get(), a.penUpZ.Get()
+	c.PenDownZ, c.PenUpZ = a.penDownZ.Peek(), a.penUpZ.Peek()
 	c.DrawFeed, c.TravelFeed = a.drawFeed.Get(), a.travelFeed.Get()
-	c.CenterAtCurrentXY = !a.zeroSet.Get()
 	c.OutlineFirst = a.outlineFirst.Get()
-	if a.homed.Get() {
-		// Only explicit positioning changes the frame. currentJob reads
-		// the actual motion start separately, including after an outline.
+	// Losing machine position must not shift artwork already laid out for the next job.
+	if a.placementXY != nil {
 		anchor := a.placementXY.Get()
-		c.CurrentX, c.CurrentY, c.CurrentZ = anchor.x, anchor.y, a.machineZ.Peek()
+		c.CenterAtCurrentXY = anchor != (point{plotHomeX, plotHomeY})
+		c.CurrentX, c.CurrentY = anchor.x, anchor.y
+	}
+	if a.homed.Peek() {
+		c.CurrentZ = a.machineZ.Peek()
 	}
 	if src := a.image.Get(); src != nil {
 		dw, dh := rotatedDimensions(src.Bounds().Dx(), src.Bounds().Dy(), a.rotateSteps.Get())
@@ -613,9 +668,14 @@ func (a *appState) plotConfig() plotConfig {
 
 func header(a *appState) {
 	ui.Row().Style(panelStyle, s.Width(s.Fill), s.Align(s.Center), s.Padding(8, 12)).Children(func() {
-		ui.Text("XPLOTTER").Style(s.FontSize(18), s.FontWeight(s.Bold), s.LetterSpacing(1.2))
-		ui.Text("Bambu Lab A1").Style(hintStyle)
-		ui.PrimaryButton("导入图片").Disabled(func() bool { return a.busy.Get() || a.sdActive.Get() }).OnClick(a.openImage)
+		ui.Column().Style(s.Gap(2)).Children(func() {
+			ui.Text("XPLOTTER").Style(s.FontSize(18), s.FontWeight(s.Bold), s.LetterSpacing(1.2))
+			ui.Text("Bambu Lab A1").Style(hintStyle)
+		})
+		ui.Show(func() bool { return a.directActive.Get() || a.sdActive.Get() }, func() {
+			ui.Button("停止").Style(s.TextColor(s.Palette.Danger), s.NoShrink(true)).Disabled(a.stopRequested).OnClick(a.stopPlot)
+		})
+		ui.PrimaryButton("导入图片").OnClick(a.openImage)
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 			ui.Text(a.imageName).Style(s.FontSize(13), s.FontWeight(s.Medium), s.MaxLines(1), s.Ellipsis("…"))
 			ui.Text(a.imageInfo).Style(hintStyle, s.MaxLines(1), s.Ellipsis("…"))
@@ -626,149 +686,206 @@ func header(a *appState) {
 					return "继续直绘"
 				}
 				return "暂停直绘"
-			}).OnClick(a.toggleDirectPause)
+			}).Disabled(a.stopRequested).OnClick(a.toggleDirectPause)
 		})
 		ui.Show(a.sdActive, func() {
-			ui.Button("暂停 SD").Disabled(a.busy).OnClick(func() { a.sdCommand("pause") })
-			ui.Button("继续 SD").Disabled(a.busy).OnClick(func() { a.sdCommand("resume") })
+			ui.Button("暂停 SD").Disabled(a.sdControlDisabled).OnClick(func() { a.sdCommand("pause") })
+			ui.Button("继续 SD").Disabled(a.sdControlDisabled).OnClick(func() { a.sdCommand("resume") })
 		})
-		ui.Show(func() bool { return a.directActive.Get() || a.sdActive.Get() }, func() {
-			ui.Button("停止").Style(s.TextColor(s.Palette.Danger)).OnClick(a.stopPlot)
+		ui.Checkbox(a.showDevice, "绘图仪面板").Style(checkboxLabelStyle).
+			Tooltip("收起绘图仪面板可扩大预览")
+		ui.Column().Style(s.Gap(2), s.MaxWidth(288)).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+				ui.Checkbox(a.clipApproved, "允许裁切").Style(checkboxLabelStyle).Disabled(func() bool {
+					v := a.preview.Get()
+					return v.OutSegments == 0 || len(v.Paths) == 0 || a.previewBusy.Get()
+				}).Tooltip("仅限本次排版，跳过安全区外的笔迹")
+				ui.Button("导出 G-code").Disabled(func() bool { return a.exporting.Get() || a.exportUnavailableReason() != "" }).
+					Tooltip("离线导出完整任务，不受图层和预演进度影响").OnClick(a.exportGCode)
+			})
+			exportHint := ui.NewMemo(func() string {
+				if a.exporting.Get() {
+					return "正在导出 G-code…"
+				}
+				if reason := a.exportUnavailableReason(); reason != "" {
+					return "无法导出：" + reason
+				}
+				if msg := a.exportStatus.Get(); msg != "" {
+					return msg
+				}
+				return "离线导出 · 不启动设备"
+			})
+			ui.Text(exportHint).Style(hintStyle, s.MaxLines(2), s.Ellipsis("…")).Tooltip(exportHint)
 		})
-		ui.Checkbox(a.clipApproved, "允许裁切").Style(checkboxLabelStyle, s.TextColor(func() s.Color {
-			if a.preview.Get().OutSegments > 0 {
-				return s.Palette.Danger
-			}
-			return s.Palette.TextMuted
-		})).Disabled(func() bool {
-			return a.preview.Get().OutSegments == 0 || a.previewBusy.Get() || a.busy.Get() || a.sdActive.Get()
-		}).Tooltip("仅绘制安全区内的路径，跳过红色越界段")
-		ui.Checkbox(a.showDevice, "设备面板").Style(checkboxLabelStyle).
-			Disabled(func() bool { return a.busy.Get() || a.sdActive.Get() }).
-			Tooltip("收起设备面板可扩大绘图预览")
-		ui.Button("导出 G-code").Tooltip("导出安全区内的路径；若有越界段，请先确认裁切").Disabled(func() bool {
-			v := a.preview.Get()
-			return a.previewBusy.Get() || len(v.Paths) == 0 || a.busy.Get() || v.OutSegments > 0 && !a.clipApproved.Get()
-		}).OnClick(a.exportGCode)
 	})
 }
 
-func labeledSlider(label string, sig *ui.Signal[float64], lo, hi, step float64, format func(float64) string, hint string, disabled func() bool) {
+func labeledSlider(label string, sig *ui.Signal[float64], lo, hi, step float64, format func(float64) string, hint string, disabled func() bool) ui.Element {
+	var slider ui.Element
 	ui.Column().Style(s.Gap(2)).Children(func() {
 		ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
 			ui.Text(label).Style(s.FontSize(13), s.FontWeight(s.Medium))
 			ui.Box().Style(s.Grow(1))
 			ui.Text(func() string { return format(sig.Get()) }).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent))
 		})
-		ui.StepSlider(sig, lo, hi, step).Label(label).Disabled(disabled).Tooltip(hint)
+		slider = ui.StepSlider(sig, lo, hi, step).Label(label).Tooltip(hint)
+		if disabled != nil {
+			slider.Disabled(disabled)
+		}
 	})
+	return slider
 }
 
 func labeledNumber(label string, sig *ui.Signal[float64], lo, hi, step float64, hint string, disabled func() bool) {
 	ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
 		ui.Text(label).Style(s.FontSize(13), s.Grow(1))
-		ui.NumberInput(sig, lo, hi, step).Label(label).Disabled(disabled).Tooltip(hint)
+		input := ui.NumberInput(sig, lo, hi, step).Label(label).Tooltip(hint)
+		if disabled != nil {
+			input.Disabled(disabled)
+		}
 	})
 }
 
 func settingsPanel(a *appState) {
-	locked := func() bool { return a.busy.Get() || a.sdActive.Get() }
-	noImage := func() bool { return locked() || a.image.Get() == nil }
+	noImage := func() bool { return a.image.Get() == nil }
 	isVector := func() bool { return svgArtworkFromImage(a.image.Get()) != nil }
 	mm := func(v float64) string { return fmt.Sprintf("%.2f mm", v) }
 	integer := func(v float64) string { return fmt.Sprintf("%.0f", v) }
 
 	ui.Column().Style(panelStyle, s.Width(356), s.Height(s.Fill), s.MinHeight(0), s.Overflow(s.Scroll)).Children(func() {
-		ui.Text("图像布局").Style(panelTitleStyle)
+		ui.Text("图像处理").Style(panelTitleStyle)
+		ui.Text("尺寸与定位").Style(s.FontWeight(s.Semibold))
 		ui.Row().Style(s.Gap(6)).Children(func() {
 			ui.Button("左转 90°").Tooltip("逆时针旋转 90°").Disabled(noImage).OnClick(func() { a.rotateBy(-1) })
 			ui.Button("右转 90°").Tooltip("顺时针旋转 90°").Disabled(noImage).OnClick(func() { a.rotateBy(1) })
-			ui.Button("居中适配").Tooltip("将图像等比缩放到安全区内并居中").Disabled(noImage).OnClick(a.refitImage)
+			ui.Button("适配纸张").Tooltip("将图像等比缩放到安全区内并居中，改变输出尺寸和位置").Disabled(noImage).OnClick(a.refitImage)
 		})
 		labeledNumber("图像长边 mm", a.imageScale, .1, 256, .1, "等比调整纸面上的图像尺寸，不改变预览缩放", noImage)
 		ui.Text("拖动图片定位，拖动右下角蓝点等比缩放。").Style(hintStyle)
+		ui.Row().Style(s.Gap(6)).Children(func() {
+			ui.Button("按当前 XY 居中").Disabled(func() bool { return !a.homed.Get() }).Tooltip("仅按最近记录的 XY 定位图像，不移动打印头；任务中不是实时坐标").OnClick(func() {
+				a.placementXY.Set(point{a.machineX.Peek(), a.machineY.Peek()})
+			})
+			ui.Button("恢复纸面定位").OnClick(func() {
+				a.placementXY.Set(point{plotHomeX, plotHomeY})
+			})
+		})
+		ui.Show(func() bool { return a.placementXY.Get() != (point{plotHomeX, plotHomeY}) }, func() {
+			ui.Text(func() string {
+				anchor := a.placementXY.Get()
+				return fmt.Sprintf("定位中心 X %.2f、Y %.2f mm，点动后需重新选取。", anchor.x, anchor.y)
+			}).Style(hintStyle)
+		})
 
 		ui.Accordion(func() {
 			ui.Show(func() bool { return !isVector() }, func() {
-				ui.AccordionItem("转换风格与排线", a.openStyle, func() {
-					ui.Select(a.mode, modeLabels()).Label("处理风格").Disabled(locked)
-					ui.Text(func() string { return modeDescription(a.mode.Get()) }).Style(hintStyle)
-					labeledSlider("轮廓阈值（灵敏度）", a.edgeThreshold, 10, 240, 5, integer,
-						"调低可保留更多细节，调高可减少杂线", locked)
-					ui.Show(func() bool {
-						m := selectedMode(a.mode.Get())
-						return m == modeAnimeXDoG || m == modeAnimeSkeleton
-					}, func() {
-						ui.Checkbox(a.hatch, "暗部叠加阴影排线").Style(checkboxLabelStyle).Disabled(locked)
-					})
-					ui.Show(func() bool {
-						m := selectedMode(a.mode.Get())
-						return m == modeAnimeLineHatch || m == modeRealisticSketch || a.hatch.Get()
-					}, func() {
-						labeledSlider("最密排线间距 mm", a.hatchSpacing, .2, 4, .05, mm,
-							"间距越小，阴影越深。实际间距不小于笔尖线宽", locked)
-						labeledSlider("主排线角度", a.hatchAngle, -90, 90, 5,
-							func(v float64) string { return fmt.Sprintf("%.0f°", v) },
-							"第一层排线的倾斜方向", locked)
-						labeledSlider("纯白留白阈值", a.whiteThreshold, 140, 255, 1, integer,
-							"亮度达到此值时不再排线。调低可扩大留白", locked)
-						labeledSlider("排线端点收缩倍数", a.hatchInsetMultiplier, minHatchInsetMultiplier, maxHatchInsetMultiplier, .05,
-							func(v float64) string { return fmt.Sprintf("%.2f×", v) },
-							"每端内缩量 = 笔尖线宽 × 此倍数", locked)
-						ui.Show(func() bool { return selectedMode(a.mode.Get()) != modeRealisticSketch }, func() {
-							ui.Checkbox(a.crossHatch, "深暗部追加交叉排线").Style(checkboxLabelStyle).Disabled(locked).
-								Tooltip("在最暗处增加一层垂直排线")
-						})
-					})
-				})
 				ui.AccordionItem("图像前处理", a.openPreprocess, func() {
 					ui.Row().Style(s.Align(s.Center)).Children(func() {
 						ui.Text("提取轮廓前调整明暗与噪点").Style(hintStyle, s.Grow(1))
-						ui.Button("重置").Tooltip("重置图像前处理参数").Disabled(locked).OnClick(a.resetPreprocess)
+						ui.Button("重置").Tooltip("重置图像前处理参数").OnClick(a.resetPreprocess)
 					})
 					labeledSlider("亮度", a.brightness, -100, 100, 2,
 						func(v float64) string { return fmt.Sprintf("%+.0f", v) },
-						"整体提亮或压暗；调高可去除扫描件灰底", locked)
+						"整体提亮或压暗；调高可去除扫描件灰底", nil).OnPress(a.preprocessHeld.Set)
 					labeledSlider("对比度", a.contrast, .3, 3, .05,
 						func(v float64) string { return fmt.Sprintf("%.2f×", v) },
-						"拉大明暗反差，让淡铅笔线更分明", locked)
+						"拉大明暗反差，让淡铅笔线更分明", nil).OnPress(a.preprocessHeld.Set)
 					labeledSlider("Gamma（中间调）", a.gamma, .3, 3, .05,
 						func(v float64) string { return fmt.Sprintf("%.2f", v) },
-						"小于 1 提亮暗部，大于 1 加深阴影", locked)
+						"小于 1 提亮暗部，大于 1 加深阴影", nil).OnPress(a.preprocessHeld.Set)
 					labeledSlider("保边降噪", a.denoise, 0, 3, .25,
 						func(v float64) string { return fmt.Sprintf("%.2f", v) },
-						"平滑压缩噪点与网点纹理，保留清晰边界", locked)
+						"平滑压缩噪点与网点纹理，保留清晰边界", nil).OnPress(a.preprocessHeld.Set)
 					labeledSlider("细节锐化", a.sharpen, 0, 2, .1,
 						func(v float64) string { return fmt.Sprintf("%.1f", v) },
-						"增强模糊截图或柔焦照片中的细微边缘", locked)
-					ui.Checkbox(a.invert, "黑白反色").Style(checkboxLabelStyle).Disabled(locked).Tooltip("用于深色背景或黑纸白笔")
+						"增强模糊截图或柔焦照片中的细微边缘", nil).OnPress(a.preprocessHeld.Set)
+					ui.Checkbox(a.invert, "黑白反色").Style(checkboxLabelStyle).Tooltip("用于深色背景或黑纸白笔")
 				})
 			})
 			ui.Show(isVector, func() {
 				ui.AccordionItem("矢量路径优化", a.openVector, func() {
 					ui.Text("直接使用 SVG 路径，跳过图像前处理与轮廓提取。").Style(hintStyle)
 					labeledSlider("路径简化误差 mm", a.vectorTolerance, 0, .5, .01, mm,
-						"移除误差范围内的冗余节点，按矢量几何展平曲线", locked)
+						"移除误差范围内的冗余节点，按矢量几何展平曲线", nil)
 				})
 			})
-			ui.AccordionItem("画笔与笔迹", a.openPen, func() {
+			ui.AccordionItem("画笔与轮廓", a.openPen, func() {
+				ui.Show(func() bool { return !isVector() }, func() {
+					ui.Text("处理风格").Style(s.FontSize(13))
+					ui.Select(a.mode, modeLabels()).Label("处理风格")
+					ui.Text(func() string { return modeDescription(a.mode.Get()) }).Style(hintStyle)
+				})
 				labeledSlider("笔尖线宽 mm", a.penWidth, .1, 2, .05, mm,
-					"决定预览线宽、路径简化精度与排线最小间距", locked)
+					"决定预览线宽、路径简化精度与排线最小间距", nil)
+				ui.Show(func() bool { return !isVector() }, func() {
+					ui.Text("轮廓笔法").Style(s.FontSize(13))
+					ui.Select(a.strokeStyle, strokeStyles).Label("轮廓笔法")
+				})
+				labeledSlider("轮廓粗细", a.contourPasses, 1, 3, 1, func(v float64) string {
+					if !isVector() && a.strokeStyle.Get() == "自适应多线" {
+						return "随原图变化"
+					}
+					return fmt.Sprintf("%.0f 笔 · %.2f mm", v, v*a.penWidth.Get())
+				}, "固定笔数沿轮廓对称排列，间隔一个笔尖线宽。自适应多线由原图决定。", func() bool { return !isVector() && a.strokeStyle.Get() == "自适应多线" })
+				ui.Show(func() bool { return !isVector() }, func() {
+					labeledSlider("轮廓阈值（灵敏度）", a.edgeThreshold, 10, 240, 5, integer,
+						"调低可保留更多细节，调高可减少杂线", nil)
+					ui.Checkbox(a.protectText, "保护文字笔画与字腔").Style(checkboxLabelStyle)
+					ui.Show(a.showClasses, func() {
+						ui.Text("蓝：笔画 · 橙：文字 · 绿：色块。退出最终效果后拖框。").Style(hintStyle)
+						ui.Text("拖框修正 · 仅保留最后一框").Style(hintStyle)
+						ui.Select(a.correctionTool, correctionTools).Label("拖框修正 · 保留最后一框")
+						ui.Button("清除修正").OnClick(func() { a.correction.Set(imageCorrection{}); a.correctionTool.Set("移动图像") })
+					})
+				})
+			})
+			ui.Show(func() bool { return !isVector() }, func() {
+				ui.AccordionItem("阴影与排线", a.openStyle, func() {
+					ui.Show(func() bool {
+						m := selectedMode(a.mode.Get())
+						return m == modeAnimeXDoG || m == modeAnimeSkeleton
+					}, func() {
+						ui.Checkbox(a.hatch, "暗部叠加阴影排线").Style(checkboxLabelStyle)
+					})
+					ui.Show(a.hatchingEnabled, func() {
+						labeledSlider("纯白留白阈值", a.whiteThreshold, 140, 255, 1, integer,
+							"亮度达到此值时不再排线。调低可扩大留白", nil)
+						labeledSlider("最密排线间距 mm", a.hatchSpacing, .2, 4, .05, mm,
+							"间距越小，阴影越深。实际间距不小于笔尖线宽", nil)
+						ui.Text("区域排线方向").Style(s.FontSize(13))
+						ui.Select(a.regionAngle, regionAngles).Label("区域排线方向")
+						labeledSlider("主排线角度", a.hatchAngle, -90, 90, 5,
+							func(v float64) string { return fmt.Sprintf("%.0f°", v) },
+							"第一层排线的倾斜方向", nil)
+						ui.Show(func() bool { return selectedMode(a.mode.Get()) != modeRealisticSketch }, func() {
+							ui.Checkbox(a.crossHatch, "深暗部追加交叉排线").Style(checkboxLabelStyle).
+								Tooltip("在最暗处增加一层垂直排线")
+						})
+						labeledSlider("排线端点收缩倍数", a.hatchInsetMultiplier, minHatchInsetMultiplier, maxHatchInsetMultiplier, .05,
+							func(v float64) string { return fmt.Sprintf("%.2f×", v) },
+							"每端内缩量 = 笔尖线宽 × 此倍数", nil)
+					})
+				})
+			})
+			ui.AccordionItem("路径优化与边框", a.openOutput, func() {
 				labeledSlider("最小落笔长度 mm", a.minStroke, 0, 5, .1,
 					func(v float64) string { return fmt.Sprintf("%.1f mm", v) },
-					"过滤过短的独立笔迹，避免出墨不稳或扎纸", locked)
-			})
-			ui.AccordionItem("笔尖高度与运动速度", a.openMachine, func() {
-				labeledNumber("落笔 Z 高度 mm", a.penDownZ, 0, 256, .01, "笔尖恰好轻触纸面时的机器 Z 坐标", locked)
-				labeledNumber("抬笔 Z 高度 mm", a.penUpZ, 0, 256, .01, "一般比落笔 Z 高 2 至 4 mm", locked)
-				ui.Text("未校准落笔 Z 时，XY 点动可调整定位。走边框不会移动图像。结束时先抬笔 20 mm，再返回 X/Y 128、Z 90。").Style(hintStyle)
-				labeledNumber("绘制速度 mm/min", a.drawFeed, 60, maxDrawFeed, 60, "落笔描线速度，上限 5000 mm/min", locked)
-				labeledNumber("空移速度 mm/min", a.travelFeed, 60, maxTravelFeed, 60, "抬笔空移速度，上限 10000 mm/min", locked)
-				ui.Text("绘制速度控制落笔路径；空移速度控制抬笔移动。速度过高可能导致笔尖跳动或线条偏移。").Style(hintStyle)
-				ui.Text("独立 G-code 会在归零前暂停提示卸笔，归零后暂停提示装笔。").Style(hintStyle)
+					"过滤过短的独立笔迹，避免出墨不稳或扎纸", nil)
+				ui.Checkbox(a.arcFitting, "圆弧拟合（减少 G-code 线段）").Style(checkboxLabelStyle).
+					Tooltip("把连续线段拟合为圆弧，不合并独立笔迹")
+				labeledSlider("圆弧拟合误差 mm", a.arcTolerance, minArcToleranceMM, maxArcToleranceMM, 0.005,
+					func(v float64) string { return fmt.Sprintf("%.3f mm", v) },
+					"拟合允许的最大径向误差；值越小越精确，值越大压缩线段越多",
+					func() bool { return !a.arcFitting.Get() })
+				ui.Checkbox(a.drawBorder, "绘制边框（先画边框，再画内容）").Style(checkboxLabelStyle)
 			})
 		}).Style(s.NoShrink(true))
 	})
+}
+
+func (a *appState) hatchingEnabled() bool {
+	m := selectedMode(a.mode.Get())
+	return svgArtworkFromImage(a.image.Get()) == nil && (m == modeAnimeLineHatch || m == modeRealisticSketch || a.hatch.Get())
 }
 
 func previewPanel(a *appState) {
@@ -784,23 +901,28 @@ func previewPanel(a *appState) {
 	})
 	ui.Column().Style(panelStyle, s.Grow(1), s.MinWidth(0)).Children(func() {
 		ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-			ui.Text("绘图预览").Style(panelTitleStyle)
+			ui.Text("预览").Style(panelTitleStyle)
 			ui.Box().Style(s.Grow(1))
+			ui.Text("视图").Style(hintStyle)
 			ui.Button("缩小").Disabled(func() bool { return a.previewZoom.Get() <= .5 }).OnClick(func() { a.zoomAtCenter(1 / 1.2) })
 			ui.Text(func() string { return fmt.Sprintf("%.0f%%", 100*a.previewZoom.Get()) }).Style(s.FontSize(13), s.Width(42))
 			ui.Button("放大").Disabled(func() bool { return a.previewZoom.Get() >= 8 }).OnClick(func() { a.zoomAtCenter(1.2) })
-			ui.Button("适配").Tooltip("显示整个工作区，不改变图像尺寸或位置").OnClick(a.resetPreviewZoom)
+			ui.Button("适配").Tooltip("适配视图：显示整个工作区，不改变输出尺寸或位置").OnClick(a.resetPreviewZoom)
 		})
-		ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(10), s.Wrap(true)).Children(func() {
 			ui.Checkbox(a.showUnderlay, "底图对照").Style(checkboxLabelStyle).
 				Disabled(func() bool {
 					return a.finalPreview.Get() || a.image.Get() == nil || svgArtworkFromImage(a.image.Get()) != nil
 				}).
 				Tooltip("显示处理后的底图，不影响输出")
+			ui.Checkbox(a.showClasses, "分类底图").Style(checkboxLabelStyle).Disabled(func() bool {
+				return a.finalPreview.Get() || a.image.Get() == nil || svgArtworkFromImage(a.image.Get()) != nil
+			}).Tooltip("蓝色笔画、橙色文字、绿色色块；仅影响预览")
 			ui.Checkbox(a.showContours, "轮廓").Style(checkboxLabelStyle)
 			ui.Checkbox(a.showHatches, "排线").Style(checkboxLabelStyle)
 			ui.Checkbox(a.showTravel, "空驶").Style(checkboxLabelStyle).Disabled(a.finalPreview).Tooltip("虚线表示抬笔移动")
-			ui.Box().Style(s.Grow(1))
+			ui.Checkbox(a.showLengths, "落笔长度").Style(checkboxLabelStyle).Disabled(a.finalPreview).
+				Tooltip("按可见笔迹的实际长度分色，暂时隐藏底图。统计不含边框、空驶与越界段，不改变输出。")
 			ui.Checkbox(a.finalPreview, "最终效果预览").Style(checkboxLabelStyle).
 				Tooltip("只显示勾选的笔迹，隐藏底图、选框、空驶与越界段")
 		})
@@ -815,25 +937,7 @@ func previewPanel(a *appState) {
 			}).
 			OnFileDrop(a.handleCanvasFileDrop)
 
-		ui.Text(func() string {
-			if a.previewBusy.Get() {
-				return "正在计算最终路径… 当前预览不用于输出"
-			}
-			if msg := a.previewError.Get(); msg != "" {
-				return msg
-			}
-			if a.image.Get() == nil {
-				return "工作区 256 × 256 mm · 安全边距 5 mm"
-			}
-			v := a.preview.Get()
-			return fmt.Sprintf("图像 %.1f × %.1f mm · 轮廓 %d 条 · 排线 %d 条", v.Config.ImageWidth, v.Config.ImageHeight, len(v.ContourPaths), len(v.HatchPaths))
-		}).Style(s.FontSize(13), s.TextColor(func() s.Color {
-			if a.previewError.Get() != "" {
-				return s.Palette.Danger
-			}
-			return s.Palette.Text
-		}))
-		ui.Text("Ctrl + 滚轮缩放 · Ctrl + 拖动平移 · 图层开关不影响输出").Style(hintStyle)
+		previewControls(a)
 	})
 }
 
@@ -954,16 +1058,38 @@ func drawPlotPreviewContent(a *appState, p *ui.Painter, r ui.Rect) {
 	if bed.scale <= 0 {
 		return
 	}
-	p.Fill(ui.Rect{X: bed.x, Y: bed.y, W: bed.size * bed.scale, H: bed.size * bed.scale}, s.Hex("#d7d7d1"), 3)
-	p.Border(ui.Rect{X: bed.x, Y: bed.y, W: bed.size * bed.scale, H: bed.size * bed.scale}, s.Hex("#7d8581"), 1, 3)
+	bedRect := ui.Rect{X: bed.x, Y: bed.y, W: bed.size * bed.scale, H: bed.size * bed.scale}
+	p.Fill(bedRect, s.Hex("#d7d7d1"), 3)
+	p.Border(bedRect, s.Hex("#7d8581"), 1, 3)
 	px := bed.x + float32(cfg.PaperX)*bed.scale
 	py := bed.y + (bed.size-float32(cfg.PaperY+cfg.PaperHeight))*bed.scale
 	pw, ph := float32(cfg.PaperWidth)*bed.scale, float32(cfg.PaperHeight)*bed.scale
 	p.Fill(ui.Rect{X: px, Y: py, W: pw, H: ph}, s.Hex("#fffefa"), 1)
 	p.Border(ui.Rect{X: px, Y: py, W: pw, H: ph}, s.Hex("#b9b5ab"), 1, 1)
 
+	imageX, imageY, imageScale := a.displayedImagePlacement()
+	offset := cfg.placementOffset()
+	imageX, imageY = imageX+offset.x, imageY+offset.y
+	rot := 0
+	if a.rotateSteps != nil {
+		rot = a.rotateSteps.Peek()
+	}
+	src := a.image.Peek()
+	if a.preprocessHeld != nil && a.preprocessHeld.Peek() && src != nil && svgArtworkFromImage(src) == nil {
+		if bmp := a.underlayBitmap.Peek(); bmp != nil {
+			if box, ok := imagePreviewRect(src, rot, imageX, imageY, imageScale, bed); ok {
+				p.Clip(bedRect, 0, func() { p.Image(bmp, box, ui.Contain) })
+			}
+		}
+		return
+	}
+
 	preview := a.preview.Peek()
 	finalOnly := a.finalPreview != nil && a.finalPreview.Peek()
+	var lengths *lengthGroups
+	if a.lengths != nil {
+		lengths = a.lengths.Get()
+	}
 	if !finalOnly && a.draft.Config.ImageScale > 0 {
 		preview = a.draft
 	}
@@ -972,14 +1098,7 @@ func drawPlotPreviewContent(a *appState, p *ui.Painter, r ui.Rect) {
 	showHatches := a.showHatches == nil || a.showHatches.Peek()
 	showTravel := a.showTravel == nil || a.showTravel.Peek()
 	showUnderlay := a.showUnderlay == nil || a.showUnderlay.Peek()
-	imageX, imageY, imageScale := a.displayedImagePlacement()
-	offset := cfg.placementOffset()
-	imageX, imageY = imageX+offset.x, imageY+offset.y
-	rot := 0
-	if a.rotateSteps != nil {
-		rot = a.rotateSteps.Peek()
-	}
-	p.Clip(ui.Rect{X: bed.x, Y: bed.y, W: bed.size * bed.scale, H: bed.size * bed.scale}, 0, func() {
+	p.Clip(bedRect, 0, func() {
 		if !finalOnly {
 			if bounds, ok := plotBounds(cfg); ok {
 				safe := ui.Rect{
@@ -988,22 +1107,36 @@ func drawPlotPreviewContent(a *appState, p *ui.Painter, r ui.Rect) {
 				}
 				p.Border(safe, s.Hex("#6a9688"), 1, 0)
 			}
-			if box, ok := imagePreviewRect(a.image.Peek(), rot, imageX, imageY, imageScale, bed); ok {
-				if showUnderlay && a.underlayBitmap != nil {
-					if bmp := a.underlayBitmap.Peek(); bmp != nil {
-						p.Image(bmp, box, ui.Contain)
-					}
+			if box, ok := imagePreviewRect(src, rot, imageX, imageY, imageScale, bed); ok {
+				var bmp *ui.Bitmap
+				if a.showClasses != nil && a.showClasses.Peek() {
+					bmp = a.traceResult.Peek().classes
+				}
+				if bmp == nil && showUnderlay && a.underlayBitmap != nil {
+					bmp = a.underlayBitmap.Peek()
+				}
+				if bmp != nil && lengths == nil {
+					p.Image(bmp, box, ui.Contain)
 				}
 				p.Border(box, s.Hex("#267cad"), 1.5, 2)
+				if d := a.imageDrag; d.mode == correctionDrag {
+					p.Border(ui.Rect{X: min(d.start.X, d.end.X), Y: min(d.start.Y, d.end.Y), W: max(d.start.X, d.end.X) - min(d.start.X, d.end.X), H: max(d.start.Y, d.end.Y) - min(d.start.Y, d.end.Y)}, s.Hex("#ad4932"), 2, 0)
+				}
 				p.Fill(ui.Rect{X: box.X + box.W - 5, Y: box.Y + box.H - 5, W: 10, H: 10}, s.Hex("#267cad"), 2)
 			}
 		}
 
+		visible := preview.Paths
+		if a.playEnd != nil {
+			if end := a.playEnd.Peek(); end > 0 && end < len(visible) {
+				visible = visible[:end]
+			}
+		}
 		if !finalOnly && showTravel {
-			travelCapacity := previewTravelPointCount(preview.Paths, preview.Config, imageX, imageY, imageScale, bed)
+			travelCapacity := previewTravelPointCount(visible, preview.Config, imageX, imageY, imageScale, bed)
 			travel := make([][2]float32, 0, travelCapacity)
-			for i := 1; i < len(preview.Paths); i++ {
-				prev, next := preview.Paths[i-1], preview.Paths[i]
+			for i := 1; i < len(visible); i++ {
+				prev, next := visible[i-1], visible[i]
 				if len(prev) == 0 || len(next) == 0 {
 					continue
 				}
@@ -1016,21 +1149,44 @@ func drawPlotPreviewContent(a *appState, p *ui.Painter, r ui.Rect) {
 			}
 		}
 
-		if showContours && a.drawBorder != nil && a.drawBorder.Peek() {
+		if a.drawBorder != nil && a.drawBorder.Peek() {
 			if border, err := outlineRectangle(preview.Paths); err == nil {
-				var points [5][2]float32
-				for i, v := range border {
-					points[i] = previewCanvasPoint(v, preview.Config, imageX, imageY, imageScale, bed)
+				if !finalOnly && showTravel {
+					from := previewCanvasPoint(border[4], preview.Config, imageX, imageY, imageScale, bed)
+					to := previewCanvasPoint(visible[0][0], preview.Config, imageX, imageY, imageScale, bed)
+					p.StrokePolyline(appendDashedLine(nil, from, to), 1, s.Hex("#7e8a8d"))
 				}
-				color := s.Hex("#267cad")
-				if finalOnly {
-					color = s.Hex("#173143")
+				if showContours {
+					var points [5][2]float32
+					for i, v := range border {
+						points[i] = previewCanvasPoint(v, preview.Config, imageX, imageY, imageScale, bed)
+					}
+					color := s.Hex("#267cad")
+					if finalOnly {
+						color = s.Hex("#173143")
+					}
+					p.StrokePolyline(points[:], max(1.0, float32(a.penWidth.Peek())*bed.scale), color)
 				}
-				p.StrokePolyline(points[:], max(1.0, float32(a.penWidth.Peek())*bed.scale), color)
 			}
 		}
 
-		if showContours || showHatches {
+		if lengths != nil {
+			// Draw the shortest strokes last so dense hatching cannot hide them.
+			for i := len(lengthBands) - 1; i >= 0; i-- {
+				group := lengths[i]
+				if len(group.paths) == 0 {
+					continue
+				}
+				capacity := previewPathPointCount(group.paths) + previewArcExtraPointCount(group.arcs, preview.Config, imageScale, bed)
+				points := appendPreviewPaths(make([][2]float32, 0, capacity), group.paths, group.arcs, preview.Config, imageX, imageY, imageScale, bed)
+				p.StrokePolyline(points, max(lengthBands[i].minPixels, float32(a.penWidth.Peek())*bed.scale), lengthBands[i].color)
+			}
+		} else if len(visible) < len(preview.Paths) {
+			paths := appendPlayedPaths(preview, len(visible), showContours, showHatches, arcFitting, imageX, imageY, imageScale, bed)
+			if len(paths) > 0 {
+				p.StrokePolyline(paths, max(1.0, float32(a.penWidth.Peek())*bed.scale), s.Hex("#173143"))
+			}
+		} else if showContours || showHatches {
 			contourArcs, hatchArcs := [][]fittedArc(nil), [][]fittedArc(nil)
 			if arcFitting {
 				contourArcs, hatchArcs = preview.ContourArcPaths, preview.HatchArcPaths
@@ -1085,7 +1241,7 @@ func drawPlotPreviewContent(a *appState, p *ui.Painter, r ui.Rect) {
 	} else if len(preview.Paths) == 0 && (a.image.Peek() == nil || preview.OutSegments > 0) {
 		msg := "点击「导入图片」或拖放图片到这里"
 		if preview.OutSegments > 0 {
-			msg = "路径全部越界，请缩小图像或居中适配"
+			msg = "路径全部越界，请缩小图像或适配纸张"
 		}
 		layout := p.ShapeText(msg, s.FontSize(14), 0)
 		p.Text(layout, r.X+(r.W-layout.Width)/2, r.Y+r.H/2, s.Hex("#465a67"))
@@ -1254,7 +1410,7 @@ func (a *appState) handleCanvasPointer(ev ui.PointerEvent) {
 			a.imageDrag = imageDragState{mode: previewDragPan, start: ev.Window, x: a.previewPanX, y: a.previewPanY}
 			return
 		}
-		if ev.Button != 0 || a.image.Peek() == nil || a.busy.Peek() && !a.outlineActive.Peek() || a.sdActive.Peek() {
+		if ev.Button != 0 || a.image.Peek() == nil {
 			return
 		}
 		bed := a.previewBed(a.canvas.Bounds(), 256)
@@ -1265,6 +1421,10 @@ func (a *appState) handleCanvasPointer(ev ui.PointerEvent) {
 		}
 		handleX, handleY := box.X+box.W, box.Y+box.H
 		x, y := ev.Window.X, ev.Window.Y
+		if a.showClasses != nil && a.showClasses.Peek() && a.correctionTool.Peek() != "移动图像" && svgArtworkFromImage(a.image.Peek()) == nil && x >= box.X && x <= box.X+box.W && y >= box.Y && y <= box.Y+box.H {
+			a.imageDrag = imageDragState{mode: correctionDrag, start: ev.Window, end: ev.Window, box: box}
+			return
+		}
 		mode := imageDragNone
 		if math.Abs(float64(x-handleX)) <= 10 && math.Abs(float64(y-handleY)) <= 10 {
 			mode = imageDragScale
@@ -1286,6 +1446,11 @@ func (a *appState) handleCanvasPointer(ev ui.PointerEvent) {
 		if drag.mode == imageDragNone {
 			return
 		}
+		if drag.mode == correctionDrag {
+			a.imageDrag.end = ev.Window
+			a.canvas.Repaint()
+			return
+		}
 		if drag.mode == previewDragPan {
 			a.previewPanX = drag.x + float64(ev.Window.X-drag.start.X)
 			a.previewPanY = drag.y + float64(ev.Window.Y-drag.start.Y)
@@ -1304,9 +1469,43 @@ func (a *appState) handleCanvasPointer(ev ui.PointerEvent) {
 		a.imageDrag = updateImageDrag(drag, ev.Window, bed, ratioW, ratioH)
 		a.canvas.Repaint()
 	case ui.PointerRelease:
+		if a.imageDrag.mode == correctionDrag {
+			a.applyCorrection(ev.Window)
+			return
+		}
 		a.finishImageDrag(true)
 	case ui.PointerCancel:
 		a.finishImageDrag(false)
+	}
+}
+
+var strokeStyles = []string{"原样", "居中单线", "自适应多线"}
+var regionAngles = []string{"固定", "按色相", "按灰度", "沿形体"}
+var correctionTools = []string{"移动图像", "标为笔画", "标为文字", "标为色块"}
+
+type imageCorrection struct {
+	src      image.Image
+	rotation int
+	box      rect
+	class    uint8
+}
+
+func (a *appState) applyCorrection(end ui.Point) {
+	d := a.imageDrag
+	a.finishImageDrag(false)
+	box := d.box
+	x := func(v float32) float64 { return min(1, max(0, float64((v-box.X)/box.W))) }
+	y := func(v float32) float64 { return min(1, max(0, float64((v-box.Y)/box.H))) }
+	bounds := rect{x(min(d.start.X, end.X)), y(min(d.start.Y, end.Y)), x(max(d.start.X, end.X)), y(max(d.start.Y, end.Y))}
+	if bounds.maxX <= bounds.minX || bounds.maxY <= bounds.minY {
+		return
+	}
+	for i, tool := range correctionTools {
+		if i > 0 && tool == a.correctionTool.Peek() {
+			a.correction.Set(imageCorrection{a.image.Peek(), a.rotateSteps.Peek(), bounds, uint8(i)})
+			a.correctionTool.Set(correctionTools[0])
+			return
+		}
 	}
 }
 
@@ -1354,13 +1553,18 @@ func (a *appState) finishImageDrag(commit bool) {
 }
 
 func devicePanel(a *appState) {
+	locked := func() bool { return a.motionBlockedReason() != "" }
+	noPosition := func() bool { return locked() || !a.homed.Get() }
+	noSurface := func() bool { return noPosition() || !a.surfaceReady.Get() || a.clearBed.Get() }
+	noXY := func() bool { return noPosition() || !a.xyClear.Get() }
 	ui.Column().Style(panelStyle, s.Width(320), s.Height(s.Fill), s.MinHeight(0), s.Overflow(s.Scroll)).Children(func() {
-		ui.Text("A1 局域网控制").Style(panelTitleStyle)
+		ui.Text("绘图仪").Style(panelTitleStyle)
+		ui.Text("连接 Bambu Lab A1").Style(s.FontWeight(s.Semibold))
 		ui.Text("请在可信局域网内连接，开启打印机的「仅局域网模式」和「开发者模式」。").Style(hintStyle)
 		field := func(label, placeholder string, value *ui.Signal[string], password bool) {
 			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 				ui.Text(label).Style(s.FontSize(13), s.Width(62))
-				ui.TextInput(value).Password(password).Placeholder(placeholder).Label(label).Disabled(a.connected).Style(s.Grow(1), s.MinWidth(0))
+				ui.TextInput(value).Password(password).Placeholder(placeholder).Label(label).Disabled(func() bool { return a.connected.Get() || a.busy.Get() }).Style(s.Grow(1), s.MinWidth(0))
 			})
 		}
 		field("打印机 IP", "192.168.1.20", a.host, false)
@@ -1373,7 +1577,7 @@ func devicePanel(a *appState) {
 					return "断开"
 				}
 				return "连接"
-			}).Disabled(a.busy).OnClick(func() { a.connectDevice() })
+			}).Disabled(func() bool { return a.busy.Get() || a.sdActive.Get() }).OnClick(a.connectDevice)
 			ui.Text(func() string {
 				if a.connected.Get() {
 					return "已连接 · " + a.deviceState.Get()
@@ -1385,6 +1589,23 @@ func devicePanel(a *appState) {
 				}
 				return s.Palette.TextMuted
 			}))
+		})
+		ui.Show(a.uncertain, func() {
+			ui.Text("状态未知，禁止移动。请在机身确认任务已结束、打印头停稳且无告警。").Style(s.FontSize(13), s.TextColor(s.Palette.Danger))
+		})
+		ui.Show(func() bool {
+			if !a.connected.Get() || !a.sdActive.Get() || a.uncertain.Get() {
+				return a.connected.Get()
+			}
+			state := a.deviceState.Get()
+			return state == "FINISH" || state == "IDLE" || state == "FAILED"
+		}, func() {
+			ui.Button(func() string {
+				if a.uncertain.Get() || a.sdActive.Get() {
+					return "已在机身确认停稳，复核状态"
+				}
+				return "刷新设备状态"
+			}).Disabled(func() bool { return a.busy.Get() || a.needsStopConfirmation.Get() }).OnClick(a.refreshDevice)
 		})
 		ui.Show(a.needsStopConfirmation, func() {
 			ui.Text("上次任务显示 FAILED，未报告原因。仅在手动中断、打印头已停稳且机身无告警时确认。").Style(hintStyle)
@@ -1401,13 +1622,15 @@ func devicePanel(a *appState) {
 		})
 		ui.Box().Style(s.Height(1), s.Background(s.Palette.Border))
 		ui.Text("归零与笔尖校准").Style(panelTitleStyle)
-		ui.Checkbox(a.clearBed, "已取下画笔且热床无障碍物").Style(checkboxLabelStyle).Disabled(a.busy)
+		ui.Checkbox(a.clearBed, "已取下画笔且热床无障碍物").Style(checkboxLabelStyle).Disabled(func() bool {
+			return locked() || a.homed.Get() || a.awaitingHome.Get()
+		})
 		ui.Button("归零并移至中心").Disabled(func() bool {
-			return !a.connected.Get() || !a.clearBed.Get() || a.busy.Get() || a.sdActive.Get() || a.homed.Get()
+			return locked() || !a.clearBed.Get() || a.surfaceReady.Get() || a.homed.Get() || a.awaitingHome.Get()
 		}).OnClick(func() { a.homePrinter() })
 		ui.Text(func() string {
 			if a.awaitingHome.Get() {
-				return "归零指令已完成；打印头停稳后确认。"
+				return "请核对打印头已停稳并位于 X/Y 128、Z 90，再确认。"
 			}
 			return "若打印机已归零并停在 X/Y 128、Z 90，可直接确认；不会发送移动指令。"
 		}).Style(hintStyle)
@@ -1416,78 +1639,78 @@ func devicePanel(a *appState) {
 				return "确认已归零就位"
 			}
 			return "确认已归零（不移动）"
-		}).Disabled(func() bool { return !a.connected.Get() || a.homed.Get() || a.busy.Get() || a.sdActive.Get() }).OnClick(func() {
-			a.confirmHome()
-		})
-		ui.Checkbox(a.surfaceReady, "画纸已固定且画笔已安装").Style(checkboxLabelStyle).Disabled(func() bool { return a.busy.Get() || a.sdActive.Get() })
+		}).Disabled(func() bool { return locked() || a.homed.Get() }).OnClick(a.confirmHome)
+		ui.Checkbox(a.surfaceReady, "画纸已固定且画笔已安装").Style(checkboxLabelStyle).Disabled(noPosition)
 		ui.Text(func() string {
+			if !a.homed.Get() {
+				return "当前坐标未确认"
+			}
 			return fmt.Sprintf("当前坐标 (估算) · X %.2f  Y %.2f  Z %.2f mm", a.machineX.Get(), a.machineY.Get(), a.machineZ.Get())
 		}).Style(s.FontSize(12), s.FontWeight(s.Medium))
 		ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 			ui.Text("Z 点动步长 mm").Style(s.FontSize(13))
-			ui.Select(a.jogStep, []string{"10", "1", "0.1", "0.05"}).Label("Z 点动步长 mm").Style(s.Grow(1)).Disabled(func() bool { return a.busy.Get() || a.sdActive.Get() })
+			ui.Select(a.jogStep, []string{"10", "1", "0.1", "0.05"}).Label("Z 点动步长 mm").Style(s.Grow(1))
 		})
 		ui.Row().Style(s.Gap(6)).Children(func() {
-			ui.Button("Z− 靠近纸面").Disabled(func() bool { return !a.homed.Get() || !a.surfaceReady.Get() || a.busy.Get() || a.sdActive.Get() }).OnClick(func() { a.jog("Z", -parseStep(a.jogStep.Peek())) })
-			ui.Button("Z+ 远离纸面").Disabled(func() bool { return !a.homed.Get() || !a.surfaceReady.Get() || a.busy.Get() || a.sdActive.Get() }).OnClick(func() { a.jog("Z", parseStep(a.jogStep.Peek())) })
+			ui.Button("Z− 靠近纸面").Disabled(noSurface).OnClick(func() { a.jog("Z", -parseStep(a.jogStep.Peek())) })
+			ui.Button("Z+ 远离纸面").Disabled(noSurface).OnClick(func() { a.jog("Z", parseStep(a.jogStep.Peek())) })
 		})
+		ui.Checkbox(a.xyClear, "允许 XY 水平点动（确认笔尖和周围净空）").Style(checkboxLabelStyle).Disabled(noPosition)
 		ui.Row().Style(s.Gap(6)).Children(func() {
-			ui.Button("−X").Disabled(func() bool { return !a.homed.Get() || !a.xyClear.Get() || a.busy.Get() || a.sdActive.Get() }).OnClick(func() { a.jog("X", -10) })
-			ui.Button("+X").Disabled(func() bool { return !a.homed.Get() || !a.xyClear.Get() || a.busy.Get() || a.sdActive.Get() }).OnClick(func() { a.jog("X", 10) })
-			ui.Button("−Y").Disabled(func() bool { return !a.homed.Get() || !a.xyClear.Get() || a.busy.Get() || a.sdActive.Get() }).OnClick(func() { a.jog("Y", -10) })
-			ui.Button("+Y").Disabled(func() bool { return !a.homed.Get() || !a.xyClear.Get() || a.busy.Get() || a.sdActive.Get() }).OnClick(func() { a.jog("Y", 10) })
+			ui.Button("−X").Disabled(noXY).OnClick(func() { a.jog("X", -10) })
+			ui.Button("+X").Disabled(noXY).OnClick(func() { a.jog("X", 10) })
+			ui.Button("−Y").Disabled(noXY).OnClick(func() { a.jog("Y", -10) })
+			ui.Button("+Y").Disabled(noXY).OnClick(func() { a.jog("Y", 10) })
 		})
-		ui.Checkbox(a.xyClear, "允许 XY 水平点动（确认周围净空）").Style(checkboxLabelStyle).Disabled(a.busy)
-		ui.Button("将当前 Z 设为落笔高度").Disabled(func() bool { return !a.homed.Get() || !a.surfaceReady.Get() || a.busy.Get() || a.sdActive.Get() }).OnClick(func() {
+		ui.Button("将当前 Z 设为落笔高度").Disabled(noSurface).OnClick(func() {
 			a.penDownZ.Set(a.machineZ.Peek())
-			a.zeroSet.Set(true)
 			a.status.Set(fmt.Sprintf("已设落笔 Z = %.3f mm", a.machineZ.Peek()))
 		})
-		ui.Button("将当前 Z 设为抬笔高度").Disabled(func() bool {
-			return !a.homed.Get() || !a.surfaceReady.Get() || a.busy.Get() || a.sdActive.Get()
-		}).OnClick(func() {
+		ui.Button("将当前 Z 设为抬笔高度").Disabled(noSurface).OnClick(func() {
 			a.penUpZ.Set(a.machineZ.Peek())
 			a.status.Set(fmt.Sprintf("已设抬笔 Z = %.3f mm", a.machineZ.Peek()))
 		})
-		ui.Button("按当前 XY 居中").Disabled(func() bool { return !a.homed.Get() || a.busy.Get() || a.sdActive.Get() }).OnClick(func() {
-			a.placementXY.Set(point{a.machineX.Peek(), a.machineY.Peek()})
-			a.zeroSet.Set(false)
-		})
+		ui.Accordion(func() {
+			ui.AccordionItem("笔尖高度与运动速度", a.openMachine, func() {
+				labeledNumber("落笔 Z 高度 mm", a.penDownZ, 0, 256, .01, "笔尖恰好轻触纸面时的机器 Z 坐标", nil)
+				labeledNumber("抬笔 Z 高度 mm", a.penUpZ, 0, 256, .01, "绘制或导出时，抬笔 Z 至少比落笔 Z 高 0.5 mm", nil)
+				labeledNumber("绘制速度 mm/min", a.drawFeed, 60, maxDrawFeed, 60, "落笔描线速度，上限 5000 mm/min", nil)
+				labeledNumber("空移速度 mm/min", a.travelFeed, 60, maxTravelFeed, 60, "抬笔空移速度，上限 10000 mm/min", nil)
+				ui.Text("绘制速度控制落笔路径；空移速度控制抬笔移动。速度过高可能导致笔尖跳动或线条偏移。").Style(hintStyle)
+				ui.Text("独立 G-code 会在归零前暂停提示卸笔，归零后暂停提示装笔。").Style(hintStyle)
+			})
+		}).Style(s.NoShrink(true))
 		ui.Row().Style(s.Gap(6)).Children(func() {
 			ui.Button("试抬笔").Disabled(func() bool {
-				return !a.surfaceReady.Get() || !validPenHeights(a.penDownZ.Get(), a.penUpZ.Get(), 256) || a.busy.Get() || a.sdActive.Get()
+				return noSurface() || !validPenHeights(a.penDownZ.Get(), a.penUpZ.Get(), defaultPlotConfig().BedSize)
 			}).OnClick(func() { a.jog("Z", a.penUpZ.Peek()-a.machineZ.Peek()) })
-			ui.Button("试落笔").Disabled(func() bool {
-				return !a.surfaceReady.Get() || !validPenHeights(a.penDownZ.Get(), a.penUpZ.Get(), 256) || a.busy.Get() || a.sdActive.Get()
-			}).OnClick(func() { a.jog("Z", a.penDownZ.Peek()-a.machineZ.Peek()) })
+			ui.Button("试落笔").Disabled(noSurface).OnClick(func() { a.jog("Z", a.penDownZ.Peek()-a.machineZ.Peek()) })
 		})
 		ui.Checkbox(a.penHeightsConfirmed, "落笔和抬笔高度已确认").Style(checkboxLabelStyle).
-			Disabled(func() bool { return a.busy.Get() || a.sdActive.Get() }).
+			Disabled(func() bool {
+				return noSurface() || !validPenHeights(a.penDownZ.Get(), a.penUpZ.Get(), defaultPlotConfig().BedSize)
+			}).
 			Tooltip("重启后可确认已保存高度；修改数值或更换纸笔后需重新校准并确认")
 		ui.Box().Style(s.Height(1), s.Background(s.Palette.Border))
+		ui.Show(a.hatchingEnabled, func() {
+			ui.Text("绘制顺序").Style(panelTitleStyle)
+			ui.Checkbox(a.outlineFirst, "先绘制轮廓").Style(checkboxLabelStyle).
+				Tooltip("先画轮廓，再画排线；每层分别优化顺序和方向")
+			ui.Checkbox(a.byRegion, "逐块画完再换区").Style(checkboxLabelStyle).
+				Tooltip("同一区域的排线连续完成后再换区，不改变笔迹")
+		})
 		ui.Text("开始绘制").Style(panelTitleStyle)
-		ui.Checkbox(a.arcFitting, "圆弧拟合（减少 G-code 线段）").Style(checkboxLabelStyle).
-			Disabled(func() bool { return a.busy.Get() || a.sdActive.Get() || a.directActive.Get() }).
-			Tooltip("切换使用预览时缓存的拟合结果；状态栏显示拟合前后线段数，不重新处理图像")
-		labeledSlider("圆弧拟合误差 mm", a.arcTolerance, minArcToleranceMM, maxArcToleranceMM, 0.005,
-			func(v float64) string { return fmt.Sprintf("%.3f mm", v) },
-			"拟合允许的最大径向误差；值越小越精确，值越大压缩线段越多",
-			func() bool { return !a.arcFitting.Get() || a.busy.Get() || a.sdActive.Get() || a.directActive.Get() })
-		ui.Checkbox(a.drawBorder, "绘制边框（先画边框，再画内容）").Style(checkboxLabelStyle).
-			Disabled(func() bool { return a.busy.Get() || a.sdActive.Get() })
-		ui.Checkbox(a.outlineFirst, "先绘制轮廓").Style(checkboxLabelStyle).
-			Disabled(func() bool { return a.busy.Get() || a.sdActive.Get() }).
-			Tooltip("先完成图像轮廓，再按生成顺序绘制排线和短线；空驶距离可能增加")
+		ui.Text("抬笔巡检仅检查位置；启用绘制边框后，正式任务会落笔画框。").Style(hintStyle)
 		ui.Button(func() string {
 			if a.outlineActive.Get() {
 				return "停止边框巡检"
 			}
-			return "走边框对位"
+			return "抬笔走边框对位"
 		}).Tooltip("抬笔沿外框循环对位。点击停止或拖动图像后，走完当前边再停。").Disabled(func() bool {
 			if a.outlineActive.Get() {
 				return false
 			}
-			return a.drawingUnavailableReason() != ""
+			return a.outlineUnavailableReason() != ""
 		}).OnClick(func() {
 			if a.outlineActive.Peek() {
 				a.requestOutlineStop("手动停止")
@@ -1495,11 +1718,16 @@ func devicePanel(a *appState) {
 				a.startOutline()
 			}
 		})
+		ui.Show(func() bool {
+			return !a.busy.Get() && a.drawingUnavailableReason() == "" && a.outlineUnavailableReason() != ""
+		}, func() {
+			ui.Text(a.outlineUnavailableReason).Style(hintStyle)
+		})
 		ui.Text(a.drawingStatus).Style(s.FontSize(13), s.FontWeight(s.Medium))
 		ui.PrimaryButton("上传 SD 卡并绘制").Disabled(func() bool {
 			return a.drawingUnavailableReason() != ""
 		}).OnClick(func() { a.uploadAndStart() })
-		ui.Button("直接绘制").Tooltip("实验模式：每包预计运动不超过 5 秒，M400 回执不保证机器已停稳。").Disabled(func() bool {
+		ui.Button("直接绘制（实验）").Tooltip("每包预计运动不超过 5 秒，M400 回执不保证机器已停稳。").Disabled(func() bool {
 			return a.drawingUnavailableReason() != ""
 		}).OnClick(func() { a.startDirect() })
 	})
@@ -1521,10 +1749,58 @@ func previewReadyStatus(preview plotPreview, arcFitting, drawBorder bool) string
 }
 
 func footer(a *appState) {
-	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10), s.Padding(10), s.Background(s.Hex("#173143")), s.Radius(8)).Children(func() {
-		ui.Text(a.status).Style(s.FontSize(12), s.TextColor(s.Hex("#ffffff")), s.Grow(1))
-		ui.Text(a.progress).Style(s.FontSize(12), s.TextColor(s.Hex("#d9e6e8")))
-		ui.Text(a.errorText).Style(s.FontSize(12), s.TextColor(s.Hex("#ffb9ad")), s.MaxLines(1), s.Ellipsis("…")).Tooltip(a.errorText)
+	alerts := func(signals ...*ui.Signal[string]) *ui.Memo[string] {
+		return ui.NewMemo(func() string {
+			var messages []string
+			for _, sig := range signals {
+				if msg := sig.Get(); msg != "" {
+					messages = append(messages, msg)
+				}
+			}
+			return strings.Join(messages, "\n")
+		})
+	}
+	device := alerts(a.errorText, a.deviceError)
+	editor := alerts(a.editorError, a.exportError, a.previewError)
+	message := ui.NewMemo(func() string {
+		if device.Get() == "" {
+			return editor.Get()
+		}
+		if editor.Get() == "" {
+			return device.Get()
+		}
+		return device.Get() + "\n" + editor.Get()
+	})
+	expanded := ui.NewSignal(false)
+	ui.Column().Style(s.Width(s.Fill), s.Gap(6), s.Padding(10), s.Background(s.Hex("#173143")), s.Radius(8)).Children(func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
+			ui.Show(func() bool { return a.status.Get() != "" }, func() {
+				ui.Text(a.status).Style(s.FontSize(12), s.TextColor(s.Hex("#ffffff")), s.Grow(1), s.MinWidth(0), s.MaxLines(2), s.Ellipsis("…")).Tooltip(a.status)
+			})
+			ui.Text(a.progress).Style(s.FontSize(12), s.TextColor(s.Hex("#d9e6e8")), s.MaxWidth(280), s.MaxLines(1), s.Ellipsis("…")).Tooltip(a.progress)
+			ui.Show(func() bool { return editor.Get() == "" }, func() {
+				ui.Text(a.editorStatus).Style(s.FontSize(12), s.TextColor(s.Hex("#ffffff")), s.Grow(1), s.MinWidth(0), s.MaxLines(1), s.Ellipsis("…")).Tooltip(a.editorStatus)
+			})
+			for _, alert := range []*ui.Memo[string]{device, editor} {
+				ui.Show(func() bool { return alert.Get() != "" }, func() {
+					ui.Text(alert).Role(ui.RoleAlert).Style(s.FontSize(12), s.TextColor(s.Hex("#ffb9ad")), s.MinWidth(0), s.MaxWidth(380), s.MaxLines(1), s.Ellipsis("…")).Tooltip(alert)
+				})
+			}
+			ui.Show(func() bool { return message.Get() != "" }, func() {
+				ui.Button(func() string {
+					if expanded.Get() {
+						return "收起错误"
+					}
+					return "展开错误"
+				}).OnClick(func() { expanded.Set(!expanded.Peek()) })
+				ui.Button("复制错误").OnClick(func() { a.ctx.Clipboard().SetText(message.Peek()) })
+			})
+		})
+		ui.Show(func() bool { return expanded.Get() && message.Get() != "" }, func() {
+			ui.Column().Style(s.MaxHeight(116), s.Overflow(s.Scroll)).Children(func() {
+				ui.Text(message).Style(s.FontSize(13), s.TextColor(s.Hex("#ffb9ad")), s.NoShrink(true))
+			})
+		})
 	})
 }
 
@@ -1543,51 +1819,62 @@ func (a *appState) handleCanvasFileDrop(files []string) {
 	if len(files) == 0 {
 		return
 	}
-	if a.busy.Peek() || a.sdActive.Peek() {
-		a.status.Set("设备操作进行中，请稍后再导入图片")
-		return
-	}
 	for _, path := range files {
 		if isSupportedImagePath(path) {
-			go a.loadImageFile(path)
+			a.loadImageFile(path)
 			return
 		}
 	}
-	a.errorText.Set("请拖入 SVG、PNG、JPEG、GIF、WebP 或 BMP 格式的图片")
+	a.editorError.Set("请拖入 SVG、PNG、JPEG、GIF、WebP 或 BMP 格式的图片")
+}
+
+func (a *appState) fileDialogParent() *mygo.Window {
+	// An owned Windows file dialog disables its owner, including pause and stop.
+	if a.busy.Peek() || a.sdActive.Peek() {
+		return nil
+	}
+	return mainWindow
 }
 
 func (a *appState) openImage() {
+	version := a.importVersion
+	parent := a.fileDialogParent()
 	go func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-			Parent: mainWindow,
+			Parent: parent,
 			Title:  "导入图片",
 			Filters: []mygo.FileFilter{
 				{Name: "图片", Extensions: []string{"svg", "png", "jpg", "jpeg", "gif", "webp", "bmp"}},
 			},
 		})
-		if err != nil {
-			a.ctx.Post(func() { a.errorText.Set(err.Error()); a.status.Set("导入图片失败") })
-			return
-		}
-		if len(paths) == 0 {
-			return
-		}
-		a.loadImageFile(paths[0])
+		a.ctx.Post(func() {
+			if version != a.importVersion {
+				return
+			}
+			if err != nil {
+				a.editorError.Set(err.Error())
+				a.editorStatus.Set("导入图片失败")
+			} else if len(paths) != 0 {
+				a.loadImageFile(paths[0])
+			}
+		})
 	}()
 }
 
 func (a *appState) loadImageFile(path string) {
+	a.importVersion++
+	version := a.importVersion
+	a.editorStatus.Set("正在导入 " + filepath.Base(path))
+	go func() {
+		img, err := readArtwork(path)
+		a.ctx.Post(func() { a.finishImport(version, path, img, err) })
+	}()
+}
+
+func readArtwork(path string) (image.Image, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		a.ctx.Post(func() {
-			a.image.Set(nil)
-			a.underlayBitmap.Set(nil)
-			a.imageName.Set("未导入图片")
-			a.imageInfo.Set("支持 SVG / PNG / JPEG / GIF / WebP / BMP，可直接拖入画布")
-			a.errorText.Set(err.Error())
-			a.status.Set("无法打开图片")
-		})
-		return
+		return nil, err
 	}
 	var img image.Image
 	var decodeErr error
@@ -1604,37 +1891,7 @@ func (a *appState) loadImageFile(path string) {
 	if decodeErr == nil {
 		decodeErr = closeErr
 	}
-	if decodeErr != nil {
-		a.ctx.Post(func() {
-			a.image.Set(nil)
-			a.underlayBitmap.Set(nil)
-			a.imageName.Set("未导入图片")
-			a.imageInfo.Set("支持 SVG / PNG / JPEG / GIF / WebP / BMP，可直接拖入画布")
-			a.errorText.Set(decodeErr.Error())
-			a.status.Set("图片解析失败")
-		})
-		return
-	}
-	bounds := img.Bounds()
-	a.ctx.Post(func() {
-		if a.image.Peek() != nil {
-			a.rotateSteps.Set(0)
-		}
-		a.resetPreviewZoom()
-		a.clipApproved.Set(false)
-		a.underlayBitmap.Set(nil)
-		dw, dh := rotatedDimensions(bounds.Dx(), bounds.Dy(), a.rotateSteps.Peek())
-		placement := fitImageToPaper(dw, dh, a.plotConfig())
-		a.imageX.Set(placement.X)
-		a.imageY.Set(placement.Y)
-		a.imageScale.Set(placement.Scale)
-		a.image.Set(img)
-		a.imageName.Set(filepath.Base(path))
-		if svgArtworkFromImage(img) != nil {
-			a.imageInfo.Set(fmt.Sprintf("SVG 矢量图 · %d 条路径", len(svgArtworkFromImage(img).Paths)))
-		}
-		a.errorText.Set("")
-	})
+	return img, decodeErr
 }
 
 func (a *appState) rotateBy(delta int) {
@@ -1681,7 +1938,14 @@ func (a *appState) resetPreprocess() {
 
 func (a *appState) connectDevice() {
 	if a.connected.Peek() {
-		a.runAsync("正在断开设备…", func(context.Context) error { a.printer.Disconnect(); return nil })
+		if a.sdActive.Peek() {
+			return
+		}
+		a.runAsync("正在断开设备…", func(context.Context) error {
+			a.printer.Disconnect()
+			a.ctx.Post(func() { a.status.Set("设备已断开") })
+			return nil
+		})
 		return
 	}
 	host, serial, accessCode := strings.TrimSpace(a.host.Peek()), strings.TrimSpace(a.serial.Peek()), a.accessCode.Peek()
@@ -1710,18 +1974,22 @@ func (a *appState) recordHomePosition() {
 }
 
 func (a *appState) confirmHome() {
-	if !a.connected.Peek() || a.homed.Peek() || a.busy.Peek() || a.sdActive.Peek() {
+	if a.homed.Peek() || a.motionBlockedReason() != "" {
 		return
 	}
 	a.recordHomePosition()
-	a.placementXY.Set(point{plotHomeX, plotHomeY})
+	a.clearBed.Set(false)
+	a.xyClear.Set(false)
 	a.homed.Set(true)
-	a.zeroSet.Set(false)
 	a.awaitingHome.Set(false)
 	a.status.Set("已确认打印机归零并位于中心，请确认纸张、画笔和落笔高度")
 }
 
 func (a *appState) homePrinter() {
+	if a.motionBlockedReason() != "" || !a.clearBed.Peek() || a.surfaceReady.Peek() || a.homed.Peek() || a.awaitingHome.Peek() {
+		return
+	}
+	a.clearBed.Set(false)
 	a.runAsync("正在归零并移至中心…", func(ctx context.Context) error {
 		if err := a.printer.startFreshMotion(ctx); err != nil {
 			return err
@@ -1732,18 +2000,20 @@ func (a *appState) homePrinter() {
 			return err
 		}
 		a.ctx.Post(func() {
-			a.awaitingHome.Set(true)
-			a.status.Set("归零指令已发送，待打印头停稳后请点击「确认已归零就位」")
+			if a.connected.Peek() {
+				a.awaitingHome.Set(true)
+				a.status.Set("归零指令已发送，待打印头停稳后请点击「确认已归零就位」")
+			}
 		})
 		return nil
 	})
 }
 
 func (a *appState) jog(axis string, delta float64) {
-	if a.busy.Peek() || a.sdActive.Peek() || !a.connected.Peek() || !a.homed.Peek() {
+	if a.motionBlockedReason() != "" || !a.homed.Peek() || !finite(delta) {
 		return
 	}
-	if axis == "Z" && !a.surfaceReady.Peek() || (axis == "X" || axis == "Y") && !a.xyClear.Peek() {
+	if axis == "Z" && (!a.surfaceReady.Peek() || a.clearBed.Peek()) || (axis == "X" || axis == "Y") && !a.xyClear.Peek() {
 		return
 	}
 	x, y, z := a.machineX.Peek(), a.machineY.Peek(), a.machineZ.Peek()
@@ -1762,6 +2032,7 @@ func (a *appState) jog(axis string, delta float64) {
 			return
 		}
 		code = fmt.Sprintf("G90\nG1 Z%.3f F%.0f\nM400", target, speed)
+		a.xyClear.Set(false)
 	case "X":
 		target = x + delta
 		if target < 5 || target > 251 {
@@ -1798,6 +2069,9 @@ func (a *appState) jog(axis string, delta float64) {
 			return err
 		}
 		a.ctx.Post(func() {
+			if !a.homed.Peek() {
+				return
+			}
 			switch axis {
 			case "X":
 				a.machineX.Set(target)
@@ -1806,34 +2080,24 @@ func (a *appState) jog(axis string, delta float64) {
 			case "Z":
 				a.machineZ.Set(target)
 			}
-			if axis != "Z" {
-				a.placementXY.Set(point{a.machineX.Peek(), a.machineY.Peek()})
-			}
-			a.status.Set("点动完成")
+			a.status.Set(fmt.Sprintf("点动指令已确认，预计 %s %.3f mm", axis, target))
 		})
 		return nil
 	})
 }
 
 func (a *appState) drawingConfiguredReason() string {
-	snapshot := a.printer.Snapshot()
-	if !a.connected.Get() || !snapshot.Connected {
-		return "请先连接打印机"
+	if reason := a.motionBlockedReason(); reason != "" {
+		return reason
 	}
 	if !a.homed.Get() {
 		return "请先归零并确认就位"
 	}
-	if !a.surfaceReady.Get() {
+	if !a.surfaceReady.Get() || a.clearBed.Get() {
 		return "请先固定画纸并装好画笔"
 	}
-	if !validPenHeights(a.penDownZ.Get(), a.penUpZ.Get(), 256) {
-		return "抬笔 Z 必须高于落笔 Z（0~256 mm）"
-	}
-	if plotHomeZ < a.penDownZ.Get() {
-		return "自动归位 Z90 低于落笔高度"
-	}
-	if a.penUpZ.Get()+finalPenLiftMM > 256 {
-		return "抬笔 Z 上方不足 20 mm"
+	if !validPenHeights(a.penDownZ.Get(), a.penUpZ.Get(), defaultPlotConfig().BedSize) {
+		return "抬笔 Z 必须比落笔 Z 至少高 0.5 mm"
 	}
 	if !a.penHeightsConfirmed.Get() {
 		return "请确认落笔和抬笔 Z 高度"
@@ -1845,11 +2109,18 @@ func (a *appState) drawingStatus() string {
 	if a.outlineActive.Get() {
 		return "循环走边框中；点击停止或拖动图像，走完当前边后停止。"
 	}
-	if a.busy.Get() {
+	if a.busy.Get() || a.stopRequested.Get() {
 		return a.status.Get()
 	}
+	if a.uncertain.Get() {
+		return "状态未知，请先在机身确认停稳并复核状态。"
+	}
 	if a.sdActive.Get() {
-		return "SD 卡任务：" + a.deviceState.Get()
+		state := a.deviceState.Get()
+		if !a.sdObserved {
+			return "SD 启动指令已确认，等待设备报告进度"
+		}
+		return "SD 卡任务：" + state
 	}
 	if reason := a.drawingUnavailableReason(); reason != "" {
 		return "未就绪：" + reason
@@ -1861,19 +2132,7 @@ func (a *appState) drawingUnavailableReason() string {
 	if reason := a.drawingConfiguredReason(); reason != "" {
 		return reason
 	}
-	if a.previewBusy.Get() {
-		return "正在计算路径"
-	}
-	if a.busy.Get() {
-		return "请等待当前操作结束"
-	}
-	if a.sdActive.Get() {
-		return "SD 任务运行中"
-	}
-	if a.preview.Get().OutSegments > 0 && !a.clipApproved.Get() {
-		return "存在越界路径，请先勾选允许裁切"
-	}
-	return ""
+	return a.exportUnavailableReason()
 }
 
 func (a *appState) requestOutlineStop(reason string) {
@@ -1888,24 +2147,14 @@ func (a *appState) startOutline() {
 	if a.outlineActive.Peek() {
 		return
 	}
-	if reason := a.drawingUnavailableReason(); reason != "" {
+	if reason := a.outlineUnavailableReason(); reason != "" {
 		a.errorText.Set(reason)
 		a.status.Set("无法开始边框巡检")
 		return
 	}
-	job, err := a.currentJob()
-	if err != nil {
-		a.errorText.Set(err.Error())
-		a.status.Set("无法开始边框巡检")
-		return
-	}
-	rectangle, err := outlineRectangle(job.Paths)
-	if err != nil {
-		a.errorText.Set(err.Error())
-		a.status.Set("无法开始边框巡检")
-		return
-	}
-	clearance, err := outlineClearance(job.Config.CurrentZ, job.Config.PenUpZ, job.Config.BedSize)
+	rectangle := a.outlineBounds.Peek()
+	cfg := a.plotConfig()
+	clearance, err := outlineClearance(cfg.CurrentZ, max(cfg.PenUpZ, cfg.PenDownZ), cfg.BedSize)
 	if err != nil {
 		a.errorText.Set(err.Error())
 		a.status.Set("无法开始边框巡检")
@@ -1914,10 +2163,11 @@ func (a *appState) startOutline() {
 
 	a.outlineStop.Store(false)
 	a.outlineActive.Set(true)
+	a.xyClear.Set(false)
+	start := point{a.machineX.Peek(), a.machineY.Peek()}
 	a.runAsync("正在走边框巡检…", func(ctx context.Context) error {
-		start := point{a.machineX.Peek(), a.machineY.Peek()}
-		moved, err := runOutline(ctx, a.printer, rectangle, start, job.Config.CurrentZ,
-			job.Config.BedSize, clearance, job.Config.TravelFeed,
+		moved, err := runOutline(ctx, a.printer, rectangle, start, cfg.CurrentZ,
+			cfg.BedSize, clearance, cfg.TravelFeed,
 			func() bool { return a.outlineStop.Load() },
 			func(position point, z float64) {
 				a.ctx.Post(func() {
@@ -1930,7 +2180,7 @@ func (a *appState) startOutline() {
 			a.invalidatePosition()
 		}
 		if err == nil {
-			a.ctx.Post(func() { a.status.Set("边框巡检已停止") })
+			a.ctx.Post(func() { a.status.Set("抬笔巡检已结束，请确认打印头停稳") })
 		}
 		return err
 	})
@@ -1958,29 +2208,50 @@ func (a *appState) currentJob() (plotJob, error) {
 }
 
 func (a *appState) exportGCode() {
-	job, err := a.currentJob()
-	if err != nil {
-		a.errorText.Set(err.Error())
+	parent := a.fileDialogParent()
+	a.exportTo(func() (string, error) {
+		return mygo.Dialog.Save(mygo.SaveDialogOptions{Parent: parent, Title: "导出独立 G-code", DefaultPath: "xplotter.gcode", Filters: []mygo.FileFilter{{Name: "G-code", Extensions: []string{"gcode"}}}})
+	})
+}
+
+// Capture the output before opening the picker. Export never owns the printer
+// worker, its cancellation function or its pending stop.
+func (a *appState) exportTo(choosePath func() (string, error)) {
+	if a.exporting.Peek() {
 		return
 	}
-	a.runAsync("正在导出 G-code…", func(ctx context.Context) error {
-		var output bytes.Buffer
-		if err := writeGCode(&output, job, true); err != nil {
-			return err
+	if reason := a.exportUnavailableReason(); reason != "" {
+		a.exportError.Set(reason)
+		return
+	}
+	job, err := a.currentJob()
+	if err != nil {
+		a.exportError.Set(err.Error())
+		return
+	}
+	a.exporting.Set(true)
+	a.exportError.Set("")
+	go func() {
+		name, err := choosePath()
+		if err == nil && name != "" {
+			var output bytes.Buffer
+			if err = writeGCode(&output, job, true); err == nil {
+				err = writeFileAtomic(name, output.Bytes())
+			}
 		}
-		name, err := mygo.Dialog.Save(mygo.SaveDialogOptions{Parent: mainWindow, Title: "导出独立 G-code", DefaultPath: "xplotter.gcode", Filters: []mygo.FileFilter{{Name: "G-code", Extensions: []string{"gcode"}}}})
-		if err != nil {
-			return err
-		}
-		if name == "" {
-			return nil
-		}
-		if err := writeFileAtomic(name, output.Bytes()); err != nil {
-			return err
-		}
-		a.ctx.Post(func() { a.status.Set("G-code 已导出：" + filepath.Base(name)) })
-		return nil
-	})
+		a.ctx.Post(func() {
+			a.exporting.Set(false)
+			switch {
+			case err != nil:
+				a.exportError.Set("导出失败：" + err.Error())
+				a.exportStatus.Set("导出失败")
+			case name == "":
+				a.exportStatus.Set("已取消导出，未写入文件")
+			default:
+				a.exportStatus.Set("上次导出：" + filepath.Base(name))
+			}
+		})
+	}()
 }
 
 func (a *appState) startDirect() {
@@ -1997,12 +2268,10 @@ func (a *appState) startDirect() {
 	a.gate = gate
 	a.directActive.Set(true)
 	a.paused.Set(false)
-	a.progress.Set("准备绘制…")
+	artwork := a.imageName.Peek()
+	a.progress.Set("准备直绘 · " + artwork)
+	a.xyClear.Set(false)
 	a.runAsync("正在直接绘制…", func(ctx context.Context) error {
-		if err := a.printer.startFreshMotion(ctx); err != nil {
-			return err
-		}
-		defer a.printer.EndMotion()
 		var output bytes.Buffer
 		if err := writeGCode(&output, job, false); err != nil {
 			return err
@@ -2011,29 +2280,28 @@ func (a *appState) startDirect() {
 		if err != nil {
 			return err
 		}
+		if err := a.printer.startFreshMotion(ctx); err != nil {
+			return err
+		}
+		// finishDirect retains the lease until any requested stop is sent.
 		for i, packet := range packets {
 			if err := gate.wait(ctx); err != nil {
-				a.stopDirectDevice()
-				a.invalidatePosition()
 				return err
+			}
+			if i == 0 {
+				a.ctx.Post(func() { a.directIssued = true })
 			}
 			if err := a.printer.sendDirectPacket(ctx, packet); err != nil {
-				a.stopDirectDevice()
-				a.invalidatePosition()
 				return err
 			}
-			a.ctx.Post(func() { a.progress.Set(fmt.Sprintf("进度 %d / %d 包", i+1, len(packets))) })
+			a.ctx.Post(func() { a.progress.Set(fmt.Sprintf("已发送 %d / %d 包 · %s", i+1, len(packets), artwork)) })
 		}
-		a.ctx.Post(func() {
-			a.recordHomePosition()
-			a.status.Set("绘制完成，已返回 X/Y 128、Z 90")
-		})
 		return nil
 	})
 }
 
 func (a *appState) toggleDirectPause() {
-	if a.gate == nil {
+	if a.gate == nil || a.stopRequested.Peek() {
 		return
 	}
 	if !a.gate.paused.Load() {
@@ -2058,6 +2326,8 @@ func (a *appState) uploadAndStart() {
 		return
 	}
 	host, access := strings.TrimSpace(a.host.Peek()), a.accessCode.Peek()
+	a.progress.Set("SD · " + a.imageName.Peek())
+	a.xyClear.Set(false)
 	a.runAsync("正在打包 3MF…", func(ctx context.Context) error {
 		var gcode bytes.Buffer
 		if err := writeGCode(&gcode, job, false); err != nil {
@@ -2086,71 +2356,40 @@ func (a *appState) uploadAndStart() {
 		if err := a.printer.refreshIdle(ctx); err != nil {
 			return fmt.Errorf("文件已上传，但无法确认打印机空闲，未启动绘制：%w", err)
 		}
-		a.ctx.Post(func() { a.status.Set("正在等待 SD 卡启动指令回执…") })
-		started := time.Now()
+		before := a.printer.Snapshot()
+		a.ctx.Post(func() { a.beginSDStart(before) })
 		err = a.printer.SendPrintCommand(ctx, "project_file", fields)
-		a.printer.BeginSDTask()
-		snapshot := a.printer.Snapshot()
-		finished := (snapshot.State == "FINISH" || snapshot.State == "FAILED") && snapshot.StateAt.After(started)
-		completed := snapshot.State == "FINISH" && snapshot.StateAt.After(started)
-		if finished {
-			a.printer.EndSDTask()
-		}
-		a.ctx.Post(func() {
-			a.sdActive.Set(!finished)
-			if completed {
-				a.recordHomePosition()
-			} else if finished {
-				a.homed.Set(false)
-				a.zeroSet.Set(false)
-			}
-		})
-		if err != nil {
-			return fmt.Errorf("文件已上传，但启动失败: %w", err)
-		}
-		if finished {
-			if completed {
-				a.ctx.Post(func() { a.status.Set("绘制完成，已返回 X/Y 128、Z 90") })
-			} else {
-				a.ctx.Post(func() { a.status.Set("SD 卡任务失败，机器位置未确认") })
-			}
-		} else {
-			a.ctx.Post(func() { a.status.Set("已启动 SD 卡绘制任务") })
-		}
+		a.ctx.Post(func() { a.finishSDStart(err) })
 		return nil
 	})
 }
 
 func (a *appState) invalidatePosition() {
-	a.ctx.Post(func() { a.homed.Set(false); a.zeroSet.Set(false); a.awaitingHome.Set(false) })
-}
-
-func (a *appState) stopDirectDevice() {
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-	_ = a.printer.SendPrintCommand(ctx, "stop", nil)
-}
-
-func (a *appState) sdCommand(command string) {
-	if !a.sdActive.Peek() {
-		return
-	}
-	a.runAsync("发送控制命令…", func(ctx context.Context) error {
-		return a.printer.SendPrintCommand(ctx, command, nil)
+	a.ctx.Post(func() {
+		a.forgetPosition()
+		a.uncertain.Set(true)
 	})
 }
 
-func (a *appState) stopPlot() {
-	if a.directActive.Peek() && a.taskCancel != nil {
-		a.taskCancel()
-		a.status.Set("已发送停止指令")
+func (a *appState) sdCommand(command string) {
+	if !a.sdActive.Peek() || a.sdControlDisabled() || command != "pause" && command != "resume" {
 		return
 	}
-	if a.sdActive.Peek() {
-		a.homed.Set(false)
-		a.zeroSet.Set(false)
-		a.sdCommand("stop")
+	action := "暂停"
+	if command == "resume" {
+		action = "继续"
 	}
+	a.runAsync("正在请求"+action+" SD 任务…", func(ctx context.Context) error {
+		if err := a.printer.SendPrintCommand(ctx, command, nil); err != nil {
+			return err
+		}
+		a.ctx.Post(func() {
+			if a.sdActive.Peek() && !a.stopRequested.Peek() {
+				a.status.Set("设备已接收" + action + "指令，请以机身状态为准")
+			}
+		})
+		return nil
+	})
 }
 
 func (a *appState) runAsync(label string, fn func(context.Context) error) {
@@ -2177,17 +2416,20 @@ func (a *appState) runAsync(label string, fn func(context.Context) error) {
 				a.outlineActive.Set(false)
 				a.outlineStop.Store(false)
 			}
-			if a.directActive.Peek() {
-				a.directActive.Set(false)
-				a.paused.Set(false)
-				a.gate = nil
-			}
 			if err != nil && !errors.Is(err, context.Canceled) {
 				a.errorText.Set(err.Error())
-				a.status.Set("操作失败")
+				if !a.uncertain.Peek() {
+					a.status.Set("操作失败")
+				} else {
+					a.status.Set("设备状态未知，请检查机身")
+				}
 			}
-			if err == nil && a.status.Peek() == label {
-				a.status.Set(label + " 完成")
+			if a.directActive.Peek() {
+				a.finishDirect(err)
+			} else if a.stopQueued {
+				a.sendStop(false)
+			} else if !a.sdActive.Peek() {
+				a.progress.Set("")
 			}
 		})
 	}()

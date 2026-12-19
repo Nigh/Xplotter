@@ -1,0 +1,99 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+	"image"
+	"math"
+	"testing"
+)
+
+func TestLengthPreviewArcAndLayers(t *testing.T) {
+	paths := [][]point{{{0, 0}, {.8, 0}}, {{0, 0}, {1, 0}}, {{0, 0}, {0, 2}, {1, 2}}, {{0, 0}, {10, 0}}}
+	arcs := [][]fittedArc{{{start: 0, end: 1, radius: .4, sweep: math.Pi}}, nil, nil, nil}
+	v := plotPreview{Paths: paths, ArcPaths: arcs, RegionIDs: []int{0, 1, 0, 2}, ContourPaths: [][]point{paths[0], paths[2]}, HatchPaths: [][]point{paths[1], paths[3]}}
+	g := groupLengths(v, 0, true, true, false)
+	for i, band := range g {
+		if len(band.paths) != 1 {
+			t.Fatalf("band %d: %v", i, band.paths)
+		}
+	}
+	g = groupLengths(v, 3, true, false, true)
+	if len(g[0].paths) != 0 || len(g[1].paths) != 1 || len(g[2].paths) != 1 || len(g[3].paths) != 0 {
+		t.Fatal("arc or hidden layer counted incorrectly")
+	}
+}
+func TestLengthPreviewDoesNotChangeJob(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("APPDATA", dir)
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	cfg := defaultPlotConfig()
+	cfg.PenDownZ = 1
+	cfg.ImageScale = 256
+	var paths [][]point
+	for i, length := range []float64{.8, 1.5, 4, 40} {
+		for j := range 15 {
+			x, y := 50+float64(j)*8, 70+float64(i)*30
+			paths = append(paths, []point{{x, y}, {x + length, y}})
+		}
+	}
+	v, err := preparePlotGrouped(context.Background(), paths, 30, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	output := func(p plotPreview) string {
+		job, e := newPlotJob(p, false)
+		if e != nil {
+			t.Fatal(e)
+		}
+		var out bytes.Buffer
+		if e = writeGCode(&out, job, false); e != nil {
+			t.Fatal(e)
+		}
+		return out.String()
+	}
+	before := output(v)
+	var a *appState
+	tt := ui.NewTester(func() {
+		a = newAppState(ui.Current())
+		a.image.Set(image.NewGray(image.Rect(0, 0, 256, 256)))
+		a.imageScale.Set(256)
+		a.preview.Set(v)
+		a.showTravel.Set(false)
+		a.printer = newPrinterClient(nil)
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(12), s.Gap(10)).Children(func() {
+			header(a)
+			ui.Row().Style(s.Grow(1), s.Gap(10), s.MinHeight(0), s.Align(s.Stretch)).Children(func() { settingsPanel(a); previewPanel(a); devicePanel(a) })
+			footer(a)
+		})
+		watchPreviewRepaint(a)
+	}, 1920, 1080)
+	defer tt.Close()
+	defer a.closeLife()
+	tt.Frame()
+	if err := tt.Click("落笔长度"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("<1 mm · 15 笔") {
+		t.Fatal("missing short stroke count")
+	}
+	bed := a.previewBed(a.canvas.Bounds(), 256)
+	p := previewPoint(point{50.4, 70}, bed.x, bed.y, bed.scale, bed.size)
+	c := tt.Image().RGBAAt(int(p[0]), int(p[1]))
+	if c.R <= c.G || c.B <= c.G {
+		t.Fatalf("missing magenta short stroke: %v", c)
+	}
+	if err := tt.Click("轮廓"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("<1 mm · 0 笔") || !tt.HasText("≥10 mm · 15 笔") {
+		t.Fatal("hidden contours counted")
+	}
+	if output(a.preview.Peek()) != before {
+		t.Fatal("coloring altered G-code")
+	}
+}

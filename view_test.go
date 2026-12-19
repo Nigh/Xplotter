@@ -79,7 +79,7 @@ func TestNativeViewKeepsMotionDisabledWithoutPrinter(t *testing.T) {
 	if connect, ok := tt.AccessByRole(ui.RoleButton, "连接"); !ok || connect.Disabled {
 		t.Fatalf("direct connection must stay enabled: %+v", connect)
 	}
-	for _, name := range []string{"走边框对位", "直接绘制", "上传 SD 卡并绘制", "归零并移至中心", "确认已归零（不移动）", "Z− 靠近纸面", "将当前 Z 设为抬笔高度", "将当前 Z 设为落笔高度"} {
+	for _, name := range []string{"抬笔走边框对位", "直接绘制（实验）", "上传 SD 卡并绘制", "归零并移至中心", "确认已归零（不移动）", "Z− 靠近纸面", "将当前 Z 设为抬笔高度", "将当前 Z 设为落笔高度"} {
 		button, ok := tt.AccessByRole(ui.RoleButton, name)
 		if !ok || !button.Disabled {
 			t.Errorf("%q button available without connection or calibration: %+v", name, button)
@@ -158,35 +158,25 @@ func TestSketchControlsDoNotDependOnOptionalAnimeHatching(t *testing.T) {
 }
 
 func TestDrawingAcceptsAbsolutePenCalibration(t *testing.T) {
-	printer := newPrinterClient(nil)
-	printer.snapshot = printerSnapshot{Connected: true, State: "FINISH", StateAt: time.Now()}
-	state := &appState{
-		printer: printer, deviceState: ui.NewSignal("FINISH"),
-		connected: ui.NewSignal(true), homed: ui.NewSignal(true), zeroSet: ui.NewSignal(false),
-		surfaceReady: ui.NewSignal(true), penDownZ: ui.NewSignal(90.0), penUpZ: ui.NewSignal(94.0),
-		penHeightsConfirmed: ui.NewSignal(true),
-	}
+	state, _ := deviceTestState(t)
+	state.homed.Set(true)
+	state.surfaceReady.Set(true)
+	state.penDownZ.Set(90)
+	state.penUpZ.Set(94)
+	state.penHeightsConfirmed.Set(true)
 	if state.drawingConfiguredReason() != "" {
 		t.Fatal("valid absolute pen-down/up Z calibration blocked drawing")
 	}
-	state.penUpZ.Set(89)
-	if state.drawingConfiguredReason() == "" {
-		t.Fatal("pen-up Z below pen-down Z allowed drawing")
-	}
-	state.penDownZ.Set(91)
-	state.penUpZ.Set(95)
-	if got := state.drawingConfiguredReason(); got != "自动归位 Z90 低于落笔高度" {
-		t.Fatalf("unsafe Z90 return blocker = %q", got)
+	for _, up := range []float64{89, 90, 90.49} {
+		state.penUpZ.Set(up)
+		if got := state.drawingConfiguredReason(); got == "" {
+			t.Fatalf("unsafe pen-up Z=%.2f allowed", up)
+		}
 	}
 }
 
 func TestConfirmHomeWithoutAwaitingHomeCommand(t *testing.T) {
-	state := &appState{
-		placementXY: ui.NewSignal(point{}),
-		connected:   ui.NewSignal(true), homed: ui.NewSignal(false), busy: ui.NewSignal(false), sdActive: ui.NewSignal(false),
-		machineX: ui.NewSignal(0.0), machineY: ui.NewSignal(0.0), machineZ: ui.NewSignal(0.0),
-		zeroSet: ui.NewSignal(false), awaitingHome: ui.NewSignal(false), status: ui.NewSignal(""),
-	}
+	state, _ := deviceTestState(t)
 	state.confirmHome()
 	if !state.homed.Peek() || state.awaitingHome.Peek() ||
 		state.machineX.Peek() != 128 || state.machineY.Peek() != 128 || state.machineZ.Peek() != 90 {
@@ -194,13 +184,11 @@ func TestConfirmHomeWithoutAwaitingHomeCommand(t *testing.T) {
 			state.homed.Peek(), state.awaitingHome.Peek(), state.machineX.Peek(), state.machineY.Peek(), state.machineZ.Peek())
 	}
 
-	blocked := &appState{
-		connected: ui.NewSignal(true), homed: ui.NewSignal(false), busy: ui.NewSignal(true), sdActive: ui.NewSignal(false),
-		machineX: ui.NewSignal(0.0), machineY: ui.NewSignal(0.0), machineZ: ui.NewSignal(0.0),
-		zeroSet: ui.NewSignal(false), awaitingHome: ui.NewSignal(false), status: ui.NewSignal(""),
-	}
-	blocked.confirmHome()
-	if blocked.homed.Peek() || blocked.machineX.Peek() != 0 {
+	state.homed.Set(false)
+	state.machineX.Set(0)
+	state.busy.Set(true)
+	state.confirmHome()
+	if state.homed.Peek() || state.machineX.Peek() != 0 {
 		t.Fatal("manual confirmation moved machine state while operation busy")
 	}
 }
@@ -213,8 +201,8 @@ func TestManualHomeConfirmationAvailableAfterRestart(t *testing.T) {
 	tt := ui.NewTester(func() {
 		state = newAppState(ui.Current())
 		state.printer = newPrinterClient(nil)
-		state.printer.snapshot = printerSnapshot{Connected: true}
-		state.connected.Set(true)
+		state.printer.snapshot = printerSnapshot{Connected: true, State: "IDLE", StateAt: time.Now()}
+		state.applyPrinterSnapshot(state.printer.snapshot)
 		devicePanel(state)
 	}, 500, 1400)
 	t.Cleanup(func() {
@@ -225,7 +213,7 @@ func TestManualHomeConfirmationAvailableAfterRestart(t *testing.T) {
 	})
 	tt.Frame()
 
-	for _, label := range []string{"落笔和抬笔高度已确认", "圆弧拟合（减少 G-code 线段）", "绘制边框（先画边框，再画内容）", "先绘制轮廓"} {
+	for _, label := range []string{"落笔和抬笔高度已确认", "逐块画完再换区", "先绘制轮廓"} {
 		if _, ok := tt.AccessByRole(ui.RoleCheckBox, label); !ok {
 			t.Errorf("device drawing checkbox %q missing", label)
 		}
@@ -233,17 +221,9 @@ func TestManualHomeConfirmationAvailableAfterRestart(t *testing.T) {
 	trial, trialOK := tt.AccessByRole(ui.RoleButton, "试落笔")
 	confirmation, confirmOK := tt.AccessByRole(ui.RoleCheckBox, "落笔和抬笔高度已确认")
 	title, titleOK := tt.AccessByRole(ui.RoleText, "开始绘制")
-	border, borderOK := tt.AccessByRole(ui.RoleCheckBox, "绘制边框（先画边框，再画内容）")
 	outlineFirst, outlineOK := tt.AccessByRole(ui.RoleCheckBox, "先绘制轮廓")
-	arcFitting, arcFittingOK := tt.AccessByRole(ui.RoleCheckBox, "圆弧拟合（减少 G-code 线段）")
-	arcTolerance, arcToleranceOK := tt.AccessByRole(ui.RoleText, "圆弧拟合误差 mm")
-	if !trialOK || !confirmOK || confirmation.Bounds.Y <= trial.Bounds.Y ||
-		!titleOK || !arcFittingOK || arcFitting.Bounds.Y <= title.Bounds.Y ||
-		!arcToleranceOK || arcTolerance.Bounds.Y <= arcFitting.Bounds.Y ||
-		!borderOK || border.Bounds.Y <= arcTolerance.Bounds.Y ||
-		!outlineOK || outlineFirst.Bounds.Y <= border.Bounds.Y {
-		t.Fatalf("drawing controls are out of order: trial=%+v confirmed=%+v title=%+v arc=%+v tolerance=%+v border=%+v outline=%+v",
-			trial.Bounds, confirmation.Bounds, title.Bounds, arcFitting.Bounds, arcTolerance.Bounds, border.Bounds, outlineFirst.Bounds)
+	if !trialOK || !confirmOK || confirmation.Bounds.Y <= trial.Bounds.Y || !titleOK || !outlineOK || outlineFirst.Bounds.Y <= confirmation.Bounds.Y || title.Bounds.Y <= outlineFirst.Bounds.Y {
+		t.Fatal("expected pen test, confirmation, drawing order and start in sequence")
 	}
 	button, ok := tt.AccessByRole(ui.RoleButton, "确认已归零（不移动）")
 	if !ok || button.Disabled {
@@ -262,11 +242,9 @@ func TestMotionSettingsShowSpeedLimitsAndHelp(t *testing.T) {
 	var state *appState
 	tt := ui.NewTester(func() {
 		state = newAppState(ui.Current())
-		state.openPreprocess.Set(false)
-		state.openStyle.Set(false)
-		state.openVector.Set(false)
-		settingsPanel(state)
-	}, 800, 800)
+		state.printer = newPrinterClient(nil)
+		devicePanel(state)
+	}, 420, 2000)
 	t.Cleanup(func() {
 		tt.Close()
 		if state != nil {
@@ -286,6 +264,7 @@ func TestMotionSettingsShowSpeedLimitsAndHelp(t *testing.T) {
 
 func TestSDUploadStatus(t *testing.T) {
 	state := &appState{
+		deviceFlow:    deviceFlow{stopRequested: ui.NewSignal(false), uncertain: ui.NewSignal(false), sdObserved: true},
 		outlineActive: ui.NewSignal(false), busy: ui.NewSignal(true), sdActive: ui.NewSignal(false),
 		status: ui.NewSignal("正在上传到 SD 卡…"), deviceState: ui.NewSignal("RUNNING"),
 	}
@@ -303,30 +282,22 @@ func TestSDUploadStatus(t *testing.T) {
 }
 
 func TestSDButtonTracksCalibration(t *testing.T) {
-	printer := newPrinterClient(nil)
-	printer.snapshot = printerSnapshot{Connected: true, State: "IDLE", StateAt: time.Now()}
-	state := &appState{
-		printer: printer, previewBusy: ui.NewSignal(false), busy: ui.NewSignal(false), sdActive: ui.NewSignal(false),
-		preview:   ui.NewSignalFunc(plotPreview{}, func(plotPreview, plotPreview) bool { return false }),
-		connected: ui.NewSignal(false), homed: ui.NewSignal(false), zeroSet: ui.NewSignal(false),
-		surfaceReady: ui.NewSignal(false), penDownZ: ui.NewSignal(90.0), penUpZ: ui.NewSignal(94.0),
-		penHeightsConfirmed: ui.NewSignal(false),
-	}
-	tt := ui.NewTester(func() {
-		ui.Button("上传 SD 卡并绘制").Disabled(func() bool { return state.drawingUnavailableReason() != "" })
-	}, 300, 100)
-	t.Cleanup(tt.Close)
-	tt.Frame()
+	state, tt := deviceTestState(t)
 	button, ok := tt.AccessByRole(ui.RoleButton, "上传 SD 卡并绘制")
 	if !ok || !button.Disabled {
 		t.Fatalf("draw button enabled before calibration: %+v", button)
 	}
 
-	printer.snapshot.StateAt = time.Now().Add(-time.Minute)
-	state.connected.Set(true)
+	state.printer.snapshot.StateAt = time.Now().Add(-time.Minute)
 	state.homed.Set(true)
 	state.surfaceReady.Set(true)
+	tt.Frame()
 	state.penHeightsConfirmed.Set(true)
+	tt.Frame()
+	if button, ok := tt.AccessByRole(ui.RoleButton, "上传 SD 卡并绘制"); !ok || !button.Disabled {
+		t.Fatalf("draw button enabled without paths: %+v", button)
+	}
+	state.preview.Set(deviceTestPreview())
 	tt.Frame()
 	button, ok = tt.AccessByRole(ui.RoleButton, "上传 SD 卡并绘制")
 	if !ok || button.Disabled {
@@ -342,21 +313,20 @@ func TestSDButtonTracksCalibration(t *testing.T) {
 }
 
 func TestDrawingBlockerAllowsFreshStateCheck(t *testing.T) {
-	printer := newPrinterClient(nil)
-	printer.snapshot = printerSnapshot{Connected: true, State: "RUNNING", StateAt: time.Now().Add(-time.Hour)}
-	state := &appState{
-		printer:   printer,
-		connected: ui.NewSignal(true), homed: ui.NewSignal(true), zeroSet: ui.NewSignal(true),
-		surfaceReady: ui.NewSignal(true), penDownZ: ui.NewSignal(90.0), penUpZ: ui.NewSignal(94.0),
-		penHeightsConfirmed: ui.NewSignal(true),
-		previewBusy:         ui.NewSignal(false), busy: ui.NewSignal(false), sdActive: ui.NewSignal(false),
-		preview:      ui.NewSignalFunc(plotPreview{}, func(plotPreview, plotPreview) bool { return false }),
-		clipApproved: ui.NewSignal(false),
-	}
+	state, tt := deviceTestState(t)
+	state.printer.snapshot = printerSnapshot{Connected: true, State: "RUNNING", StateAt: time.Now().Add(-time.Hour)}
+	state.deviceState.Set("RUNNING")
+	state.homed.Set(true)
+	state.surfaceReady.Set(true)
+	state.preview.Set(deviceTestPreview())
+	tt.Frame()
+	state.penHeightsConfirmed.Set(true)
 	if reason := state.drawingUnavailableReason(); reason != "" {
 		t.Fatalf("stale printer state blocked a fresh motion check: %q", reason)
 	}
-	state.preview.Set(plotPreview{OutSegments: 1})
+	clipped := deviceTestPreview()
+	clipped.OutSegments = 1
+	state.preview.Set(clipped)
 	if reason := state.drawingUnavailableReason(); reason != "存在越界路径，请先勾选允许裁切" {
 		t.Fatalf("clipped preview blocker = %q", reason)
 	}
@@ -436,7 +406,7 @@ func TestDrawPlotPreviewRendersPolyline(t *testing.T) {
 		outlineFirst: ui.NewSignal(false),
 		arcTolerance: ui.NewSignal(defaultArcToleranceMM), arcFitting: ui.NewSignal(false),
 		penWidth: ui.NewSignal(.35), minStroke: ui.NewSignal(0.5), penDownZ: ui.NewSignal(0.0), penUpZ: ui.NewSignal(4.0),
-		drawFeed: ui.NewSignal(1200.0), travelFeed: ui.NewSignal(3000.0), homed: ui.NewSignal(false), zeroSet: ui.NewSignal(false),
+		drawFeed: ui.NewSignal(1200.0), travelFeed: ui.NewSignal(3000.0), homed: ui.NewSignal(false),
 		rotateSteps: ui.NewSignal(0), previewZoom: ui.NewSignal(1.0),
 		preview: ui.NewSignalFunc(plotPreview{
 			Paths: [][]point{{{100, 100}, {150, 100}}}, ContourPaths: [][]point{{{100, 100}, {150, 100}}},
@@ -492,7 +462,7 @@ func TestDrawPlotPreviewFollowsArcFittingToggle(t *testing.T) {
 		penWidth: ui.NewSignal(.35), minStroke: ui.NewSignal(.5),
 		penDownZ: ui.NewSignal(0.0), penUpZ: ui.NewSignal(4.0),
 		drawFeed: ui.NewSignal(1200.0), travelFeed: ui.NewSignal(3000.0),
-		homed: ui.NewSignal(false), zeroSet: ui.NewSignal(true), outlineFirst: ui.NewSignal(false), drawBorder: ui.NewSignal(false),
+		homed: ui.NewSignal(false), outlineFirst: ui.NewSignal(false), drawBorder: ui.NewSignal(false),
 		showUnderlay: ui.NewSignal(false), showContours: ui.NewSignal(true), showHatches: ui.NewSignal(true),
 		showTravel: ui.NewSignal(false), finalPreview: ui.NewSignal(true), previewZoom: ui.NewSignal(1.0),
 		preview: ui.NewSignalFunc(preview, func(plotPreview, plotPreview) bool { return false }),
@@ -540,7 +510,7 @@ func TestFinalPreviewHidesTravelAndClippedPaths(t *testing.T) {
 		outlineFirst: ui.NewSignal(false),
 		arcTolerance: ui.NewSignal(defaultArcToleranceMM),
 		penWidth:     ui.NewSignal(.35), minStroke: ui.NewSignal(.5), penDownZ: ui.NewSignal(0.0), penUpZ: ui.NewSignal(4.0),
-		drawFeed: ui.NewSignal(1200.0), travelFeed: ui.NewSignal(3000.0), homed: ui.NewSignal(false), zeroSet: ui.NewSignal(false),
+		drawFeed: ui.NewSignal(1200.0), travelFeed: ui.NewSignal(3000.0), homed: ui.NewSignal(false),
 		rotateSteps: ui.NewSignal(0), showUnderlay: ui.NewSignal(true),
 		showContours: ui.NewSignal(true), showHatches: ui.NewSignal(false),
 		showTravel: ui.NewSignal(true), finalPreview: ui.NewSignal(true), previewZoom: ui.NewSignal(1.0),
@@ -617,7 +587,7 @@ func TestPreviewZoomClipsToCanvasBounds(t *testing.T) {
 		outlineFirst: ui.NewSignal(false), arcTolerance: ui.NewSignal(defaultArcToleranceMM),
 		penWidth: ui.NewSignal(.35), minStroke: ui.NewSignal(.5),
 		penDownZ: ui.NewSignal(0.0), penUpZ: ui.NewSignal(4.0), drawFeed: ui.NewSignal(1200.0), travelFeed: ui.NewSignal(3000.0),
-		homed: ui.NewSignal(false), zeroSet: ui.NewSignal(false), rotateSteps: ui.NewSignal(0), previewZoom: ui.NewSignal(8.0),
+		homed: ui.NewSignal(false), rotateSteps: ui.NewSignal(0), previewZoom: ui.NewSignal(8.0),
 		preview:      ui.NewSignalFunc(plotPreview{}, func(plotPreview, plotPreview) bool { return false }),
 		showUnderlay: ui.NewSignal(true), showContours: ui.NewSignal(true), showHatches: ui.NewSignal(true),
 		showTravel: ui.NewSignal(true), finalPreview: ui.NewSignal(false),

@@ -7,11 +7,17 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 )
 
 const maxAppSettingsSize = 16 * 1024
 
 type appSettings struct {
+	ContourPasses        int     `json:"contour_passes"`
+	StrokeStyle          string  `json:"stroke_style"`
+	RegionAngle          string  `json:"region_angle"`
+	ProtectText          bool    `json:"protect_text"`
+	ByRegion             bool    `json:"by_region"`
 	Mode                 string  `json:"mode"`
 	RotateSteps          int     `json:"rotate_steps"`
 	Brightness           float64 `json:"brightness"`
@@ -43,12 +49,14 @@ func defaultAppSettings() appSettings {
 	pre := defaultPreprocessOptions()
 	return appSettings{
 		Mode: traceModeOptions[0].Label, Contrast: pre.Contrast, Gamma: pre.Gamma,
-		Denoise: pre.Denoise, Sharpen: pre.Sharpen, RotateSteps: pre.RotateSteps,
+		StrokeStyle: strokeStyles[0], RegionAngle: regionAngles[0],
+		ContourPasses: 1,
+		Denoise:       pre.Denoise, Sharpen: pre.Sharpen, RotateSteps: pre.RotateSteps,
 		VectorTolerance: .08, PenWidth: .35, MinStroke: defaultMinStrokeMM,
 		HatchSpacing: .8, HatchAngle: 45, HatchInsetMultiplier: defaultHatchInsetMultiplier,
 		EdgeThreshold: 80, WhiteThreshold: 242,
 		ArcTolerance: defaultArcToleranceMM,
-		PenUpZ: 4, DrawFeed: 1200, TravelFeed: 3000,
+		PenUpZ:       4, DrawFeed: 1200, TravelFeed: 3000,
 	}
 }
 
@@ -60,7 +68,9 @@ func (s appSettings) validate() error {
 			break
 		}
 	}
-	if !modeOK || s.RotateSteps < 0 || s.RotateSteps > 3 ||
+	if !slices.Contains(strokeStyles, s.StrokeStyle) || !slices.Contains(regionAngles, s.RegionAngle) ||
+		s.ContourPasses < 1 || s.ContourPasses > 3 ||
+		!modeOK || s.RotateSteps < 0 || s.RotateSteps > 3 ||
 		!inSettingsRange(s.Brightness, -100, 100) || !inSettingsRange(s.Contrast, .3, 3) ||
 		!inSettingsRange(s.Gamma, .3, 3) || !inSettingsRange(s.Denoise, 0, 3) ||
 		!inSettingsRange(s.Sharpen, 0, 2) || !inSettingsRange(s.HatchSpacing, .2, 4) ||
@@ -84,7 +94,9 @@ func inSettingsRange(v, min, max float64) bool {
 func (a *appState) settingsSnapshot() appSettings {
 	return appSettings{
 		Mode: a.mode.Get(), RotateSteps: a.rotateSteps.Get(),
-		Brightness: a.brightness.Get(), Contrast: a.contrast.Get(), Gamma: a.gamma.Get(),
+		StrokeStyle: a.strokeStyle.Get(), RegionAngle: a.regionAngle.Get(), ProtectText: a.protectText.Get(), ByRegion: a.byRegion.Get(),
+		ContourPasses: int(a.contourPasses.Get()),
+		Brightness:    a.brightness.Get(), Contrast: a.contrast.Get(), Gamma: a.gamma.Get(),
 		Denoise: a.denoise.Get(), Sharpen: a.sharpen.Get(), Invert: a.invert.Get(),
 		Hatch: a.hatch.Get(), CrossHatch: a.crossHatch.Get(),
 		HatchSpacing: a.hatchSpacing.Get(), HatchAngle: a.hatchAngle.Get(),
