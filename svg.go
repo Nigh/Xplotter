@@ -843,7 +843,7 @@ func traceSVGPaths(ctx context.Context, art svgArtwork, opt traceOptions, tolera
 	if opt.MinStrokeMM > 0 {
 		paths = filterShortPaths(paths, opt.MinStrokeMM)
 	}
-	return paths, nil
+	return expandContours(ctx, paths, opt)
 }
 
 func simplifySVGPath(src []point, tolerance float64) []point {

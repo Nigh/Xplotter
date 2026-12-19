@@ -21,6 +21,11 @@ const printerStateMaxAge = 15 * time.Second
 
 var serialPattern = regexp.MustCompile(`^[A-Za-z0-9]+$`)
 
+var (
+	errCommandRejected = errors.New("打印机拒绝了指令")
+	errSDStartUnknown  = errors.New("SD 任务启动状态未知，请检查机身")
+)
+
 type printerSnapshot struct {
 	reportNumber           uint64
 	Connected              bool
@@ -84,23 +89,6 @@ func (p *printerClient) Connect(ctx context.Context, host, serial, accessCode st
 	opts := mqtt.NewClientOptions().AddBroker("ssl://" + net.JoinHostPort(host, "8883"))
 	opts.SetClientID(id).SetUsername("bblp").SetPassword(accessCode).SetTLSConfig(unverifiedTLS())
 	opts.SetKeepAlive(5 * time.Second).SetAutoReconnect(false).SetConnectRetry(false)
-	opts.SetOnConnectHandler(func(c mqtt.Client) {
-		filter := "device/" + serial + "/report"
-		t := c.Subscribe(filter, 0, func(_ mqtt.Client, m mqtt.Message) { p.handleReport(m.Payload()) })
-		if !t.WaitTimeout(8*time.Second) || t.Error() != nil {
-			err := t.Error()
-			if err == nil {
-				err = errors.New("subscription timed out")
-			}
-			p.setError(fmt.Errorf("subscribe printer reports: %w", err))
-			c.Disconnect(0)
-			return
-		}
-		p.setConnected()
-		if err := p.publishRaw(c, "device/"+serial+"/request", map[string]any{"pushing": map[string]any{"command": "pushall", "sequence_id": p.nextSequence(), "version": 1, "push_target": 1}}); err != nil {
-			p.setError(err)
-		}
-	})
 	opts.SetConnectionLostHandler(func(_ mqtt.Client, err error) { p.disconnected(err) })
 	c := mqtt.NewClient(opts)
 	p.mu.Lock()
@@ -126,6 +114,26 @@ func (p *printerClient) Connect(ctx context.Context, host, serial, accessCode st
 	if err := token.Error(); err != nil {
 		p.setError(err)
 		return err
+	}
+	sub := c.Subscribe("device/"+serial+"/report", 0, func(_ mqtt.Client, m mqtt.Message) { p.handleReport(m.Payload()) })
+	timer.Reset(8 * time.Second)
+	select {
+	case <-sub.Done():
+		if err := sub.Error(); err != nil {
+			c.Disconnect(0)
+			return fmt.Errorf("订阅打印机状态失败：%w", err)
+		}
+	case <-ctx.Done():
+		c.Disconnect(0)
+		return ctx.Err()
+	case <-timer.C:
+		c.Disconnect(0)
+		return errors.New("订阅打印机状态超时")
+	}
+	p.setConnected()
+	if err := p.RequestFreshState(ctx); err != nil {
+		p.Disconnect()
+		return fmt.Errorf("请求打印机状态失败：%w", err)
 	}
 	return nil
 }
@@ -174,7 +182,7 @@ func (p *printerClient) SendGCode(ctx context.Context, gcode string) error {
 	if err != nil {
 		return err
 	}
-	return p.send(ctx, "print", map[string]any{"command": "gcode_line", "param": param}, true)
+	return p.send(ctx, map[string]any{"command": "gcode_line", "param": param})
 }
 
 func (p *printerClient) sendDirectPacket(ctx context.Context, packet gcodePacket) error {
@@ -211,31 +219,33 @@ func (p *printerClient) SendPrintCommand(ctx context.Context, command string, fi
 	if command == "" || command == "gcode_line" {
 		return errors.New("invalid print command")
 	}
-	allowActive := false
-	if command == "pause" || command == "resume" || command == "stop" {
-		p.mu.Lock()
-		allowActive = p.motion || p.activeTask
-		p.mu.Unlock()
-	}
-
 	payload := make(map[string]any, len(fields)+1)
 	for k, v := range fields {
 		payload[k] = v
 	}
 	payload["command"] = command
-	return p.send(ctx, "print", payload, allowActive)
+	return p.send(ctx, payload)
 }
 
 func (p *printerClient) RequestFreshState(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	p.mu.Lock()
+	if p.busy {
+		p.mu.Unlock()
+		return errors.New("printer command already in flight")
+	}
 	publish, serial, connected := p.publish, p.serial, p.connected
+	p.sequence++
+	seq := fmt.Sprint(p.sequence)
 	p.mu.Unlock()
 	if publish == nil || connected == nil || !connected() {
 		return errors.New("printer disconnected")
 	}
 	payload, err := json.Marshal(map[string]any{
 		"pushing": map[string]any{
-			"command": "pushall", "sequence_id": p.nextSequence(), "version": 1, "push_target": 1,
+			"command": "pushall", "sequence_id": seq, "version": 1, "push_target": 1,
 		},
 	})
 	if err != nil {
@@ -281,7 +291,7 @@ func (p *printerClient) waitIdleSince(ctx context.Context, previous *uint64) err
 			}
 			if snapshot.State == "FAILED" {
 				if snapshot.manualStop {
-					return errors.New("上次任务显示 FAILED。若为手动中断，请在设备面板确认打印头已停稳且机身无告警")
+					return errors.New("上次任务显示 FAILED。若为手动中断，请在绘图仪面板确认打印头已停稳且机身无告警")
 				}
 				return fmt.Errorf("打印机状态 FAILED，无法确认安全停止（fail_reason=%s，print_error=%s），请在机身检查并清除告警", snapshot.failReason, snapshot.printError)
 			}
@@ -315,11 +325,6 @@ func (p *printerClient) EndMotion() {
 	p.motion = false
 	p.mu.Unlock()
 }
-func (p *printerClient) BeginSDTask() {
-	p.mu.Lock()
-	p.activeTask = true
-	p.mu.Unlock()
-}
 
 func (p *printerClient) EndSDTask() {
 	p.mu.Lock()
@@ -327,21 +332,30 @@ func (p *printerClient) EndSDTask() {
 	p.mu.Unlock()
 }
 
-func (p *printerClient) send(ctx context.Context, topic string, fields map[string]any, allowMotion bool) error {
-	p.mu.Lock()
-	freshIdle := p.snapshot.fresh() && p.snapshot.idle()
-	activeTask := p.motion || p.activeTask
-	if !freshIdle && !(allowMotion && activeTask && p.snapshot.Connected) {
-		p.mu.Unlock()
-		return errors.New("printer state is not freshly idle")
+func (p *printerClient) send(ctx context.Context, fields map[string]any) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	command := fields["command"]
+	p.mu.Lock()
 	if p.busy {
 		p.mu.Unlock()
 		return errors.New("printer command already in flight")
 	}
-	if !allowMotion && activeTask {
+	// Check the lease under the same lock that reserves the command. Never
+	// send a late stop to an idle printer, or inject G-code into an SD job.
+	allowed := p.snapshot.fresh() && p.snapshot.idle() && !p.motion && !p.activeTask
+	switch command {
+	case "pause", "resume":
+		allowed = p.activeTask
+	case "stop":
+		allowed = p.motion || p.activeTask
+	case "gcode_line":
+		allowed = allowed || p.motion
+	}
+	if !allowed || !p.snapshot.Connected {
 		p.mu.Unlock()
-		return errors.New("printer motion is active")
+		return errors.New("当前设备状态不允许此操作")
 	}
 	publish, connected, serial := p.publish, p.connected, p.serial
 	if publish == nil || connected == nil || !connected() {
@@ -349,6 +363,10 @@ func (p *printerClient) send(ctx context.Context, topic string, fields map[strin
 		return errors.New("printer disconnected")
 	}
 	p.busy = true
+	starting := command == "project_file"
+	if starting {
+		p.activeTask = true
+	}
 	p.sequence++
 	seq := fmt.Sprint(p.sequence)
 	ack := make(chan commandResult, 1)
@@ -356,18 +374,31 @@ func (p *printerClient) send(ctx context.Context, topic string, fields map[strin
 	p.mu.Unlock()
 	waitCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
+	attempted := false
 	defer func() {
 		p.mu.Lock()
 		p.busy = false
 		p.pending = nil
+		if starting && err != nil {
+			if !attempted || errors.Is(err, errCommandRejected) {
+				p.activeTask = false
+			} else {
+				// A lost acknowledgement is not evidence that motion never began.
+				err = fmt.Errorf("%w：%w", errSDStartUnknown, err)
+			}
+		}
 		p.mu.Unlock()
 	}()
 
 	fields["sequence_id"] = seq
-	payload, err := json.Marshal(map[string]any{topic: fields})
+	payload, err := json.Marshal(map[string]any{"print": fields})
 	if err != nil {
 		return err
 	}
+	if err := waitCtx.Err(); err != nil {
+		return err
+	}
+	attempted = true
 	if err := publish(waitCtx, "device/"+serial+"/request", payload); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 			return errors.New("printer command acknowledgement timed out")
@@ -434,7 +465,7 @@ func (p *printerClient) handleReport(data []byte) {
 		}
 		if sequence == fmt.Sprint(p.sequence) {
 			if presentFailure(report.Print.Error) || presentFailure(report.Print.Result) {
-				ack = &commandResult{err: errors.New("printer rejected command")}
+				ack = &commandResult{err: errCommandRejected}
 			} else if result := string(report.Print.Result); result != "" && result != "null" && result != `""` {
 				ack = &commandResult{}
 			}
@@ -474,27 +505,10 @@ func presentFailure(v json.RawMessage) bool {
 	return true
 }
 
-func (p *printerClient) nextSequence() string {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.sequence++
-	return fmt.Sprint(p.sequence)
-}
-
-func (p *printerClient) publishRaw(c mqtt.Client, topic string, body any) error {
-	payload, err := json.Marshal(body)
-	if err != nil {
-		return err
-	}
-	return publishWait(context.Background(), c, topic, payload)
-}
-
 func publishWait(ctx context.Context, c mqtt.Client, topic string, payload []byte) error {
 	t := c.Publish(topic, 0, false, payload)
-	done := make(chan struct{})
-	go func() { t.Wait(); close(done) }()
 	select {
-	case <-done:
+	case <-t.Done():
 		return t.Error()
 	case <-ctx.Done():
 		return ctx.Err()

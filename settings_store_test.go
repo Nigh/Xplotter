@@ -20,6 +20,7 @@ func TestAppSettingsStoreRoundTrip(t *testing.T) {
 	want.PenDownZ = 90
 	want.PenUpZ = 94
 	want.OutlineFirst = true
+	want.ContourPasses = 3
 
 	path := filepath.Join(t.TempDir(), "Xplotter", "settings.json")
 	if err := writeAppSettingsFile(path, want); err != nil {
@@ -119,6 +120,8 @@ func TestAppSettingsRestoreIntoSignals(t *testing.T) {
 	want := defaultAppSettings()
 	want.Mode = traceModeOptions[1].Label
 	want.Brightness = -30
+	want.ByRegion, want.ProtectText = true, true
+	want.RegionAngle, want.StrokeStyle = "按灰度", "居中单线"
 	want.Denoise = 2
 	want.ArcTolerance = 0.12
 	want.HatchInsetMultiplier = 1.5
@@ -145,6 +148,8 @@ func TestAppSettingsRestoreIntoSignals(t *testing.T) {
 	})
 	tt.Frame()
 	if state.mode.Peek() != want.Mode || state.brightness.Peek() != want.Brightness ||
+		state.byRegion.Peek() != want.ByRegion || state.protectText.Peek() != want.ProtectText ||
+		state.regionAngle.Peek() != want.RegionAngle || state.strokeStyle.Peek() != want.StrokeStyle ||
 		state.denoise.Peek() != want.Denoise || state.arcTolerance.Peek() != want.ArcTolerance ||
 		state.hatchInsetMultiplier.Peek() != want.HatchInsetMultiplier ||
 		state.penDownZ.Peek() != want.PenDownZ || state.penUpZ.Peek() != want.PenUpZ {

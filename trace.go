@@ -111,6 +111,15 @@ func traceWithContourCount(ctx context.Context, src image.Image, opt traceOption
 }
 
 func (cache *scaleCache) trace(ctx context.Context, src image.Image, opt traceOptions, contourCountOut *int) ([][]point, error) {
+	return cache.traceArtwork(ctx, src, opt, contourCountOut, nil)
+}
+
+type traceDetails struct {
+	ids  []int
+	mask image.Image
+}
+
+func (cache *scaleCache) traceArtwork(ctx context.Context, src image.Image, opt traceOptions, contourCountOut *int, details *traceDetails) ([][]point, error) {
 	if src == nil {
 		return nil, errors.New("trace: nil image")
 	}
@@ -199,9 +208,35 @@ func (cache *scaleCache) trace(ctx context.Context, src image.Image, opt traceOp
 	if err != nil {
 		return nil, err
 	}
+	var excluded []bool
+	regional := opt.RegionAngle != "" && opt.RegionAngle != "固定"
+	if regional || opt.ProtectText || opt.OverrideClass != 0 || opt.ShowClasses || opt.StrokeStyle != "" && opt.StrokeStyle != "原样" {
+		var classes []uint8
+		paths, excluded, classes, err = classifyStrokes(ctx, r, opt, paths)
+		if err != nil {
+			return nil, err
+		}
+		if opt.ShowClasses && details != nil {
+			details.mask = classBitmap(r, classes)
+		}
+	}
+	if opt.StrokeStyle != "自适应多线" {
+		paths, err = expandContours(ctx, paths, opt)
+		if err != nil {
+			return nil, err
+		}
+	}
 	contourCount := len(paths)
 	var hatch [][]point
-	if opt.Mode == modeRealisticSketch {
+	var ids []int
+	// Track islands before scheduling, even with a fixed angle. Ordering
+	// must never change the set of strokes that make up the drawing.
+	if (opt.RegionAngle != "" || excluded != nil) && (opt.Mode == modeRealisticSketch || opt.Mode == modeAnimeLineHatch || opt.Hatch) {
+		hatch, ids, err = regionHatches(ctx, r, opt, paths, excluded)
+		if err != nil {
+			return nil, err
+		}
+	} else if opt.Mode == modeRealisticSketch {
 		hatch = crossHatchPaths(ctx, r, opt, paths)
 	} else if opt.Mode == modeAnimeLineHatch || opt.Hatch {
 		hatch = hatchPaths(ctx, r, opt, paths)
@@ -209,7 +244,15 @@ func (cache *scaleCache) trace(ctx context.Context, src image.Image, opt traceOp
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	paths = append(paths, filterShortPaths(hatch, minStroke)...)
+	for i, line := range hatch {
+		if minStroke > 0 && polylineLength(line) < minStroke {
+			continue
+		}
+		paths = append(paths, line)
+		if details != nil && len(ids) > 0 {
+			details.ids = append(details.ids, ids[i])
+		}
+	}
 	if contourCountOut != nil {
 		*contourCountOut = contourCount
 	}
@@ -707,13 +750,18 @@ func sampleLumBilinear(r traceRaster, xMM, yMM, widthMM, heightMM, white float64
 	return (v00*(1-tx)+v10*tx)*(1-ty) + (v01*(1-tx)+v11*tx)*ty
 }
 
-func scanDirectionalHatch(ctx context.Context, r traceRaster, widthMM, heightMM, spacingMM, angleDeg, white, stepMM float64, accept func(lineIdx int, lum float64) bool, clearanceMask []bool) [][]point {
+func scanDirectionalHatch(ctx context.Context, r traceRaster, opt traceOptions, spacingMM, angleDeg, stepMM float64, accept func(lineIdx int, lum float64) bool, clearanceMask []bool, regions *hatchRegions) [][]point {
+	widthMM, heightMM, white := opt.WidthMM, opt.HeightMM, opt.WhiteThreshold
 	if spacingMM <= 0 || widthMM <= 0 || heightMM <= 0 {
 		return nil
 	}
 	rad := angleDeg * math.Pi / 180.0
 	ux, uy := math.Cos(rad), math.Sin(rad) // direction along hatch line (image coords, +y down)
 	nx, ny := -uy, ux                      // normal across hatch lines
+	if regions != nil {
+		// Never skip a whole pixel of paper or protected ink between samples.
+		stepMM = min(stepMM, .75*widthMM/(float64(r.w-2)*math.Abs(ux)), .75*heightMM/(float64(r.h-2)*math.Abs(uy)))
+	}
 
 	// Project 4 corners of [0, widthMM] x [0, heightMM] onto u and n axes.
 	corners := [4][2]float64{{0, 0}, {widthMM, 0}, {widthMM, heightMM}, {0, heightMM}}
@@ -757,13 +805,19 @@ func scanDirectionalHatch(ctx context.Context, r traceRaster, widthMM, heightMM,
 		}
 		steps := max(1, int(math.Ceil(span/stepMM)))
 		var current []point
-		var previousColor tracePixel
-		hasPreviousColor := false
+		var start, last point
+		var id int32
+		previous := -1
 		flush := func() {
-			if len(current) > 1 {
+			if regions != nil {
+				if previous >= 0 && !samePoint(start, last) {
+					regions.add(id, start, last)
+				}
+			} else if len(current) > 1 {
 				out = append(out, current)
 			}
 			current = nil
+			previous = -1
 		}
 		for k := 0; k <= steps; k++ {
 			t := float64(k) / float64(steps)
@@ -775,22 +829,30 @@ func scanDirectionalHatch(ctx context.Context, r traceRaster, widthMM, heightMM,
 			y := u*uy + nVal*ny
 			x = max(0, min(widthMM, x))
 			y = max(0, min(heightMM, y))
-			lum := sampleLumBilinear(r, x, y, widthMM, heightMM, white)
-			pixelIndex := hatchPixelIndex(r, x, y, widthMM, heightMM)
-			if !accept(lineIdx, lum) || clearanceMaskAt(clearanceMask, pixelIndex) {
+			index := hatchPixelIndex(r, x, y, widthMM, heightMM)
+			if regions != nil && !regions.active(index) || clearanceMaskAt(clearanceMask, index) ||
+				!accept(lineIdx, sampleLumBilinear(r, x, y, widthMM, heightMM, white)) {
 				flush()
-				hasPreviousColor = false
 				continue
 			}
-			color := r.pix[pixelIndex]
-			if hasPreviousColor && hatchColorsDiffer(previousColor, color) {
-				flush()
-			}
 			p := point{x, heightMM - y}
-			if len(current) == 0 || !samePoint(current[len(current)-1], p) {
-				current = append(current, p)
+			if regions != nil {
+				if previous >= 0 && !regions.connected(previous, index, r.w, clearanceMask) {
+					flush()
+				}
+				if previous < 0 {
+					start, id = p, regions.labels[index]
+				}
+				last = p
+			} else {
+				if previous >= 0 && hatchColorsDiffer(r.pix[previous], r.pix[index]) {
+					flush()
+				}
+				if len(current) == 0 || !samePoint(current[len(current)-1], p) {
+					current = append(current, p)
+				}
 			}
-			previousColor, hasPreviousColor = color, true
+			previous = index
 		}
 		flush()
 	}
@@ -980,49 +1042,52 @@ func dilateHatchMask(ctx context.Context, source []bool, width, height, rx, ry i
 }
 
 func hatchPaths(ctx context.Context, r traceRaster, opt traceOptions, contours [][]point) [][]point {
-	spacing := math.Max(opt.HatchSpacingMM, opt.PenWidthMM)
-	if spacing <= 0 {
-		return nil
-	}
-	cw, ch := r.w-2, r.h-2
-	stepMM := min(0.35, min(opt.WidthMM/float64(max(1, cw)), opt.HeightMM/float64(max(1, ch)))*0.75)
-	stepMM = max(0.12, stepMM)
-	angle := opt.HatchAngleDeg
-	white := opt.WhiteThreshold
-	clearance := hatchContourClearanceMask(ctx, r, contours, opt.WidthMM, opt.HeightMM, angle, opt.PenWidthMM)
-
-	primary := scanDirectionalHatch(ctx, r, opt.WidthMM, opt.HeightMM, spacing, angle, white, stepMM, func(lineIdx int, lum float64) bool {
-		if lum >= white {
-			return false
-		}
-		// Nested bands keep existing strokes continuous as shadows deepen.
-		return lum < white*.42 || lineIdx%4 == 0 ||
-			(lum < white*.76 && lineIdx%2 == 0) ||
-			(lum < white*.58 && lineIdx%4 == 1)
-	}, clearance)
-
-	if !opt.CrossHatch {
-		return trimHatchPaths(primary, opt.PenWidthMM*opt.HatchInsetMultiplier)
-	}
-	crossAngle := angle - 90
-	crossClearance := hatchContourClearanceMask(ctx, r, contours, opt.WidthMM, opt.HeightMM, crossAngle, opt.PenWidthMM)
-	cross := scanDirectionalHatch(ctx, r, opt.WidthMM, opt.HeightMM, spacing*1.2, crossAngle, white, stepMM, func(lineIdx int, lum float64) bool {
-		return lum < white*0.36
-	}, crossClearance)
-	return trimHatchPaths(append(primary, cross...), opt.PenWidthMM*opt.HatchInsetMultiplier)
+	return scanHatches(ctx, r, opt, contours, false, nil)
 }
 
 func crossHatchPaths(ctx context.Context, r traceRaster, opt traceOptions, contours [][]point) [][]point {
-	spacing := math.Max(opt.HatchSpacingMM, opt.PenWidthMM)
+	return scanHatches(ctx, r, opt, contours, true, nil)
+}
+
+func scanHatches(ctx context.Context, r traceRaster, opt traceOptions, contours [][]point, sketch bool, regions *hatchRegions) [][]point {
+	spacing := max(opt.HatchSpacingMM, opt.PenWidthMM)
 	if spacing <= 0 {
 		return nil
 	}
-	cw, ch := r.w-2, r.h-2
-	stepMM := max(0.15, min(0.35, min(opt.WidthMM/float64(max(1, cw)), opt.HeightMM/float64(max(1, ch)))*0.75))
-	angle := opt.HatchAngleDeg
+	stepMM := min(0.35, min(opt.WidthMM/float64(r.w-2), opt.HeightMM/float64(r.h-2))*.75)
+	if sketch {
+		stepMM = max(.15, stepMM)
+	} else {
+		stepMM = max(.12, stepMM)
+	}
 	white := opt.WhiteThreshold
-
 	var all [][]point
+	scan := func(offset, pitch float64, accept func(int, float64) bool) {
+		angle := opt.HatchAngleDeg + offset
+		if regions != nil {
+			angle += float64(regions.offset)
+		}
+		clearance := hatchContourClearanceMask(ctx, r, contours, opt.WidthMM, opt.HeightMM, angle, opt.PenWidthMM)
+		lines := scanDirectionalHatch(ctx, r, opt, spacing*pitch, angle, stepMM, accept, clearance, regions)
+		if len(all) == 0 {
+			all = lines
+		} else {
+			all = append(all, lines...)
+		}
+	}
+	if !sketch {
+		scan(0, 1, func(lineIdx int, lum float64) bool {
+			// Nested bands keep existing strokes continuous as shadows deepen.
+			return lum < white && (lum < white*.42 || lineIdx%4 == 0 ||
+				(lum < white*.76 && lineIdx%2 == 0) ||
+				(lum < white*.58 && lineIdx%4 == 1))
+		})
+		if opt.CrossHatch {
+			scan(-90, 1.2, func(_ int, lum float64) bool { return lum < white*.36 })
+		}
+		return trimHatchPaths(all, opt.PenWidthMM*opt.HatchInsetMultiplier)
+	}
+
 	// Interleave lines in bit-reversed order. Darker tones keep all
 	// lighter strokes and fill gaps instead of switching entire layers.
 	rank := [...]int{0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15}
@@ -1031,16 +1096,13 @@ func crossHatchPaths(ctx context.Context, r traceRaster, opt traceOptions, conto
 		{-90, 1.15, .28, .92},
 		{-45, 1.35, .67, 1},
 	} {
-		dir := angle + pass.offset
-		clearance := hatchContourClearanceMask(ctx, r, contours, opt.WidthMM, opt.HeightMM, dir, opt.PenWidthMM)
 		var cutoff [16]float64
 		for i, level := range rank {
 			cutoff[i] = white * (1 - pass.start - (pass.end-pass.start)*(float64(level)+.5)/16)
 		}
-		lines := scanDirectionalHatch(ctx, r, opt.WidthMM, opt.HeightMM, spacing*pass.pitch, dir, white, stepMM, func(lineIdx int, lum float64) bool {
+		scan(pass.offset, pass.pitch, func(lineIdx int, lum float64) bool {
 			return lum < cutoff[lineIdx%16]
-		}, clearance)
-		all = append(all, lines...)
+		})
 	}
 	return trimHatchPaths(all, opt.PenWidthMM*opt.HatchInsetMultiplier)
 }

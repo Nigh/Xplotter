@@ -395,13 +395,17 @@ func TestPauseRequiresActiveTaskAndWorksDuringSDPrint(t *testing.T) {
 	if err := p.SendPrintCommand(context.Background(), "pause", nil); err == nil {
 		t.Fatal("pause allowed without active SD task")
 	}
-	p.BeginSDTask()
+	p.snapshot.State = "IDLE"
+	if err := p.SendPrintCommand(context.Background(), "project_file", nil); err != nil {
+		t.Fatal(err)
+	}
+	p.snapshot.State = "RUNNING"
 	for _, command := range []string{"pause", "resume", "stop"} {
 		if err := p.SendPrintCommand(context.Background(), command, nil); err != nil {
 			t.Fatalf("%s rejected during SD task: %v", command, err)
 		}
 	}
-	if strings.Join(commands, ",") != "pause,resume,stop" {
+	if strings.Join(commands, ",") != "project_file,pause,resume,stop" {
 		t.Fatalf("commands = %v", commands)
 	}
 }

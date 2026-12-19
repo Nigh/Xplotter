@@ -43,6 +43,11 @@ const (
 )
 
 type traceOptions struct {
+	ContourPasses              int
+	StrokeStyle, RegionAngle   string
+	ProtectText, ShowClasses   bool
+	Override                   rect
+	OverrideClass              uint8
 	Mode                       traceMode
 	Preprocess                 preprocessOptions
 	Hatch                      bool
@@ -100,7 +105,7 @@ const outlineExtraZ = 10.0
 
 func validPenHeights(penDownZ, penUpZ, bedSize float64) bool {
 	return finite(penDownZ) && finite(penUpZ) && finite(bedSize) &&
-		penDownZ >= 0 && penUpZ > penDownZ && penUpZ <= bedSize
+		penDownZ >= 0 && penUpZ >= penDownZ+0.5 && penUpZ <= bedSize
 }
 
 func outlineClearance(currentZ, penUpZ, bedSize float64) (float64, error) {
@@ -149,6 +154,7 @@ func fitImageToPaper(width, height int, cfg plotConfig) imagePlacement {
 }
 
 type plotPreview struct {
+	RegionIDs           []int
 	Paths               [][]point // ordered printer positions used by drawing and travel preview
 	ArcPaths            [][]fittedArc
 	ContourPaths        [][]point
@@ -194,6 +200,10 @@ func (cfg plotConfig) placementOffset() point {
 }
 
 func preparePlotGrouped(ctx context.Context, localPaths [][]point, contourCount int, cfg plotConfig) (plotPreview, error) {
+	return prepareRegions(ctx, localPaths, contourCount, cfg, nil, false)
+}
+
+func prepareRegions(ctx context.Context, localPaths [][]point, contourCount int, cfg plotConfig, ids []int, byRegion bool) (plotPreview, error) {
 	var result plotPreview
 	if ctx == nil {
 		return result, errors.New("nil plot context")
@@ -210,6 +220,10 @@ func preparePlotGrouped(ctx context.Context, localPaths [][]point, contourCount 
 	if contourCount < 0 || contourCount > len(localPaths) {
 		return result, errors.New("invalid contour path count")
 	}
+	if len(ids) > 0 && len(ids) != len(localPaths)-contourCount {
+		return result, errors.New("invalid hatch region count")
+	}
+	var clippedIDs []int
 	bounds, boundsValid := plotBounds(cfg)
 	if !boundsValid {
 		return result, fmt.Errorf("work area and safe bed area do not overlap")
@@ -252,23 +266,44 @@ func preparePlotGrouped(ctx context.Context, localPaths [][]point, contourCount 
 			contours = append(contours, in...)
 			outContours = append(outContours, out...)
 		} else {
-			hatches = append(hatches, in...)
+			for _, stroke := range in {
+				if cfg.MinStrokeMM > 0 && polylineLength(stroke) < cfg.MinStrokeMM {
+					continue
+				}
+				hatches = append(hatches, stroke)
+				if len(ids) > 0 {
+					clippedIDs = append(clippedIDs, ids[pathIndex-contourCount])
+				}
+			}
 			outHatches = append(outHatches, out...)
 		}
 	}
 	if cfg.MinStrokeMM > 0 {
 		contours = filterShortPaths(contours, cfg.MinStrokeMM)
-		hatches = filterShortPaths(hatches, cfg.MinStrokeMM)
 	}
 	inside := make([][]point, 0, len(contours)+len(hatches))
 	inside = append(inside, contours...)
 	inside = append(inside, hatches...)
 	var err error
 	var order []int
-	if !cfg.OutlineFirst {
-		inside, order, err = orderPaths(ctx, inside, point{cfg.CurrentX, cfg.CurrentY})
-		if err != nil {
-			return result, err
+	start := point{cfg.CurrentX, cfg.CurrentY}
+	if byRegion && len(clippedIDs) > 0 {
+		inside, order, err = orderRegions(ctx, inside, len(contours), clippedIDs, start, cfg.OutlineFirst)
+	} else if cfg.OutlineFirst && len(contours) > 0 && len(hatches) > 0 {
+		inside, order, err = optimizeOrder(ctx, inside, pathIndices(inside), start, len(contours), nil)
+	} else {
+		inside, order, err = orderPaths(ctx, inside, start)
+	}
+	if err != nil {
+		return result, err
+	}
+	var orderedIDs []int
+	if len(clippedIDs) > 0 {
+		orderedIDs = make([]int, len(inside))
+		for i, j := range order {
+			if j >= len(contours) {
+				orderedIDs[i] = clippedIDs[j-len(contours)]
+			}
 		}
 	}
 	if len(inside) == 0 && len(outContours)+len(outHatches) == 0 {
@@ -305,7 +340,8 @@ func preparePlotGrouped(ctx context.Context, localPaths [][]point, contourCount 
 	}
 	outSegments += hatchSegments
 	result = plotPreview{
-		Paths: inside, ArcPaths: arcPaths, ContourPaths: contours, ContourArcPaths: contourArcPaths,
+		RegionIDs: orderedIDs,
+		Paths:     inside, ArcPaths: arcPaths, ContourPaths: contours, ContourArcPaths: contourArcPaths,
 		HatchPaths: hatches, HatchArcPaths: hatchArcPaths,
 		OutOfBoundsContours: outContours, OutOfBoundsHatches: outHatches,
 		OutSegments: outSegments, SegmentsBefore: segmentsBefore, SegmentsAfter: segmentsAfter, Config: cfg,
@@ -340,7 +376,7 @@ func validateConfig(c plotConfig) error {
 	if c.ArcTolerance < minArcToleranceMM || c.ArcTolerance > maxArcToleranceMM {
 		return fmt.Errorf("arc tolerance must be within %.3f..%.1f mm", minArcToleranceMM, maxArcToleranceMM)
 	}
-	if !validPenHeights(c.PenDownZ, c.PenUpZ, c.BedSize) || c.CurrentZ < 0 || c.CurrentZ > c.BedSize {
+	if c.PenDownZ < 0 || c.PenDownZ > c.BedSize || c.PenUpZ < 0 || c.PenUpZ > c.BedSize || c.CurrentZ < 0 || c.CurrentZ > c.BedSize {
 		return fmt.Errorf("Z positions must stay within 0–%.0f mm", c.BedSize)
 	}
 	if c.DrawFeed <= 0 || c.DrawFeed > maxDrawFeed || c.TravelFeed <= 0 || c.TravelFeed > maxTravelFeed || c.ZFeed <= 0 || c.ZFeed > 1200 {
@@ -349,8 +385,24 @@ func validateConfig(c plotConfig) error {
 	return nil
 }
 
+func validateDrawingHeights(c plotConfig) error {
+	if !validPenHeights(c.PenDownZ, c.PenUpZ, c.BedSize) {
+		return errors.New("绘制时抬笔 Z 必须比落笔 Z 至少高 0.5 mm")
+	}
+	if c.PenUpZ+finalPenLiftMM > c.BedSize {
+		return errors.New("抬笔 Z 上方不足 20 mm")
+	}
+	if plotHomeZ < c.PenDownZ {
+		return errors.New("自动归位 Z90 低于落笔高度")
+	}
+	return nil
+}
+
 func validateJob(job plotJob) error {
 	if err := validateConfig(job.Config); err != nil {
+		return err
+	}
+	if err := validateDrawingHeights(job.Config); err != nil {
 		return err
 	}
 	for _, poly := range job.Paths {
@@ -587,12 +639,6 @@ func writeGCode(w io.Writer, job plotJob, standalone bool) error {
 	}
 	c := job.Config
 	finalZ := c.PenUpZ + finalPenLiftMM
-	if finalZ > c.BedSize {
-		return fmt.Errorf("final 20 mm pen lift exceeds printer Z range")
-	}
-	if plotHomeZ < c.PenDownZ {
-		return errors.New("return Z90 is below pen-down height")
-	}
 	lines := []string{"; Xplotter pen plot", "M104 S0", "M140 S0", "M106 S0", "M17", "G90"}
 	initialSafeZ := math.Max(c.CurrentZ, c.PenUpZ)
 	if standalone {
@@ -866,18 +912,11 @@ func estimateSeconds(job plotJob) int {
 		seconds += math.Hypot(poly[0].x-previous.x, poly[0].y-previous.y) / job.Config.TravelFeed * 60
 		safeZ := math.Max(job.Config.CurrentZ, job.Config.PenUpZ)
 		seconds += 2 * (safeZ - job.Config.PenDownZ) / job.Config.ZFeed * 60
-		arcIndex := 0
-		for pointIndex := 0; pointIndex+1 < len(poly); {
-			if job.ArcFitting && arcIndex < len(arcPaths[pathIndex]) && arcPaths[pathIndex][arcIndex].start == pointIndex {
-				arc := arcPaths[pathIndex][arcIndex]
-				seconds += arc.radius * math.Abs(arc.sweep) / job.Config.DrawFeed * 60
-				pointIndex = arc.end
-				arcIndex++
-				continue
-			}
-			seconds += math.Hypot(poly[pointIndex+1].x-poly[pointIndex].x, poly[pointIndex+1].y-poly[pointIndex].y) / job.Config.DrawFeed * 60
-			pointIndex++
+		var arcs []fittedArc
+		if job.ArcFitting {
+			arcs = arcPaths[pathIndex]
 		}
+		seconds += strokeLength(poly, arcs) / job.Config.DrawFeed * 60
 		previous = poly[len(poly)-1]
 	}
 	seconds += finalPenLiftMM / job.Config.ZFeed * 60
@@ -1048,6 +1087,15 @@ func clipPolyline(ctx context.Context, poly []point, r rect) (inside, outside []
 	return inside, outside, nil
 }
 
+func strokeLength(poly []point, arcs []fittedArc) float64 {
+	total, start := 0.0, 0
+	for _, arc := range arcs {
+		total += polylineLength(poly[start:arc.start+1]) + arc.radius*math.Abs(arc.sweep)
+		start = arc.end
+	}
+	return total + polylineLength(poly[start:])
+}
+
 func polylineLength(poly []point) float64 {
 	if len(poly) < 2 {
 		return 0
@@ -1186,104 +1234,109 @@ func assemblePolylines(ctx context.Context, paths [][]point, tolMM float64) ([][
 	return out, nil
 }
 
-// orderPaths orients the clipped strokes in place and returns their travel
-// order and original layer indices. The layer and drawing views share points.
 func orderPaths(ctx context.Context, paths [][]point, current point) ([][]point, []int, error) {
-	if len(paths) == 0 {
-		return nil, nil, nil
+	return optimizeOrder(ctx, paths, pathIndices(paths), current, 0, nil)
+}
+
+func pathIndices(paths [][]point) []int {
+	order := make([]int, 0, len(paths))
+	for i, p := range paths {
+		if len(p) >= 2 {
+			order = append(order, i)
+		}
 	}
+	return order
+}
+
+// Complement an index to reverse a stroke without touching the layer geometry
+// until a complete itinerary wins. This also represents reversed path zero.
+func strokeIndex(i int) int {
+	if i < 0 {
+		return ^i
+	}
+	return i
+}
+
+func strokeEnds(paths [][]point, i int) (point, point) {
+	p := paths[strokeIndex(i)]
+	if i < 0 {
+		return p[len(p)-1], p[0]
+	}
+	return p[0], p[len(p)-1]
+}
+
+// Each region proxy has just one legal entry: reversing it would draw shadows first.
+func orderEntries(ctx context.Context, paths [][]point, order []int, current point, reversible int) error {
 	type cellKey struct{ cx, cy int }
-	type endRef struct {
-		idx int
-		rev bool
-	}
-	const cellSize = 6.0
+	const cellSize, maxRing = 6.0, 10
 	cellOf := func(p point) cellKey {
 		return cellKey{int(math.Floor(p.x / cellSize)), int(math.Floor(p.y / cellSize))}
 	}
 
-	remaining := make(map[int][]point, len(paths))
-	grid := make(map[cellKey][]endRef, len(paths)*2)
-	for i, p := range paths {
-		if len(p) < 2 {
-			continue
+	remaining := make(map[int]bool, len(order))
+	grid := make(map[cellKey][]int)
+	for k, idx := range order {
+		if k&4095 == 0 && ctx.Err() != nil {
+			return ctx.Err()
 		}
-		remaining[i] = p
-		ks := cellOf(p[0])
-		grid[ks] = append(grid[ks], endRef{idx: i, rev: false})
-		ke := cellOf(p[len(p)-1])
-		grid[ke] = append(grid[ke], endRef{idx: i, rev: true})
-	}
-
-	out := make([][]point, 0, len(remaining))
-	order := make([]int, 0, len(remaining))
-	for step := 0; len(remaining) > 0; step++ {
-		if step&255 == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, nil, err
+		i := strokeIndex(idx)
+		remaining[i] = true
+		if len(order) > 16 {
+			a, b := strokeEnds(paths, i)
+			ks := cellOf(a)
+			grid[ks] = append(grid[ks], i)
+			if i < reversible && a != b {
+				ke := cellOf(b)
+				grid[ke] = append(grid[ke], ^i)
 			}
 		}
-		curCell := cellOf(current)
-		best, reverse, bestD2 := -1, false, math.Inf(1)
-		foundAtRing := -1
+	}
 
-		for r := 0; r <= 10; r++ {
+	for step := range order {
+		if step&255 == 0 && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		curCell := cellOf(current)
+		best, bestD2 := 0, math.Inf(1)
+		consider := func(i int) {
+			pt, _ := strokeEnds(paths, i)
+			dx, dy := pt.x-current.x, pt.y-current.y
+			d2 := dx*dx + dy*dy
+			if d2 < bestD2 || d2 == bestD2 && strokeIndex(i) < strokeIndex(best) {
+				best, bestD2 = i, d2
+			}
+		}
+		for r := 0; len(remaining) > 16 && r <= maxRing; r++ {
 			for dx := -r; dx <= r; dx++ {
 				for dy := -r; dy <= r; dy++ {
 					if r > 0 && dx != -r && dx != r && dy != -r && dy != r {
 						continue
 					}
-					for _, ref := range grid[cellKey{curCell.cx + dx, curCell.cy + dy}] {
-						p, ok := remaining[ref.idx]
-						if !ok {
-							continue
-						}
-						pt := p[0]
-						if ref.rev {
-							pt = p[len(p)-1]
-						}
-						ddx, ddy := pt.x-current.x, pt.y-current.y
-						if d2 := ddx*ddx + ddy*ddy; d2 < bestD2 {
-							best, reverse, bestD2 = ref.idx, ref.rev, d2
-							if foundAtRing < 0 {
-								foundAtRing = r
-							}
+					for _, i := range grid[cellKey{curCell.cx + dx, curCell.cy + dy}] {
+						if remaining[strokeIndex(i)] {
+							consider(i)
 						}
 					}
 				}
 			}
-			// Check one extra ring after first hit because a corner cell in ring r+1 can be closer than a diagonal cell in ring r.
-			if foundAtRing >= 0 && r > foundAtRing {
+			// Unvisited cells are at least r cell widths away.
+			if bestD2 <= float64(r*r)*cellSize*cellSize {
 				break
 			}
 		}
-
-		if best < 0 {
-			for i, p := range remaining {
-				ddx0, ddy0 := p[0].x-current.x, p[0].y-current.y
-				if d2 := ddx0*ddx0 + ddy0*ddy0; d2 < bestD2 {
-					best, reverse, bestD2 = i, false, d2
-				}
-				last := p[len(p)-1]
-				ddx1, ddy1 := last.x-current.x, last.y-current.y
-				if d2 := ddx1*ddx1 + ddy1*ddy1; d2 < bestD2 {
-					best, reverse, bestD2 = i, true, d2
+		if bestD2 > maxRing*maxRing*cellSize*cellSize {
+			for i := range remaining {
+				consider(i)
+				if i < reversible {
+					consider(^i)
 				}
 			}
 		}
-
-		p := remaining[best]
-		delete(remaining, best)
-		if reverse {
-			for i, j := 0, len(p)-1; i < j; i, j = i+1, j-1 {
-				p[i], p[j] = p[j], p[i]
-			}
-		}
-		out = append(out, p)
-		order = append(order, best)
-		current = p[len(p)-1]
+		delete(remaining, strokeIndex(best))
+		order[step] = best
+		_, current = strokeEnds(paths, best)
 	}
-	return out, order, nil
+	return nil
 }
 
 func samePoint(a, b point) bool { return math.Hypot(a.x-b.x, a.y-b.y) < 1e-7 }
