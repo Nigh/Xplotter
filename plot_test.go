@@ -326,6 +326,18 @@ func TestArcToleranceControlsSegmentReduction(t *testing.T) {
 	}
 }
 
+func TestSubGridArcDoesNotBecomeFullCircle(t *testing.T) {
+	var line []point
+	for i := range 5 {
+		a := float64(i) * math.Pi / 8
+		line = append(line, point{10 + .0004*math.Cos(a), 10 + .0004*math.Sin(a)})
+	}
+	arcs, err := fitBoundedArcs(t.Context(), line, .045, rect{0, 0, 20, 20}, nil)
+	if err != nil || len(arcs) != 0 {
+		t.Fatalf("collapsed XY would command full circle: %v, %v", arcs, err)
+	}
+}
+
 func TestArcFittingRejectsSharpCornersAndUnsafeBulges(t *testing.T) {
 	bounds := rect{minX: 0, minY: 0, maxX: 256, maxY: 256}
 	corner := []point{{10, 10}, {20, 10}, {20, 20}, {20, 30}}
