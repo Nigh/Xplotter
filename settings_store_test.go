@@ -16,10 +16,12 @@ func TestAppSettingsStoreRoundTrip(t *testing.T) {
 	want.Contrast = 1.4
 	want.Denoise = 1.25
 	want.ArcTolerance = 0.125
+	want.HatchSpacing, want.HatchMaxSpacing = 1.15, 12.75
 	want.HatchInsetMultiplier = 1.75
 	want.PenDownZ = 90
 	want.PenUpZ = 94
 	want.OutlineFirst = true
+	want.Adaptive = true
 	want.ContourPasses = 3
 
 	path := filepath.Join(t.TempDir(), "Xplotter", "settings.json")
@@ -90,6 +92,29 @@ func TestAppSettingsMissingFileUsesDefaultsAndRejectsInvalidValues(t *testing.T)
 	}
 }
 
+func TestSettingsHatchSpacingMigration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	for _, tc := range []struct {
+		data string
+		want float64
+	}{
+		{`{"hatch_spacing":1.25}`, 5},
+		{`{"hatch_spacing":4,"hatch_max_spacing":0}`, 16},
+		{`{"hatch_spacing":0.2,"hatch_max_spacing":0.2}`, .2},
+		{`{"hatch_spacing":2,"hatch_max_spacing":1.95}`, 0},
+		{`{"hatch_max_spacing":-1}`, 0},
+		{`{"hatch_max_spacing":16.05}`, 0},
+	} {
+		if err := os.WriteFile(path, []byte(tc.data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := readAppSettingsFile(path)
+		if (err != nil) != (tc.want == 0) || err == nil && got.HatchMaxSpacing != tc.want {
+			t.Fatalf("%s: max spacing = %g, err = %v", tc.data, got.HatchMaxSpacing, err)
+		}
+	}
+}
+
 func TestAppSettingsRejectsHatchInsetMultiplierOutsideRange(t *testing.T) {
 	for _, value := range []float64{minHatchInsetMultiplier - .01, maxHatchInsetMultiplier + .01} {
 		settings := defaultAppSettings()
@@ -124,6 +149,7 @@ func TestAppSettingsRestoreIntoSignals(t *testing.T) {
 	want.RegionAngle, want.StrokeStyle = "按灰度", "居中单线"
 	want.Denoise = 2
 	want.ArcTolerance = 0.12
+	want.HatchSpacing, want.HatchMaxSpacing = .65, 2.85
 	want.HatchInsetMultiplier = 1.5
 	want.PenDownZ = 89.5
 	want.PenUpZ = 94.5
@@ -151,6 +177,7 @@ func TestAppSettingsRestoreIntoSignals(t *testing.T) {
 		state.byRegion.Peek() != want.ByRegion || state.protectText.Peek() != want.ProtectText ||
 		state.regionAngle.Peek() != want.RegionAngle || state.strokeStyle.Peek() != want.StrokeStyle ||
 		state.denoise.Peek() != want.Denoise || state.arcTolerance.Peek() != want.ArcTolerance ||
+		state.hatchSpacing.Peek() != want.HatchSpacing || state.hatchMaxSpacing.Peek() != want.HatchMaxSpacing ||
 		state.hatchInsetMultiplier.Peek() != want.HatchInsetMultiplier ||
 		state.penDownZ.Peek() != want.PenDownZ || state.penUpZ.Peek() != want.PenUpZ {
 		t.Fatalf("restored values: mode=%q brightness=%v denoise=%v arc-tolerance=%v hatch-inset=%v pen-down=%v pen-up=%v",

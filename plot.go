@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -43,6 +44,8 @@ const (
 )
 
 type traceOptions struct {
+	Adaptive                   bool
+	Pressure                   pressureTones
 	ContourPasses              int
 	StrokeStyle, RegionAngle   string
 	ProtectText, ShowClasses   bool
@@ -54,6 +57,7 @@ type traceOptions struct {
 	CrossHatch                 bool
 	WidthMM, HeightMM          float64
 	HatchSpacingMM, PenWidthMM float64
+	HatchMaxSpacingMM          float64
 	HatchAngleDeg              float64
 	HatchInsetMultiplier       float64
 	EdgeThreshold              float64
@@ -78,6 +82,7 @@ type plotConfig struct {
 	ArcTolerance                float64
 	MinStrokeMM                 float64
 	PenDownZ, PenUpZ, CurrentZ  float64
+	Pressure                    pressureProfile
 	DrawFeed, TravelFeed, ZFeed float64
 	CenterAtCurrentXY           bool
 	OutlineFirst                bool
@@ -89,6 +94,7 @@ func defaultPlotConfig() plotConfig {
 		PaperX: 0, PaperY: 0, ImageX: 0, ImageY: 0, ImageWidth: 256, ImageHeight: 256,
 		ImageScale: 1, Margin: 5, PenWidth: .35, ArcTolerance: defaultArcToleranceMM,
 		MinStrokeMM: defaultMinStrokeMM,
+		Pressure:    pressureProfile{pressureTones: pressureTones{Count: 1}},
 		PenDownZ:    0, PenUpZ: 4, CurrentZ: 90, DrawFeed: 1200, TravelFeed: 3000, ZFeed: 1200,
 	}
 }
@@ -113,7 +119,7 @@ func outlineClearance(currentZ, penUpZ, bedSize float64) (float64, error) {
 		currentZ < 0 || currentZ > bedSize || penUpZ < 0 || penUpZ+outlineExtraZ > bedSize {
 		return 0, errors.New("outline clearance exceeds printer Z range")
 	}
-	return math.Max(currentZ, penUpZ+outlineExtraZ), nil
+	return penUpZ + outlineExtraZ, nil
 }
 
 func outlineRectangle(paths [][]point) ([5]point, error) {
@@ -154,8 +160,11 @@ func fitImageToPaper(width, height int, cfg plotConfig) imagePlacement {
 }
 
 type plotPreview struct {
+	geometry            *plotGeometry
+	orderDirty          bool
 	RegionIDs           []int
 	Paths               [][]point // ordered printer positions used by drawing and travel preview
+	PathZ               []float64 // absolute pen-down Z in output order; nil uses PenDownZ
 	ArcPaths            [][]fittedArc
 	ContourPaths        [][]point
 	ContourArcPaths     [][]fittedArc
@@ -171,9 +180,9 @@ type plotPreview struct {
 
 type plotJob struct {
 	Paths      [][]point // nozzle positions in machine millimetres
+	PathZ      []float64
 	ArcPaths   [][]fittedArc
 	Config     plotConfig
-	DrawBorder bool
 	ArcFitting bool
 }
 
@@ -200,153 +209,15 @@ func (cfg plotConfig) placementOffset() point {
 }
 
 func preparePlotGrouped(ctx context.Context, localPaths [][]point, contourCount int, cfg plotConfig) (plotPreview, error) {
-	return prepareRegions(ctx, localPaths, contourCount, cfg, nil, false)
+	return prepareRegions(ctx, localPaths, contourCount, cfg, nil, nil, false)
 }
 
-func prepareRegions(ctx context.Context, localPaths [][]point, contourCount int, cfg plotConfig, ids []int, byRegion bool) (plotPreview, error) {
-	var result plotPreview
-	if ctx == nil {
-		return result, errors.New("nil plot context")
+func prepareRegions(ctx context.Context, localPaths [][]point, contourCount int, cfg plotConfig, ids []int, levels []uint8, byRegion bool) (plotPreview, error) {
+	part := plotComponent{
+		trace: &traceResult{Paths: localPaths, ContourCount: contourCount, ids: ids, levels: levels},
+		frame: artworkLayer{x: cfg.ImageX, y: cfg.ImageY, w: cfg.ImageWidth, h: cfg.ImageHeight},
 	}
-	if err := ctx.Err(); err != nil {
-		return result, err
-	}
-	if err := validateConfig(cfg); err != nil {
-		return result, err
-	}
-	if len(localPaths) == 0 {
-		return result, ErrNoPaths
-	}
-	if contourCount < 0 || contourCount > len(localPaths) {
-		return result, errors.New("invalid contour path count")
-	}
-	if len(ids) > 0 && len(ids) != len(localPaths)-contourCount {
-		return result, errors.New("invalid hatch region count")
-	}
-	var clippedIDs []int
-	bounds, boundsValid := plotBounds(cfg)
-	if !boundsValid {
-		return result, fmt.Errorf("work area and safe bed area do not overlap")
-	}
-	offset := cfg.placementOffset()
-	contours := make([][]point, 0, contourCount)
-	hatches := make([][]point, 0, len(localPaths)-contourCount)
-	outContours, outHatches := make([][]point, 0), make([][]point, 0)
-	// Keep enough samples that simplification alone doesn't flatten a curve
-	// into chords wider than the arc fitter's error budget.
-	simplifyTolerance := math.Min(cfg.PenWidth/4, cfg.ArcTolerance/2)
-	for pathIndex, local := range localPaths {
-		if err := ctx.Err(); err != nil {
-			return result, err
-		}
-		if len(local) < 2 {
-			continue
-		}
-		mapped := make([]point, len(local))
-		for i, p := range local {
-			if i&8191 == 0 {
-				if err := ctx.Err(); err != nil {
-					return result, err
-				}
-			}
-			if !finite(p.x) || !finite(p.y) || p.x < -1e-6 || p.y < -1e-6 || p.x > cfg.ImageWidth+1e-6 || p.y > cfg.ImageHeight+1e-6 {
-				return result, fmt.Errorf("path coordinate outside image or not finite")
-			}
-			mapped[i] = point{cfg.ImageX + p.x + offset.x, cfg.ImageY + p.y + offset.y}
-		}
-		mapped, err := simplify(ctx, mapped, simplifyTolerance)
-		if err != nil {
-			return result, err
-		}
-		in, out, err := clipPolyline(ctx, mapped, bounds)
-		if err != nil {
-			return result, err
-		}
-		if pathIndex < contourCount {
-			contours = append(contours, in...)
-			outContours = append(outContours, out...)
-		} else {
-			for _, stroke := range in {
-				if cfg.MinStrokeMM > 0 && polylineLength(stroke) < cfg.MinStrokeMM {
-					continue
-				}
-				hatches = append(hatches, stroke)
-				if len(ids) > 0 {
-					clippedIDs = append(clippedIDs, ids[pathIndex-contourCount])
-				}
-			}
-			outHatches = append(outHatches, out...)
-		}
-	}
-	if cfg.MinStrokeMM > 0 {
-		contours = filterShortPaths(contours, cfg.MinStrokeMM)
-	}
-	inside := make([][]point, 0, len(contours)+len(hatches))
-	inside = append(inside, contours...)
-	inside = append(inside, hatches...)
-	var err error
-	var order []int
-	start := point{cfg.CurrentX, cfg.CurrentY}
-	if byRegion && len(clippedIDs) > 0 {
-		inside, order, err = orderRegions(ctx, inside, len(contours), clippedIDs, start, cfg.OutlineFirst)
-	} else if cfg.OutlineFirst && len(contours) > 0 && len(hatches) > 0 {
-		inside, order, err = optimizeOrder(ctx, inside, pathIndices(inside), start, len(contours), nil)
-	} else {
-		inside, order, err = orderPaths(ctx, inside, start)
-	}
-	if err != nil {
-		return result, err
-	}
-	var orderedIDs []int
-	if len(clippedIDs) > 0 {
-		orderedIDs = make([]int, len(inside))
-		for i, j := range order {
-			if j >= len(contours) {
-				orderedIDs[i] = clippedIDs[j-len(contours)]
-			}
-		}
-	}
-	if len(inside) == 0 && len(outContours)+len(outHatches) == 0 {
-		return result, ErrNoPaths
-	}
-	arcPaths, err := fitArcPaths(ctx, inside, cfg.ArcTolerance, bounds, boundsValid)
-	if err != nil {
-		return result, err
-	}
-	// Fit once in drawing direction: a reversed stroke can split differently.
-	groupedArcs := arcPaths
-	if len(order) > 0 {
-		groupedArcs = make([][]fittedArc, len(order))
-		for i, original := range order {
-			groupedArcs[original] = arcPaths[i]
-		}
-	}
-	contourArcPaths, hatchArcPaths := groupedArcs[:len(contours)], groupedArcs[len(contours):]
-	segmentsBefore, err := segmentCount(ctx, inside)
-	if err != nil {
-		return result, err
-	}
-	segmentsAfter, err := segmentCountWithArcs(ctx, inside, arcPaths)
-	if err != nil {
-		return result, err
-	}
-	outSegments, err := segmentCount(ctx, outContours)
-	if err != nil {
-		return result, err
-	}
-	hatchSegments, err := segmentCount(ctx, outHatches)
-	if err != nil {
-		return result, err
-	}
-	outSegments += hatchSegments
-	result = plotPreview{
-		RegionIDs: orderedIDs,
-		Paths:     inside, ArcPaths: arcPaths, ContourPaths: contours, ContourArcPaths: contourArcPaths,
-		HatchPaths: hatches, HatchArcPaths: hatchArcPaths,
-		OutOfBoundsContours: outContours, OutOfBoundsHatches: outHatches,
-		OutSegments: outSegments, SegmentsBefore: segmentsBefore, SegmentsAfter: segmentsAfter, Config: cfg,
-	}
-	return result, nil
+	return prepareComponents(ctx, []plotComponent{part}, cfg, byRegion, plotPreview{})
 }
 
 func newPlotJob(preview plotPreview, approveClipped bool) (plotJob, error) {
@@ -356,7 +227,12 @@ func newPlotJob(preview plotPreview, approveClipped bool) (plotJob, error) {
 	if preview.OutSegments > 0 && !approveClipped {
 		return plotJob{}, ErrUnapprovedCut
 	}
-	job := plotJob{Config: preview.Config, Paths: clonePaths(preview.Paths), ArcPaths: cloneArcPaths(preview.ArcPaths), ArcFitting: true}
+	var err error
+	preview, err = preview.ordered(context.Background())
+	if err != nil {
+		return plotJob{}, err
+	}
+	job := plotJob{Config: preview.Config, Paths: clonePaths(preview.Paths), PathZ: slices.Clone(preview.PathZ), ArcPaths: cloneArcPaths(preview.ArcPaths), ArcFitting: true}
 	if err := validateJob(job); err != nil {
 		return plotJob{}, err
 	}
@@ -382,20 +258,39 @@ func validateConfig(c plotConfig) error {
 	if c.DrawFeed <= 0 || c.DrawFeed > maxDrawFeed || c.TravelFeed <= 0 || c.TravelFeed > maxTravelFeed || c.ZFeed <= 0 || c.ZFeed > 1200 {
 		return fmt.Errorf("feed rate exceeds safe limit")
 	}
-	return nil
+	return c.Pressure.validate(c.PenDownZ, c.BedSize)
 }
 
 func validateDrawingHeights(c plotConfig) error {
-	if !validPenHeights(c.PenDownZ, c.PenUpZ, c.BedSize) {
-		return errors.New("绘制时抬笔 Z 必须比落笔 Z 至少高 0.5 mm")
+	if err := c.checkPressure(); err != nil {
+		return err
 	}
 	if c.PenUpZ+finalPenLiftMM > c.BedSize {
 		return errors.New("抬笔 Z 上方不足 20 mm")
 	}
-	if plotHomeZ < c.PenDownZ {
+	if plotHomeZ < c.pressureZ(c.Pressure.Count-1) {
 		return errors.New("自动归位 Z90 低于落笔高度")
 	}
 	return nil
+}
+
+func validatePathZ(c plotConfig, pathZ []float64, count int) error {
+	if pathZ != nil && len(pathZ) != count {
+		return errors.New("落笔高度与路径数量不一致")
+	}
+	for _, z := range pathZ {
+		if !validPenHeights(z, c.PenUpZ, c.BedSize) || z > plotHomeZ {
+			return errors.New("落笔 Z 须在 0 至 90 mm 之间，且低于抬笔 Z 至少 0.5 mm")
+		}
+	}
+	return nil
+}
+
+func (job plotJob) downZ(index int) float64 {
+	if job.PathZ != nil {
+		return job.PathZ[index]
+	}
+	return job.Config.PenDownZ
 }
 
 func validateJob(job plotJob) error {
@@ -403,6 +298,9 @@ func validateJob(job plotJob) error {
 		return err
 	}
 	if err := validateDrawingHeights(job.Config); err != nil {
+		return err
+	}
+	if err := validatePathZ(job.Config, job.PathZ, len(job.Paths)); err != nil {
 		return err
 	}
 	for _, poly := range job.Paths {
@@ -428,38 +326,15 @@ const (
 	plotHomeZ      = 90.0
 )
 
-func drawingPaths(job plotJob) ([][]point, error) {
-	if !job.DrawBorder {
-		return job.Paths, nil
-	}
-	border, err := outlineRectangle(job.Paths)
-	if err != nil {
-		return nil, err
-	}
-	paths := make([][]point, 1, len(job.Paths)+1)
-	paths[0] = border[:]
-	return append(paths, job.Paths...), nil
-}
-func arcPathsForJob(job plotJob, paths [][]point) ([][]fittedArc, error) {
+func arcPathsForJob(job plotJob) ([][]fittedArc, error) {
 	if !job.ArcFitting {
 		return nil, nil
 	}
-	bounds, boundsValid := plotBounds(job.Config)
-	tolerance := job.Config.ArcTolerance
-	if !job.DrawBorder && len(job.ArcPaths) == len(paths) {
+	if len(job.ArcPaths) == len(job.Paths) {
 		return job.ArcPaths, nil
 	}
-	if job.DrawBorder && len(job.ArcPaths) == len(job.Paths) && len(paths) == len(job.Paths)+1 {
-		out := make([][]fittedArc, len(paths))
-		var err error
-		out[0], err = fitPathArcs(context.Background(), paths[0], tolerance, bounds, boundsValid)
-		if err != nil {
-			return nil, err
-		}
-		copy(out[1:], job.ArcPaths)
-		return out, nil
-	}
-	return fitArcPaths(context.Background(), paths, tolerance, bounds, boundsValid)
+	bounds, boundsValid := plotBounds(job.Config)
+	return fitArcPaths(context.Background(), job.Paths, job.Config.ArcTolerance, bounds, boundsValid)
 }
 
 func fitArcPaths(ctx context.Context, paths [][]point, tolerance float64, bounds rect, boundsValid bool) ([][]fittedArc, error) {
@@ -478,7 +353,14 @@ func fitArcPaths(ctx context.Context, paths [][]point, tolerance float64, bounds
 }
 
 func fitPathArcs(ctx context.Context, poly []point, tolerance float64, bounds rect, boundsValid bool) ([]fittedArc, error) {
-	if len(poly) < 4 || tolerance <= 0 || !boundsValid {
+	if !boundsValid {
+		return nil, nil
+	}
+	return fitBoundedArcs(ctx, poly, tolerance, bounds, nil)
+}
+
+func fitBoundedArcs(ctx context.Context, poly []point, tolerance float64, bounds rect, limited *bool) ([]fittedArc, error) {
+	if len(poly) < 4 || tolerance <= 0 {
 		return nil, nil
 	}
 	maxRadius := 4 * math.Max(bounds.maxX-bounds.minX, bounds.maxY-bounds.minY)
@@ -489,7 +371,7 @@ func fitPathArcs(ctx context.Context, poly []point, tolerance float64, bounds re
 				return nil, err
 			}
 		}
-		arc, ok, err := fitArcAt(ctx, poly, start, tolerance, maxRadius, bounds)
+		arc, ok, err := fitArcAt(ctx, poly, start, tolerance, maxRadius, bounds, limited)
 		if err != nil {
 			return nil, err
 		}
@@ -503,7 +385,7 @@ func fitPathArcs(ctx context.Context, poly []point, tolerance float64, bounds re
 	return arcs, nil
 }
 
-func fitArcAt(ctx context.Context, poly []point, start int, tolerance, maxRadius float64, bounds rect) (fittedArc, bool, error) {
+func fitArcAt(ctx context.Context, poly []point, start int, tolerance, maxRadius float64, bounds rect, limited *bool) (fittedArc, bool, error) {
 	// Start beyond the first few (often nearly collinear) samples. Grow
 	// geometrically, then refine the last span without refitting every prefix.
 	best := fittedArc{}
@@ -513,6 +395,10 @@ func fitArcAt(ctx context.Context, poly []point, start int, tolerance, maxRadius
 		arc, ok, err := fitArcSpan(ctx, poly, start, end, tolerance, maxRadius, bounds)
 		if err != nil {
 			return fittedArc{}, false, err
+		}
+		if !ok && arc.radius != 0 && limited != nil {
+			// A previously rejected bulge might become legal after translation.
+			*limited = true
 		}
 		if ok {
 			best, low = arc, end
@@ -593,20 +479,26 @@ func fitArcSpan(ctx context.Context, poly []point, start, end int, tolerance, ma
 	return arc, arcWithinBounds(arc, bounds), nil
 }
 
-func arcWithinBounds(arc fittedArc, bounds rect) bool {
-	if !pointInRect(bounds, arc.startPoint) || !pointInRect(bounds, arc.endPoint) {
-		return false
-	}
+func (r *rect) include(p point) {
+	r.minX, r.minY = min(r.minX, p.x), min(r.minY, p.y)
+	r.maxX, r.maxY = max(r.maxX, p.x), max(r.maxY, p.y)
+}
+
+func (r *rect) includeArc(arc fittedArc) {
+	r.include(arc.startPoint)
+	r.include(arc.endPoint)
 	startAngle := math.Atan2(arc.startPoint.y-arc.center.y, arc.startPoint.x-arc.center.x)
 	for _, angle := range [...]float64{0, math.Pi / 2, math.Pi, 3 * math.Pi / 2} {
 		if angleOnArc(angle, startAngle, arc.sweep) {
-			p := point{arc.center.x + arc.radius*math.Cos(angle), arc.center.y + arc.radius*math.Sin(angle)}
-			if !pointInRect(bounds, p) {
-				return false
-			}
+			r.include(point{arc.center.x + arc.radius*math.Cos(angle), arc.center.y + arc.radius*math.Sin(angle)})
 		}
 	}
-	return true
+}
+
+func arcWithinBounds(arc fittedArc, bounds rect) bool {
+	r := rect{arc.startPoint.x, arc.startPoint.y, arc.startPoint.x, arc.startPoint.y}
+	r.includeArc(arc)
+	return pointInRect(bounds, point{r.minX, r.minY}) && pointInRect(bounds, point{r.maxX, r.maxY})
 }
 
 func pointInRect(bounds rect, p point) bool {
@@ -633,10 +525,6 @@ func writeGCode(w io.Writer, job plotJob, standalone bool) error {
 	if err := validateJob(job); err != nil {
 		return err
 	}
-	paths, err := drawingPaths(job)
-	if err != nil {
-		return err
-	}
 	c := job.Config
 	finalZ := c.PenUpZ + finalPenLiftMM
 	lines := []string{"; Xplotter pen plot", "M104 S0", "M140 S0", "M106 S0", "M17", "G90"}
@@ -653,17 +541,17 @@ func writeGCode(w io.Writer, job plotJob, standalone bool) error {
 			return err
 		}
 	}
-	arcPaths, err := arcPathsForJob(job, paths)
+	arcPaths, err := arcPathsForJob(job)
 	if err != nil {
 		return err
 	}
-	for i, poly := range paths {
+	for i, poly := range job.Paths {
 		travelZ := c.PenUpZ
 		if i == 0 {
 			travelZ = initialSafeZ
 		}
 		first := poly[0]
-		if _, err := fmt.Fprintf(w, "G0 Z%.3f F%.0f\nG0 X%.3f Y%.3f F%.0f\nG1 Z%.3f F%.0f\n", travelZ, c.ZFeed, first.x, first.y, c.TravelFeed, c.PenDownZ, c.ZFeed); err != nil {
+		if _, err := fmt.Fprintf(w, "G0 Z%.3f F%.0f\nG0 X%.3f Y%.3f F%.0f\nG1 Z%.3f F%.0f\n", travelZ, c.ZFeed, first.x, first.y, c.TravelFeed, job.downZ(i), c.ZFeed); err != nil {
 			return err
 		}
 		arcIndex := 0
@@ -895,23 +783,22 @@ func estimateSeconds(job plotJob) int {
 	if len(job.Paths) == 0 || job.Config.DrawFeed <= 0 || job.Config.TravelFeed <= 0 || job.Config.ZFeed <= 0 {
 		return 0
 	}
-	paths, err := drawingPaths(job)
+	if err := validatePathZ(job.Config, job.PathZ, len(job.Paths)); err != nil {
+		return 0
+	}
+	arcPaths, err := arcPathsForJob(job)
 	if err != nil {
 		return 0
 	}
-	arcPaths, err := arcPathsForJob(job, paths)
-	if err != nil {
-		return 0
-	}
-	seconds := 0.0
+	// Only the initial approach uses the higher of current and pen-up Z.
+	seconds := math.Abs(job.Config.CurrentZ-job.Config.PenUpZ) / job.Config.ZFeed * 60
 	previous := point{job.Config.CurrentX, job.Config.CurrentY}
-	for pathIndex, poly := range paths {
+	for pathIndex, poly := range job.Paths {
 		if len(poly) < 2 {
 			continue
 		}
 		seconds += math.Hypot(poly[0].x-previous.x, poly[0].y-previous.y) / job.Config.TravelFeed * 60
-		safeZ := math.Max(job.Config.CurrentZ, job.Config.PenUpZ)
-		seconds += 2 * (safeZ - job.Config.PenDownZ) / job.Config.ZFeed * 60
+		seconds += 2 * (job.Config.PenUpZ - job.downZ(pathIndex)) / job.Config.ZFeed * 60
 		var arcs []fittedArc
 		if job.ArcFitting {
 			arcs = arcPaths[pathIndex]
@@ -950,7 +837,7 @@ func simplify(ctx context.Context, poly []point, tolerance float64) ([]point, er
 			if err != nil {
 				return nil, err
 			}
-			return append(first, second[1:]...), nil
+			return append(slices.Clip(first), second[1:]...), nil
 		}
 		return poly, nil
 	}
@@ -1234,8 +1121,8 @@ func assemblePolylines(ctx context.Context, paths [][]point, tolMM float64) ([][
 	return out, nil
 }
 
-func orderPaths(ctx context.Context, paths [][]point, current point) ([][]point, []int, error) {
-	return optimizeOrder(ctx, paths, pathIndices(paths), current, 0, nil)
+func orderPaths(ctx context.Context, paths [][]point, current point) ([]int, error) {
+	return optimizeOrder(ctx, paths, pathIndices(paths), current, 0, nil, nil)
 }
 
 func pathIndices(paths [][]point) []int {

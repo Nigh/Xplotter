@@ -3,11 +3,10 @@ package main
 import (
 	"context"
 	"math"
-	"slices"
 )
 
 // Each proxy exposes the first entry and final exit to the travel planner.
-func orderRegions(ctx context.Context, paths [][]point, contours int, ids []int, start point, outlinesFirst bool) ([][]point, []int, error) {
+func orderRegions(ctx context.Context, paths [][]point, contours int, ids []int, isolated []bool, start point, outlinesFirst bool) ([]int, error) {
 	order := make([]int, 0, len(paths))
 	var entries [][]point
 	current := start
@@ -24,7 +23,7 @@ func orderRegions(ctx context.Context, paths [][]point, contours int, ids []int,
 	var groups [][]int
 	for i, id := range ids {
 		if i&4095 == 0 && ctx.Err() != nil {
-			return nil, nil, ctx.Err()
+			return nil, ctx.Err()
 		}
 		j, ok := index[id]
 		if !ok {
@@ -40,7 +39,7 @@ func orderRegions(ctx context.Context, paths [][]point, contours int, ids []int,
 	}
 	sequence := pathIndices(entries)
 	if err := orderEntries(ctx, entries, sequence, current, reversible); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	for _, i := range sequence {
 		if i < reversible {
@@ -68,7 +67,7 @@ func orderRegions(ctx context.Context, paths [][]point, contours int, ids []int,
 		}
 		break
 	}
-	return optimizeOrder(ctx, paths, order, start, contours, ids)
+	return optimizeOrder(ctx, paths, order, start, contours, ids, isolated)
 }
 
 // The preview counts gaps only. Also protect the move from the current
@@ -107,27 +106,38 @@ func routeCost(paths [][]point, route []int, offset, count int, prev, next point
 
 // A regional pass is a run of parallel scan lines. Opposite directions
 // belong to the same pass; cross-hatching must stay after primary strokes.
-func samePass(paths [][]point, i, j, contours int, ids []int) bool {
+func samePass(paths [][]point, i, j, contours int, ids []int, isolated []bool) bool {
 	i, j = strokeIndex(i), strokeIndex(j)
 	if i < contours || j < contours {
 		return i < contours && j < contours
 	}
+	if len(isolated) != 0 && (isolated[i-contours] || isolated[j-contours]) {
+		return false
+	}
 	if len(ids) == 0 {
 		return true
 	}
-	if ids[i-contours] != ids[j-contours] {
-		return false
+	return ids[i-contours] == ids[j-contours] && parallelHatches(paths[i], paths[j])
+}
+
+// The first leg, not the chord across a Z, identifies the scan direction.
+func parallelHatches(a, b []point) bool {
+	direction := func(line []point) (float64, float64) {
+		for i := 1; i < len(line); i++ {
+			if !samePoint(line[i-1], line[i]) {
+				return line[i].x - line[i-1].x, line[i].y - line[i-1].y
+			}
+		}
+		return 0, 0
 	}
-	a, b := strokeEnds(paths, i)
-	c, d := strokeEnds(paths, j)
-	x, y := b.x-a.x, b.y-a.y
-	u, v := d.x-c.x, d.y-c.y
-	return math.Abs(x*v-y*u) <= 1e-7*math.Abs(x*u+y*v)
+	x, y := direction(a)
+	u, v := direction(b)
+	return (x != 0 || y != 0) && (u != 0 || v != 0) && math.Abs(x*v-y*u) <= 1e-7*math.Abs(x*u+y*v)
 }
 
 // Optimize each legal run without changing its neighbors. A nearest-end
 // route can be worse than an existing zigzag, so compare both boundaries.
-func optimizeOrder(ctx context.Context, paths [][]point, order []int, start point, contours int, ids []int) ([][]point, []int, error) {
+func optimizeOrder(ctx context.Context, paths [][]point, order []int, start point, contours int, ids []int, isolated []bool) ([]int, error) {
 	n := len(order)
 	before := func(i int) point {
 		if i == 0 {
@@ -146,17 +156,17 @@ func optimizeOrder(ctx context.Context, paths [][]point, order []int, start poin
 	var candidate []int
 	for lo := 0; lo < n; {
 		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		hi := lo + 1
-		for hi < n && samePass(paths, order[lo], order[hi], contours, ids) {
+		for hi < n && samePass(paths, order[lo], order[hi], contours, ids, isolated) {
 			hi++
 		}
 		if hi-lo > 1 {
 			run := order[lo:hi]
 			candidate = append(candidate[:0], run...)
 			if err := orderEntries(ctx, paths, candidate, before(lo), len(paths)); err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			prev, next := before(lo), after(hi)
 			if routeCost(paths, candidate, lo, n, prev, next).improves(routeCost(paths, run, lo, n, prev, next)) {
@@ -172,9 +182,9 @@ func optimizeOrder(ctx context.Context, paths [][]point, order []int, start poin
 	end := n
 	for i := n - 1; i >= 0; i-- {
 		if i&255 == 0 && ctx.Err() != nil {
-			return nil, nil, ctx.Err()
+			return nil, ctx.Err()
 		}
-		if i+1 < n && !samePass(paths, order[i], order[i+1], contours, ids) {
+		if i+1 < n && !samePass(paths, order[i], order[i+1], contours, ids, isolated) {
 			end = i + 1
 		}
 		prev := before(i)
@@ -194,15 +204,6 @@ func optimizeOrder(ctx context.Context, paths [][]point, order []int, start poin
 		}
 	}
 
-	// Only now orient the shared clipped geometry. Fit arcs later in this
-	// direction and return unsigned indices for layer and region lookups.
-	out := make([][]point, n)
-	for k, idx := range order {
-		i := strokeIndex(idx)
-		out[k], order[k] = paths[i], i
-		if idx < 0 {
-			slices.Reverse(out[k])
-		}
-	}
-	return out, order, nil
+	// Leave shared clipped geometry untouched; negative indices request reversal.
+	return order, nil
 }

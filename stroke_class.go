@@ -17,17 +17,60 @@ const (
 	smallMark
 )
 
+var pressureColors = [4]color.NRGBA{
+	{109, 40, 217, 160},
+	{219, 39, 119, 160},
+	{5, 150, 105, 160},
+	{234, 179, 8, 160},
+}
+
+func classPalette() color.Palette {
+	return color.Palette{
+		color.White,
+		color.NRGBA{37, 99, 235, 175},
+		color.NRGBA{234, 88, 12, 190},
+		color.NRGBA{5, 150, 105, 135},
+	}
+}
+
 func classBitmap(r traceRaster, classes []uint8) image.Image {
 	// Share the finished classification buffer, skipping the sentinel frame.
 	return &image.Paletted{
 		Pix: classes[r.w+1:], Stride: r.w, Rect: image.Rect(0, 0, r.w-2, r.h-2),
-		Palette: color.Palette{
-			color.White,
-			color.NRGBA{37, 99, 235, 175},
-			color.NRGBA{234, 88, 12, 190},
-			color.NRGBA{5, 150, 105, 135},
-		},
+		Palette: classPalette(),
 	}
+}
+
+func pressureClassBitmap(r traceRaster, classes []uint8, excluded []bool, opt traceOptions) image.Image {
+	if opt.Pressure.Count <= 1 {
+		return classBitmap(r, classes)
+	}
+
+	// Keep the original entries for paper and ink excluded from hatching.
+	// Each pressure adds a stroke, text and fill triplet in class order.
+	palette := classPalette()
+	for _, c := range pressureColors[:opt.Pressure.Count] {
+		for _, ink := range palette[classStroke:classFill] {
+			base := ink.(color.NRGBA)
+			tint := func(v, b uint8) uint8 { return uint8((2*int(v) + int(b)) / 3) }
+			palette = append(palette, color.NRGBA{tint(c.R, base.R), tint(c.G, base.G), tint(c.B, base.B), base.A})
+		}
+		palette = append(palette, c)
+	}
+
+	img := image.NewPaletted(image.Rect(0, 0, r.w-2, r.h-2), palette)
+	for y := 1; y < r.h-1; y++ {
+		row := img.Pix[(y-1)*img.Stride:][:img.Stride]
+		for x := range row {
+			i := y*r.w + x + 1
+			class := classes[i]
+			if class != classPaper && (excluded == nil || !excluded[i]) {
+				class += (1 + opt.Pressure.level(r.lum[i])) * classFill
+			}
+			row[x] = class
+		}
+	}
+	return img
 }
 
 // Chessboard distance to paper or a contrast boundary. A square of radius

@@ -79,7 +79,10 @@ func TestPreprocessDragShowsOnlyLiveUnderlayAndRestoresLayers(t *testing.T) {
 
 	a.finalPreview.Set(true)
 	tt.Frame()
-	paper := pixel()
+	original := pixel()
+	if original.R > 5 || original.G > 5 || original.B > 5 {
+		t.Fatalf("no final layers selected: expected black original, got %v", original)
+	}
 	tt.PressButton(center, 0, 1)
 	if pixel() != gray {
 		t.Fatal("final preview suppressed the held slider's underlay")
@@ -89,19 +92,96 @@ func TestPreprocessDragShowsOnlyLiveUnderlayAndRestoresLayers(t *testing.T) {
 	previous := a.underlayBitmap.Peek()
 	tt.MoveTo(to)
 	settle(previous)
-	if got := pixel(); got.R <= gray.R+20 || got.R >= paper.R || got.G > got.R+5 {
+	if got := pixel(); got.R <= gray.R+20 || got.R >= 245 || got.G > got.R+5 {
 		t.Fatalf("brightness did not update the held preview: %v to %v", gray, got)
 	}
 	to.X = slider.Bounds.X + slider.Bounds.W + 10
 	tt.MoveTo(to)
 	tt.ReleaseButton(to, 0)
-	if pixel() != paper || !a.finalPreview.Peek() || !a.showClasses.Peek() || a.showUnderlay.Peek() || a.showContours.Peek() || a.showHatches.Peek() {
+	if pixel() != original || !a.finalPreview.Peek() || !a.showClasses.Peek() || a.showUnderlay.Peek() || a.showContours.Peek() || a.showHatches.Peek() {
 		t.Fatal("release outside the slider did not restore the selected layers")
 	}
 	settle(nil)
 	a.finalPreview.Set(false)
 	tt.Frame()
-	if a.previewBusy.Peek() || pixel().R < 245 || len(a.preview.Peek().Paths) != 0 {
-		t.Fatal("release reused stale classification or strokes after brightening to white")
+	if a.previewBusy.Peek() || pixel() != original || len(a.preview.Peek().Paths) != 0 {
+		t.Fatal("empty trace should display original without stale classification or output paths")
+	}
+}
+
+func TestPreviewFallbackColorRotationAndAlpha(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("APPDATA", dir)
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	var a *appState
+	tt := ui.NewTester(func() {
+		a = newAppState(ui.Current())
+		a.canvas = ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Draw(func(p *ui.Painter, r ui.Rect) { drawPlotPreview(a, p, r) })
+		watchPreviewRepaint(a)
+	}, 512, 512)
+	defer tt.Close()
+	defer a.closeLife()
+
+	importLayer := func(src image.Image) {
+		a.finishImport(a.importVersion, "color.png", src, nil)
+		a.imageX.Set(78)
+		a.imageY.Set(78)
+		a.imageScale.Set(100)
+	}
+	red := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	draw.Draw(red, red.Bounds(), image.NewUniform(color.RGBA{R: 255, A: 255}), image.Point{}, draw.Src)
+	importLayer(red)
+	blue := image.NewNRGBA(image.Rect(0, 0, 1024, 1024))
+	draw.Draw(blue, image.Rect(0, 0, 512, 1024), image.NewUniform(color.NRGBA{B: 255, A: 128}), image.Point{}, draw.Src)
+	importLayer(blue)
+	if w, h := a.thumbnails[blue].bitmap.Size(); w != 640 || h != 640 {
+		t.Fatalf("thumbnail dimensions %d x %d", w, h)
+	}
+	a.rotateSteps.Set(1)
+	a.previewBusy.Set(true)
+	a.finalPreview.Set(true)
+	a.showUnderlay.Set(false)
+	a.previewZoom.Set(1.5)
+	a.previewPanX, a.previewPanY = 10, 15
+	sample := func() (color.RGBA, color.RGBA) {
+		a.canvas.Repaint()
+		tt.Frame()
+		img := tt.Image()
+		cfg := a.plotConfig()
+		bed := a.previewBed(a.canvas.Bounds(), cfg.BedSize)
+		box := a.activeLayer().box(bed, cfg.placementOffset())
+		x := int(box.Center().X)
+		return img.RGBAAt(x, int(box.Y+box.H/4)), img.RGBAAt(x, int(box.Y+3*box.H/4))
+	}
+	for _, held := range []bool{false, true} {
+		a.preprocessHeld.Set(held)
+		top, bottom := sample()
+		if top.R < 110 || top.R > 200 || top.B < 110 || top.B > 200 || top.G > 5 || bottom.R < 250 || bottom.B > 5 || bottom.G > 5 {
+			t.Fatalf("held=%v: expected purple above red, got %v and %v", held, top, bottom)
+		}
+	}
+	a.preprocessHeld.Set(false)
+	a.previewBusy.Set(false)
+	a.finalPreview.Set(false)
+	a.showContours.Set(false)
+	a.showHatches.Set(true)
+	a.showTravel.Set(false)
+	a.showClasses.Set(false)
+	lines := [][]point{{{90, 90}, {120, 90}}}
+	a.preview.Set(plotPreview{Paths: lines, ContourPaths: lines})
+	if top, _ := sample(); top.B < 110 || top.R > 200 {
+		t.Fatalf("selected hatches absent, lost original: %v", top)
+	}
+	a.showContours.Set(true)
+	if top, _ := sample(); top.G < 240 {
+		t.Fatalf("available contours should replace original: %v", top)
+	}
+	a.preview.Set(plotPreview{})
+	a.deleteLayer()
+	if _, ok := a.thumbnails[blue]; ok {
+		t.Fatal("deleted layer retained thumbnail")
+	}
+	if top, _ := sample(); top.R < 250 || top.B > 5 || len(a.preview.Peek().Paths) != 0 {
+		t.Fatalf("stale fallback after deletion: %v", top)
 	}
 }

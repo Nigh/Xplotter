@@ -1,0 +1,221 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"math"
+
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+)
+
+// Only the gray anchors change hatch geometry. Heights are resolved after
+// clipping and ordering, so recalibrating a pen doesn't retrace the image.
+type pressureTones struct {
+	Count int    `json:"count"`
+	Gray  [4]int `json:"gray"`
+	Used  uint8  `json:"-"` // Resolved physical levels; zero means all manual anchors.
+}
+
+type pressureProfile struct {
+	pressureTones
+	ExtraZ [3]float64 `json:"extra_z"` // Level 1 is the existing contour PenDownZ.
+}
+
+func pressureGrayAt(i, count int) float64 {
+	return float64(256 * i / count)
+}
+
+func (t pressureTones) validate() error {
+	if t.Count < 1 || t.Count > len(t.Gray) {
+		return errors.New("笔压档数须为 1 至 4")
+	}
+	for i, gray := range t.Gray {
+		if gray < 0 || gray >= 255 || i > 0 && i < t.Count && gray <= t.Gray[i-1] {
+			return errors.New("灰度须在 0 至 254 之间，并按档位严格递增")
+		}
+	}
+	return nil
+}
+
+func (t pressureTones) used(i int) bool {
+	return t.Used == 0 || t.Used&(1<<i) != 0
+}
+
+// Nearest active anchor; ties use the darker one.
+func (t pressureTones) level(lum float64) uint8 {
+	if t.Count <= 1 {
+		return 0
+	}
+	if t.Used == 0 {
+		lum = max(0, min(254, math.Round(lum/8)*8))
+	}
+	prev := -1
+	for i := range t.Count {
+		if !t.used(i) {
+			continue
+		}
+		if prev >= 0 && 2*lum <= float64(t.Gray[prev]+t.Gray[i])+1e-9 {
+			break
+		}
+		prev = i
+	}
+	return uint8(prev)
+}
+
+func (p pressureProfile) validate(first, bedSize float64) error {
+	if err := p.pressureTones.validate(); err != nil {
+		return err
+	}
+	previous := first
+	for i, z := range p.ExtraZ {
+		if !inSettingsRange(z, 0, bedSize) || i+1 < p.Count && math.Round(z*1000) <= math.Round(previous*1000) {
+			return errors.New("落笔 Z 须按档位严格递增，越深的灰度使用越低的 Z")
+		}
+		previous = z
+	}
+	return nil
+}
+
+func (c plotConfig) pressureZ(level int) float64 {
+	if level == 0 {
+		return c.PenDownZ
+	}
+	return c.Pressure.ExtraZ[level-1]
+}
+
+func (c plotConfig) checkPressure() error {
+	if err := c.Pressure.validate(c.PenDownZ, c.BedSize); err != nil {
+		return err
+	}
+	if !validPenHeights(c.PenDownZ, c.PenUpZ, c.BedSize) || !validPenHeights(c.pressureZ(c.Pressure.Count-1), c.PenUpZ, c.BedSize) {
+		return errors.New("抬笔 Z 必须比所有落笔 Z 至少高 0.5 mm")
+	}
+	return nil
+}
+
+type pressureState struct {
+	adaptivePressure *ui.Signal[bool]
+	pressureCount    *ui.Signal[float64]
+	pressureGray     [4]*ui.Signal[float64]
+	extraZ           [3]*ui.Signal[float64]
+}
+
+func (a *appState) initPressure(settings appSettings) {
+	p := settings.Pressure
+	a.adaptivePressure = ui.NewSignal(settings.Adaptive)
+	a.pressureCount = ui.NewSignal(float64(p.Count))
+	for i, gray := range p.Gray {
+		a.pressureGray[i] = ui.NewSignal(float64(gray))
+	}
+	for i, z := range p.ExtraZ {
+		a.extraZ[i] = ui.NewSignal(z)
+	}
+	ui.Watch(a.pressureCount.Get, func(count, previous float64) {
+		// Preserve custom anchors when changing the number of levels.
+		auto := previous > 0 && count != previous
+		for i := 0; auto && i < int(previous); i++ {
+			auto = a.pressureGray[i].Peek() == pressureGrayAt(i, int(previous))
+		}
+		if auto {
+			for i := range int(count) {
+				a.pressureGray[i].Set(pressureGrayAt(i, int(count)))
+			}
+		}
+		z := a.penDownZ.Peek()
+		for i := 1; i < int(count); i++ {
+			next := a.extraZ[i-1]
+			if i >= int(previous) && next.Peek() <= z {
+				next.Set(min(256, math.Round((z+.05)*100)/100))
+			}
+			z = next.Peek()
+		}
+	})
+}
+
+func (a *appState) pressureSettings() pressureProfile {
+	var p pressureProfile
+	p.Count = int(a.pressureCount.Get())
+	for i, gray := range a.pressureGray {
+		p.Gray[i] = int(gray.Get())
+	}
+	for i, z := range a.extraZ {
+		p.ExtraZ[i] = z.Get()
+	}
+	return p
+}
+
+func (a *appState) pressureTones() pressureTones {
+	if a.pressureCount == nil || a.scanning != nil && a.scanning.Get() || a.pressureCount.Get() == 1 {
+		return pressureTones{Count: 1}
+	}
+	t := pressureTones{Count: int(a.pressureCount.Get())}
+	for i, gray := range a.pressureGray {
+		if i < t.Count {
+			if a.adaptivePressure.Get() {
+				t.Gray[i] = int(pressureGrayAt(i, t.Count))
+			} else {
+				t.Gray[i] = int(gray.Get())
+			}
+		}
+	}
+	return t
+}
+
+func (a *appState) applyPressure(c *plotConfig) {
+	c.Pressure = pressureProfile{pressureTones: a.pressureTones()}
+	if c.Pressure.Count > 1 {
+		c.PenDownZ = a.penDownZ.Get()
+		for i, z := range a.extraZ {
+			if i+1 < c.Pressure.Count {
+				c.Pressure.ExtraZ[i] = z.Get()
+			}
+		}
+	}
+}
+
+func (a *appState) pressureProblem() string {
+	c := defaultPlotConfig()
+	c.PenDownZ, c.PenUpZ = a.penDownZ.Get(), a.penUpZ.Get()
+	a.applyPressure(&c)
+	if err := c.checkPressure(); err != nil {
+		return err.Error()
+	}
+	return ""
+}
+
+func pressureControls(a *appState) {
+	ui.Show(func() bool { return !a.scanning.Get() }, func() {
+		labeledNumber("笔压档数", a.pressureCount, 1, 4, 1, "单档使用统一落笔高度，多档按灰度选择排线笔压", nil)
+	})
+	labeledNumber("落笔 Z 高度 mm", a.penDownZ, 0, 256, .01, "第 1 档笔压最大，用于轮廓、最深排线和笔压扫描起点", nil)
+	ui.Show(func() bool { return !a.scanning.Get() && a.pressureCount.Get() > 1 }, func() {
+		ui.Text("轮廓用第 1 档。排线按最接近的灰度选档。Z 越低，笔压越大，颜色越深。").Style(hintStyle)
+		ui.Switch(a.adaptivePressure, "自适应笔压灰度").Tooltip("按当前画布的排线灰度分布自动选档，不改变落笔高度")
+		for i, gray := range a.pressureGray {
+			ui.Show(func() bool { return i < int(a.pressureCount.Get()) }, func() {
+				if i > 0 {
+					labeledNumber(fmt.Sprintf("第 %d 档落笔 Z mm", i+1), a.extraZ[i-1], 0, 256, .01, "比上一档的 Z 高，笔压更轻", nil)
+				}
+				ui.Show(func() bool { return !a.adaptivePressure.Get() }, func() {
+					labeledNumber(fmt.Sprintf("第 %d 档灰度", i+1), gray, 0, 254, 1, "0 为黑色，纯白不落笔。灰度越高，预览线条越细。", nil)
+				})
+				ui.Show(a.adaptivePressure, func() {
+					ui.Text(func() string {
+						t := a.preview.Get().Config.Pressure
+						if a.previewBusy.Get() || i >= t.Count {
+							return fmt.Sprintf("第 %d 档灰度 · 等待预览", i+1)
+						}
+						if !t.used(i) {
+							return fmt.Sprintf("第 %d 档灰度 · 未用", i+1)
+						}
+						return fmt.Sprintf("第 %d 档灰度 · %d（自动）", i+1, t.Gray[i])
+					}).Style(hintStyle)
+				})
+			})
+		}
+	})
+	ui.Show(func() bool { return a.pressureProblem() != "" }, func() {
+		ui.Text(a.pressureProblem).Role(ui.RoleAlert).Style(hintStyle, s.TextColor(s.Palette.Danger))
+	})
+}

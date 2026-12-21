@@ -73,14 +73,26 @@ type traceRaster struct {
 	lum  []float64
 }
 
+func (opt traceOptions) hatchSpacingRange() (float64, float64) {
+	lo, hi := opt.HatchSpacingMM, opt.HatchMaxSpacingMM
+	if lo == 0 {
+		lo = .8
+	}
+	if hi == 0 {
+		hi = 4 * lo
+	}
+	return lo, hi
+}
+
 func (opt traceOptions) withDefaults() traceOptions {
 	opt.Preprocess = opt.Preprocess.normalized()
+	if opt.Pressure.Count == 0 {
+		opt.Pressure.Count = 1
+	}
 	if opt.EdgeThreshold == 0 {
 		opt.EdgeThreshold = 80
 	}
-	if opt.HatchSpacingMM == 0 {
-		opt.HatchSpacingMM = 0.8
-	}
+	opt.HatchSpacingMM, opt.HatchMaxSpacingMM = opt.hatchSpacingRange()
 	if opt.PenWidthMM == 0 {
 		opt.PenWidthMM = 0.35
 	}
@@ -115,8 +127,14 @@ func (cache *scaleCache) trace(ctx context.Context, src image.Image, opt traceOp
 }
 
 type traceDetails struct {
-	ids  []int
-	mask image.Image
+	measure        bool
+	histogram      hatchHistogram
+	generate       func(context.Context, pressureTones) ([][]point, []int, []uint8, image.Image, error)
+	vectorContours [][]point // Input for hatch clearance only; caller owns these paths.
+	ids            []int
+	levels         []uint8
+	tones          pressureTones
+	mask           image.Image
 }
 
 func (cache *scaleCache) traceArtwork(ctx context.Context, src image.Image, opt traceOptions, contourCountOut *int, details *traceDetails) ([][]point, error) {
@@ -146,7 +164,9 @@ func (cache *scaleCache) traceArtwork(ctx context.Context, src image.Image, opt 
 	if opt.MinStrokeMM < 0 || !finiteTrace(opt.MinStrokeMM) {
 		return nil, errors.New("trace: min stroke length cannot be negative")
 	}
-	if opt.HatchSpacingMM < 0 || opt.PenWidthMM < 0 || !finiteTrace(opt.HatchSpacingMM) || !finiteTrace(opt.PenWidthMM) || !finiteTrace(opt.HatchAngleDeg) {
+	opt = opt.withDefaults()
+	if opt.HatchSpacingMM < 0 || opt.HatchMaxSpacingMM < opt.HatchSpacingMM || opt.PenWidthMM < 0 ||
+		!finiteTrace(opt.HatchSpacingMM) || !finiteTrace(opt.HatchMaxSpacingMM) || !finiteTrace(opt.PenWidthMM) || !finiteTrace(opt.HatchAngleDeg) {
 		return nil, errors.New("trace: invalid hatch spacing, angle, or pen width")
 	}
 	if opt.WhiteThreshold < 0 || opt.WhiteThreshold > 255 || !finiteTrace(opt.WhiteThreshold) {
@@ -154,7 +174,9 @@ func (cache *scaleCache) traceArtwork(ctx context.Context, src image.Image, opt 
 	}
 
 	minStroke := opt.MinStrokeMM
-	opt = opt.withDefaults()
+	if err := opt.Pressure.validate(); err != nil {
+		return nil, err
+	}
 	if !finiteTrace(opt.HatchInsetMultiplier) || opt.HatchInsetMultiplier < minHatchInsetMultiplier || opt.HatchInsetMultiplier > maxHatchInsetMultiplier {
 		return nil, errors.New("trace: hatch inset multiplier must be within 0.5..2")
 	}
@@ -209,15 +231,12 @@ func (cache *scaleCache) traceArtwork(ctx context.Context, src image.Image, opt 
 		return nil, err
 	}
 	var excluded []bool
+	var classes []uint8
 	regional := opt.RegionAngle != "" && opt.RegionAngle != "固定"
 	if regional || opt.ProtectText || opt.OverrideClass != 0 || opt.ShowClasses || opt.StrokeStyle != "" && opt.StrokeStyle != "原样" {
-		var classes []uint8
 		paths, excluded, classes, err = classifyStrokes(ctx, r, opt, paths)
 		if err != nil {
 			return nil, err
-		}
-		if opt.ShowClasses && details != nil {
-			details.mask = classBitmap(r, classes)
 		}
 	}
 	if opt.StrokeStyle != "自适应多线" {
@@ -227,36 +246,100 @@ func (cache *scaleCache) traceArtwork(ctx context.Context, src image.Image, opt 
 		}
 	}
 	contourCount := len(paths)
+	hatching := opt.Mode == modeRealisticSketch || opt.Mode == modeAnimeLineHatch || opt.Hatch
+	contours := paths
+	if hatching && details != nil && len(details.vectorContours) != 0 {
+		contours = append(contours, details.vectorContours...)
+	}
 	var hatch [][]point
 	var ids []int
+	var levels []uint8
 	// Track islands before scheduling, even with a fixed angle. Ordering
 	// must never change the set of strokes that make up the drawing.
-	if (opt.RegionAngle != "" || excluded != nil) && (opt.Mode == modeRealisticSketch || opt.Mode == modeAnimeLineHatch || opt.Hatch) {
-		hatch, ids, err = regionHatches(ctx, r, opt, paths, excluded)
+	if hatching && (opt.RegionAngle != "" || excluded != nil || opt.Pressure.Count > 1) {
+		if details != nil && details.measure && opt.Adaptive && opt.Pressure.Count > 1 {
+			details.histogram = hatchHistogram{}
+			regions, err := prepareHatchRegions(ctx, r, opt, contours, excluded, &details.histogram)
+			if err != nil {
+				return nil, err
+			}
+			details.generate = func(ctx context.Context, tones pressureTones) ([][]point, []int, []uint8, image.Image, error) {
+				resolved := opt
+				resolved.Pressure = tones
+				lines, ids, levels, err := regions.generate(ctx, r, resolved, contours)
+				if err != nil {
+					return nil, nil, nil, nil, err
+				}
+				lines, ids, levels = filterHatches(lines, ids, levels, minStroke)
+				var mask image.Image
+				if resolved.ShowClasses {
+					mask = pressureClassBitmap(r, classes, excluded, resolved)
+				}
+				return lines, ids, levels, mask, ctx.Err()
+			}
+			if contourCountOut != nil {
+				*contourCountOut = contourCount
+			}
+			return paths[:contourCount:contourCount], nil
+		}
+		hatch, ids, levels, err = regionHatches(ctx, r, &opt, contours, excluded)
 		if err != nil {
 			return nil, err
 		}
 	} else if opt.Mode == modeRealisticSketch {
-		hatch = crossHatchPaths(ctx, r, opt, paths)
-	} else if opt.Mode == modeAnimeLineHatch || opt.Hatch {
-		hatch = hatchPaths(ctx, r, opt, paths)
+		hatch = crossHatchPaths(ctx, r, opt, contours)
+	} else if hatching {
+		hatch = hatchPaths(ctx, r, opt, contours)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	for i, line := range hatch {
-		if minStroke > 0 && polylineLength(line) < minStroke {
-			continue
+	if details != nil {
+		details.tones = opt.Pressure
+		if opt.ShowClasses {
+			if hatching && opt.Pressure.Count > 1 {
+				details.mask = pressureClassBitmap(r, classes, excluded, opt)
+			} else {
+				details.mask = classBitmap(r, classes)
+			}
 		}
-		paths = append(paths, line)
-		if details != nil && len(ids) > 0 {
-			details.ids = append(details.ids, ids[i])
-		}
+	}
+	hatch, ids, levels = filterHatches(hatch, ids, levels, minStroke)
+	if details != nil {
+		details.ids, details.levels = ids, levels
 	}
 	if contourCountOut != nil {
 		*contourCountOut = contourCount
 	}
-	return paths, nil
+	return append(paths, hatch...), nil
+}
+
+func filterHatches(hatch [][]point, ids []int, levels []uint8, minStroke float64) ([][]point, []int, []uint8) {
+	if minStroke <= 0 {
+		return hatch, ids, levels
+	}
+	n := 0
+	for i, line := range hatch {
+		if polylineLength(line) < minStroke {
+			continue
+		}
+		hatch[n] = line
+		if ids != nil {
+			ids[n] = ids[i]
+		}
+		if levels != nil {
+			levels[n] = levels[i]
+		}
+		n++
+	}
+	if ids != nil {
+		ids = ids[:n]
+	}
+	if levels != nil {
+		levels = levels[:n]
+	}
+	clear(hatch[n:])
+	return hatch[:n], ids, levels
 }
 
 // Work in paper millimeters, before hatching so discarded edges leave no gaps.
@@ -776,10 +859,34 @@ func scanDirectionalHatch(ctx context.Context, r traceRaster, opt traceOptions, 
 
 	lineCount := int(math.Ceil((maxN - minN) / spacingMM))
 	out := make([][]point, 0)
+	emit := func(id int32, line []point, level uint8) {
+		if regions == nil {
+			out = append(out, line)
+		} else {
+			regions.store(id, line, level)
+		}
+	}
+	var short []shortHatch
+	project := func(p point) float64 { return p.x*ux - p.y*uy }
+	collect := func(id int32, line []point, level uint8) {
+		if opt.MinStrokeMM > 0 {
+			a, b := project(line[0]), project(line[len(line)-1])
+			if length := math.Abs(b - a); length > 1e-7 && length < opt.MinStrokeMM {
+				short = append(short, shortHatch{line: line, id: id, level: level, lo: min(a, b), hi: max(a, b)})
+				return
+			}
+		}
+		emit(id, line, level)
+	}
+	var rowStart int
+	var changes []pressureBreak
+	var samples []uint8
 	for lineIdx := 0; lineIdx <= lineCount; lineIdx++ {
 		if lineIdx&63 == 0 && ctx.Err() != nil {
 			return out
 		}
+		prevStart := rowStart
+		rowStart = len(short)
 		nVal := minN + float64(lineIdx)*spacingMM
 		// Clip line p(u) = (u*ux + nVal*nx, u*uy + nVal*ny) against [0, widthMM] x [0, heightMM].
 		u0, u1 := minU, maxU
@@ -807,14 +914,22 @@ func scanDirectionalHatch(ctx context.Context, r traceRaster, opt traceOptions, 
 		var current []point
 		var start, last point
 		var id int32
+		var level uint8
+		var firstSample int
 		previous := -1
 		flush := func() {
 			if regions != nil {
-				if previous >= 0 && !samePoint(start, last) {
-					regions.add(id, start, last)
+				if len(samples) != 0 {
+					regions.histogram.record(samples, span/float64(steps), regions.inset, opt.MinStrokeMM)
+					samples = samples[:0]
+				} else if previous >= 0 && !samePoint(start, last) {
+					regions.add(id, start, last, changes, level, collect)
+					changes = changes[:0]
 				}
 			} else if len(current) > 1 {
-				out = append(out, current)
+				if line := trimPolylineEnds(current, opt.PenWidthMM*opt.HatchInsetMultiplier); len(line) > 1 {
+					collect(0, line, 0)
+				}
 			}
 			current = nil
 			previous = -1
@@ -830,8 +945,12 @@ func scanDirectionalHatch(ctx context.Context, r traceRaster, opt traceOptions, 
 			x = max(0, min(widthMM, x))
 			y = max(0, min(heightMM, y))
 			index := hatchPixelIndex(r, x, y, widthMM, heightMM)
-			if regions != nil && !regions.active(index) || clearanceMaskAt(clearanceMask, index) ||
-				!accept(lineIdx, sampleLumBilinear(r, x, y, widthMM, heightMM, white)) {
+			if regions != nil && !regions.active(index) || clearanceMaskAt(clearanceMask, index) {
+				flush()
+				continue
+			}
+			lum := sampleLumBilinear(r, x, y, widthMM, heightMM, white)
+			if !accept(lineIdx, lum) {
 				flush()
 				continue
 			}
@@ -841,7 +960,17 @@ func scanDirectionalHatch(ctx context.Context, r traceRaster, opt traceOptions, 
 					flush()
 				}
 				if previous < 0 {
-					start, id = p, regions.labels[index]
+					start, id, firstSample = p, regions.labels[index], k
+				}
+				if regions.histogram != nil {
+					samples = append(samples, uint8(min(254, int(lum+.5))))
+				} else if opt.Pressure.Count > 1 {
+					next := opt.Pressure.level(lum)
+					if previous >= 0 && next != level {
+						distance := (float64(k-firstSample) - .5) * span / float64(steps)
+						changes = append(changes, pressureBreak{distance, level})
+					}
+					level = next
 				}
 				last = p
 			} else {
@@ -855,6 +984,21 @@ func scanDirectionalHatch(ctx context.Context, r traceRaster, opt traceOptions, 
 			previous = index
 		}
 		flush()
+		if len(short) > rowStart {
+			if lineIdx&1 != 0 {
+				slices.Reverse(short[rowStart:])
+			}
+			matchHatchRows(short, prevStart, rowStart)
+		}
+	}
+	for i := range short {
+		if i&255 == 0 && ctx.Err() != nil {
+			return out
+		}
+		if first := &short[i]; first.line != nil {
+			line := first.join(short, spacingMM, project, r, opt, clearanceMask, regions)
+			emit(first.id, line, first.level)
+		}
 	}
 	return out
 }
@@ -876,20 +1020,6 @@ func hatchColorsDiffer(a, b tracePixel) bool {
 	dg := (int(a.g) - int(a.b)) - (int(b.g) - int(b.b))
 	db := (int(a.b) - int(a.r)) - (int(b.b) - int(b.r))
 	return dr*dr+dg*dg+db*db > 3*16*16
-}
-
-func trimHatchPaths(paths [][]point, inset float64) [][]point {
-	if inset <= 0 {
-		return paths
-	}
-	out := paths[:0]
-	for _, poly := range paths {
-		poly = trimPolylineEnds(poly, inset)
-		if len(poly) > 1 {
-			out = append(out, poly)
-		}
-	}
-	return out
 }
 
 func trimPolylineEnds(poly []point, inset float64) []point {
@@ -1049,9 +1179,43 @@ func crossHatchPaths(ctx context.Context, r traceRaster, opt traceOptions, conto
 	return scanHatches(ctx, r, opt, contours, true, nil)
 }
 
+// Each midpoint belongs to one gap in the bisection tree. Parents are
+// always longer than children, so sorting the splits gives the same order
+// as repeatedly bisecting the leftmost longest remaining gap.
+func hatchCutoffs(n int, cutoff func(rank, n int) float64) []float64 {
+	type split struct{ row, gap int }
+	splits := make([]split, 0, n-1)
+	var divide func(int, int)
+	divide = func(lo, hi int) {
+		if hi-lo > 1 {
+			mid := lo + (hi-lo)/2
+			splits = append(splits, split{mid, hi - lo})
+			divide(lo, mid)
+			divide(mid, hi)
+		}
+	}
+	divide(0, n)
+	slices.SortFunc(splits, func(a, b split) int {
+		if a.gap != b.gap {
+			return b.gap - a.gap
+		}
+		return a.row - b.row
+	})
+	thresholds := make([]float64, n)
+	thresholds[0] = cutoff(0, n)
+	for i, s := range splits {
+		thresholds[s.row] = cutoff(i+1, n)
+	}
+	return thresholds
+}
+
 func scanHatches(ctx context.Context, r traceRaster, opt traceOptions, contours [][]point, sketch bool, regions *hatchRegions) [][]point {
-	spacing := max(opt.HatchSpacingMM, opt.PenWidthMM)
-	if spacing <= 0 {
+	lo, hi := opt.hatchSpacingRange()
+	if lo <= 0 || hi < lo || !finiteTrace(lo) || !finiteTrace(hi) {
+		return nil
+	}
+	lo, hi = max(lo, opt.PenWidthMM), max(hi, opt.PenWidthMM)
+	if ctx.Err() != nil {
 		return nil
 	}
 	stepMM := min(0.35, min(opt.WidthMM/float64(r.w-2), opt.HeightMM/float64(r.h-2))*.75)
@@ -1062,13 +1226,21 @@ func scanHatches(ctx context.Context, r traceRaster, opt traceOptions, contours 
 	}
 	white := opt.WhiteThreshold
 	var all [][]point
-	scan := func(offset, pitch float64, accept func(int, float64) bool) {
+	scan := func(offset, pitch float64, cutoff func(rank, n int) float64) {
 		angle := opt.HatchAngleDeg + offset
 		if regions != nil {
 			angle += float64(regions.offset)
 		}
+		spacing := min(hi, max(lo, lo*pitch))
+		sin, cos := math.Sincos(angle * math.Pi / 180)
+		extent := opt.WidthMM*math.Abs(sin) + opt.HeightMM*math.Abs(cos)
+		n := int(min(math.Floor(hi/spacing), math.Ceil(extent/spacing)+1))
+		thresholds := hatchCutoffs(n, cutoff)
+		accept := func(row int, lum float64) bool {
+			return lum < thresholds[row%n]
+		}
 		clearance := hatchContourClearanceMask(ctx, r, contours, opt.WidthMM, opt.HeightMM, angle, opt.PenWidthMM)
-		lines := scanDirectionalHatch(ctx, r, opt, spacing*pitch, angle, stepMM, accept, clearance, regions)
+		lines := scanDirectionalHatch(ctx, r, opt, spacing, angle, stepMM, accept, clearance, regions)
 		if len(all) == 0 {
 			all = lines
 		} else {
@@ -1076,33 +1248,33 @@ func scanHatches(ctx context.Context, r traceRaster, opt traceOptions, contours 
 		}
 	}
 	if !sketch {
-		scan(0, 1, func(lineIdx int, lum float64) bool {
-			// Nested bands keep existing strokes continuous as shadows deepen.
-			return lum < white && (lum < white*.42 || lineIdx%4 == 0 ||
-				(lum < white*.76 && lineIdx%2 == 0) ||
-				(lum < white*.58 && lineIdx%4 == 1))
+		scan(0, 1, func(rank, n int) float64 {
+			switch {
+			case rank == 0:
+				return white
+			case rank < (n+1)/2:
+				return white * .76
+			case rank < (3*n+3)/4:
+				return white * .58
+			default:
+				return white * .42
+			}
 		})
 		if opt.CrossHatch {
-			scan(-90, 1.2, func(_ int, lum float64) bool { return lum < white*.36 })
+			scan(-90, 1.2, func(int, int) float64 { return white * .36 })
 		}
-		return trimHatchPaths(all, opt.PenWidthMM*opt.HatchInsetMultiplier)
+		return all
 	}
 
-	// Interleave lines in bit-reversed order. Darker tones keep all
-	// lighter strokes and fill gaps instead of switching entire layers.
-	rank := [...]int{0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15}
 	for _, pass := range []struct{ offset, pitch, start, end float64 }{
 		{0, 1, 0, .65},
 		{-90, 1.15, .28, .92},
 		{-45, 1.35, .67, 1},
 	} {
-		var cutoff [16]float64
-		for i, level := range rank {
-			cutoff[i] = white * (1 - pass.start - (pass.end-pass.start)*(float64(level)+.5)/16)
-		}
-		scan(pass.offset, pass.pitch, func(lineIdx int, lum float64) bool {
-			return lum < cutoff[lineIdx%16]
+		scan(pass.offset, pass.pitch, func(rank, n int) float64 {
+			// rank < ceil(n * coverage) iff coverage > rank/n.
+			return white * (1 - pass.start - (pass.end-pass.start)*float64(rank)/float64(n))
 		})
 	}
-	return trimHatchPaths(all, opt.PenWidthMM*opt.HatchInsetMultiplier)
+	return all
 }

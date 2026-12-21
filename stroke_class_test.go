@@ -24,6 +24,45 @@ func strokeFixture(t *testing.T, shapes ...image.Rectangle) (traceRaster, traceO
 	return r, opt
 }
 
+func TestPressureClassBitmap(t *testing.T) {
+	r := traceRaster{w: 6, h: 5, lum: make([]float64, 30)}
+	classes := make([]uint8, len(r.lum))
+	excluded := make([]bool, len(classes))
+	opt := traceOptions{Pressure: pressureTones{Count: 4, Gray: [4]int{0, 40, 120, 200}}}
+	for x, lum := range []float64{19, 21, 120, 200} {
+		i := r.w + x + 1
+		classes[i], r.lum[i] = classFill, lum
+		classes[i+r.w], r.lum[i+r.w] = classStroke, lum
+		classes[i+2*r.w], r.lum[i+2*r.w] = classText, lum
+	}
+	classes[2*r.w+4] = classPaper
+	excluded[2*r.w+3], excluded[3*r.w+3] = true, true
+
+	plain := classBitmap(r, classes)
+	img := pressureClassBitmap(r, classes, excluded, opt)
+	if img.Bounds() != plain.Bounds() || img.At(3, 1) != plain.At(3, 1) {
+		t.Fatal("pressure overlay changed bounds or colored paper")
+	}
+	for x, want := range pressureColors {
+		if got := img.At(x, 0); got != want {
+			t.Fatalf("fill at x=%d: got %v, want %v", x, got, want)
+		}
+	}
+	for y := 1; y <= 2; y++ {
+		if img.At(2, y) != plain.At(2, y) || img.At(0, y) == img.At(1, y) {
+			t.Fatalf("row %d lost excluded ink or printable pressure distinction", y)
+		}
+	}
+	if img.At(0, 1) == img.At(0, 2) || img.At(0, 1) == img.At(0, 0) || img.At(0, 2) == img.At(0, 0) {
+		t.Fatal("same pressure obscured stroke, text or fill classification")
+	}
+
+	opt.Pressure.Count = 1
+	if !reflect.DeepEqual(pressureClassBitmap(r, classes, nil, opt), plain) {
+		t.Fatal("single pressure changed classification overlay")
+	}
+}
+
 func TestStrokeStylePreservesFillAndReplacesDoubleEdges(t *testing.T) {
 	r, opt := strokeFixture(t, image.Rect(5, 10, 85, 19), image.Rect(10, 30, 42, 60))
 	original := [][]point{{{5, 54}, {85, 54}}, {{5, 45}, {85, 45}}, {{10, 34}, {42, 34}}}

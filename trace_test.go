@@ -349,6 +349,7 @@ func TestSketchLowContrastDiagonals(t *testing.T) {
 func TestSketchTonalProgression(t *testing.T) {
 	r := solidHatchRaster()
 	opt := traceTestOptions(modeRealisticSketch)
+	opt.HatchMaxSpacingMM = 16 * opt.HatchSpacingMM // Enough density steps for all sampled shades.
 	var prev float64
 	for _, gray := range []uint8{230, 210, 190, 170, 150, 130, 110, 90, 70, 50, 30, 10} {
 		for i := range r.lum {
@@ -559,6 +560,96 @@ func TestHatchSpacingAndWhiteThreshold(t *testing.T) {
 	options.WhiteThreshold = 200
 	if paths := hatchPaths(context.Background(), raster, options, nil); len(paths) != 0 {
 		t.Fatalf("pixels at white threshold produced %d hatch paths", len(paths))
+	}
+}
+
+func TestHatchSpacingByDirection(t *testing.T) {
+	r := solidHatchRaster()
+	for _, tc := range []struct {
+		mode             traceMode
+		gray, upper, pen float64
+		// Repeating gaps along the normal of each pass (0, -90, -45 degrees).
+		gaps [3][]float64
+	}{
+		{modeAnimeLineHatch, 0, 3.2, .35, [3][]float64{{.8}, {.96}}},
+		{modeAnimeLineHatch, 130, 3.2, .35, [3][]float64{{.8, .8, 1.6}}},
+		{modeAnimeLineHatch, 180, 3.2, .35, [3][]float64{{1.6}}},
+		{modeAnimeLineHatch, 220, 3.2, .35, [3][]float64{{3.2}}},
+		{modeAnimeLineHatch, 180, 4, .35, [3][]float64{{1.6, .8, 1.6}}},
+		{modeAnimeLineHatch, 220, 1.3, .35, [3][]float64{{.8}}},
+		{modeAnimeLineHatch, 0, .8, .35, [3][]float64{{.8}, {.8}}},
+		{modeAnimeLineHatch, 0, 1.3, 1.5, [3][]float64{{1.5}, {1.5}}},
+		{modeRealisticSketch, 0, 3.2, .35, [3][]float64{{.8}, {.92}, {1.08}}},
+		{modeRealisticSketch, 170, 3.2, .35, [3][]float64{{1.6}, {2.76}}},
+		{modeRealisticSketch, 75, 3.2, .35, [3][]float64{{.8}, {.92, 1.84}, {2.16}}},
+		{modeRealisticSketch, 220, 3.2, .35, [3][]float64{{3.2}}},
+		{modeRealisticSketch, 220, 1.3, .35, [3][]float64{{.8}}},
+		{modeRealisticSketch, 0, .8, .35, [3][]float64{{.8}, {.8}, {.8}}},
+		{modeRealisticSketch, 0, 1.3, 1.5, [3][]float64{{1.5}, {1.5}, {1.5}}},
+		{modeRealisticSketch, 245, .8, .35, [3][]float64{}},
+	} {
+		for i := range r.lum {
+			r.lum[i] = tc.gray
+		}
+		opt := traceTestOptions(tc.mode)
+		opt.WidthMM, opt.HeightMM = 20, 20
+		opt.CrossHatch, opt.HatchAngleDeg = true, 0
+		opt.HatchSpacingMM, opt.HatchMaxSpacingMM, opt.PenWidthMM = .8, tc.upper, tc.pen
+		paths := scanHatches(context.Background(), r, opt, nil, tc.mode == modeRealisticSketch, nil)
+		var previous [3]float64
+		var count [3]int
+		for _, path := range paths {
+			a, b := path[0], path[len(path)-1]
+			pass, normal := 0, a.y
+			switch {
+			case math.Abs(a.x-b.x) < 1e-6:
+				pass, normal = 1, a.x
+			case math.Abs(a.y-b.y) >= 1e-6:
+				pass, normal = 2, (a.x-a.y)/math.Sqrt2
+			}
+			pattern := tc.gaps[pass]
+			if len(pattern) == 0 {
+				t.Fatalf("%+v: unexpected pass %d", tc, pass)
+			}
+			if count[pass] > 0 {
+				got := math.Abs(normal - previous[pass])
+				want := pattern[(count[pass]-1)%len(pattern)]
+				if math.Abs(got-want) > 1e-6 {
+					t.Fatalf("%+v pass %d row %d: gap %g, want %g", tc, pass, count[pass], got, want)
+				}
+			}
+			previous[pass] = normal
+			count[pass]++
+		}
+		for pass, pattern := range tc.gaps {
+			if len(pattern) > 0 && count[pass] <= len(pattern) {
+				t.Fatalf("%+v pass %d: only %d strokes", tc, pass, count[pass])
+			}
+		}
+	}
+}
+
+func TestTraceHatchSpacingLimits(t *testing.T) {
+	opt := traceTestOptions(modeAnimeLineHatch)
+	opt.HatchSpacingMM = 5
+	if got := opt.withDefaults().HatchMaxSpacingMM; got != 20 {
+		t.Fatalf("default upper spacing = %g, want 20", got)
+	}
+	img := image.NewGray(image.Rect(0, 0, 8, 8))
+	for _, v := range []float64{-1, 4.99, math.Inf(1), math.NaN()} {
+		opt.HatchMaxSpacingMM = v
+		if _, err := trace(context.Background(), img, opt); err == nil {
+			t.Fatalf("accepted upper spacing %g", v)
+		}
+	}
+	opt.HatchMaxSpacingMM = math.MaxFloat64
+	opt.WidthMM, opt.HeightMM, opt.HatchAngleDeg = 10, 10, 0
+	r := solidHatchRaster()
+	for i := range r.lum {
+		r.lum[i] = 220
+	}
+	if lines := hatchPaths(context.Background(), r, opt, nil); len(lines) != 1 {
+		t.Fatalf("large spacing ratio produced %d lines, want just the first", len(lines))
 	}
 }
 

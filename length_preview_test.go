@@ -10,6 +10,61 @@ import (
 	"testing"
 )
 
+func TestPressurePreviewWidths(t *testing.T) {
+	t.Setenv("APPDATA", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	cfg := defaultPlotConfig()
+	cfg.ImageScale = 256
+	cfg.PenWidth = 2
+	cfg.Pressure = pressureProfile{pressureTones{Count: 4, Gray: [4]int{0, 64, 128, 192}}, [3]float64{.1, .2, .3}}
+	var lines [][]point
+	for _, y := range []float64{80, 110, 140, 170} {
+		lines = append(lines, []point{{40, y}, {210, y}})
+	}
+	v, err := prepareRegions(context.Background(), lines, 0, cfg, []int{1, 2, 3, 4}, []uint8{0, 1, 2, 3}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var a *appState
+	tt := ui.NewTester(func() {
+		a = newAppState(ui.Current())
+		a.penWidth.Set(2)
+		a.imageScale.Set(256)
+		a.preview.Set(v)
+		a.finalPreview.Set(true)
+		a.previewZoom.Set(2)
+		a.previewPanX, a.previewPanY = -490, -490
+		a.canvas = ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Draw(func(p *ui.Painter, r ui.Rect) { drawPlotPreview(a, p, r) })
+		watchPreviewRepaint(a)
+	}, 1024, 1024)
+	defer tt.Close()
+	defer a.closeLife()
+	for _, lengths := range []bool{false, true} {
+		a.finalPreview.Set(!lengths)
+		a.showLengths.Set(lengths)
+		tt.Frame()
+		bed := a.previewBed(a.canvas.Bounds(), 256)
+		img := tt.Image()
+		for i, line := range lines {
+			pos := previewPoint(point{110, line[0].y}, bed.x, bed.y, bed.scale, bed.size)
+			// Weight antialiased edge pixels by coverage against the paper.
+			ink := img.RGBAAt(int(pos[0]), int(pos[1])).R
+			if ink >= 160 {
+				t.Fatalf("missing stroke at %v", pos)
+			}
+			pixels := 0.0
+			for dy := -12; dy <= 12; dy++ {
+				r := img.RGBAAt(int(pos[0]), int(pos[1])+dy).R
+				pixels += float64(255-r) / float64(255-ink)
+			}
+			want := 2 * float64(bed.scale) * float64(255-i*64) / 255
+			if math.Abs(pixels-want) > 1 {
+				t.Fatalf("lengths=%v gray %d: %.2f pixels, want %.2f", lengths, i*64, pixels, want)
+			}
+		}
+	}
+}
+
 func TestLengthPreviewArcAndLayers(t *testing.T) {
 	paths := [][]point{{{0, 0}, {.8, 0}}, {{0, 0}, {1, 0}}, {{0, 0}, {0, 2}, {1, 2}}, {{0, 0}, {10, 0}}}
 	arcs := [][]fittedArc{{{start: 0, end: 1, radius: .4, sweep: math.Pi}}, nil, nil, nil}

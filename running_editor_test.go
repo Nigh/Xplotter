@@ -99,7 +99,6 @@ func TestExportDuringDirectPauseKeepsSnapshotAndStop(t *testing.T) {
 	a.placementXY.Set(point{140, 130})
 	a.preview.Set(deviceTestPreview())
 	a.drawFeed.Set(1200)
-	a.drawBorder.Set(false)
 	a.arcFitting.Set(false)
 	a.gate = &plotGate{resume: make(chan struct{}, 1)}
 	a.directActive.Set(true)

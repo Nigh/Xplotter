@@ -21,8 +21,9 @@ type svgArtwork struct {
 }
 
 type svgPreviewImage struct {
-	bounds  image.Rectangle
-	artwork svgArtwork
+	rectangle bool
+	bounds    image.Rectangle
+	artwork   svgArtwork
 }
 
 func (img *svgPreviewImage) ColorModel() color.Model { return color.NRGBAModel }
