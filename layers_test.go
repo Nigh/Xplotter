@@ -133,7 +133,7 @@ func TestLayerVisibilityAndSelection(t *testing.T) {
 		}
 	}
 	for _, name := range []string{"back.svg", "front.svg"} {
-		a.finishImport(0, name, newSVGPreviewImage(svgArtwork{1, 1, [][]point{{{0, 0}, {1, 1}}}}), nil)
+		a.finishImport(0, name, newSVGPreviewImage(svgArtwork{Width: 1, Height: 1, Paths: [][]point{{{0, 0}, {1, 1}}}}), nil)
 		a.imageX.Set(50)
 		a.imageY.Set(50)
 		a.imageScale.Set(40)
@@ -183,7 +183,7 @@ func TestBorderSnapshotAndOutput(t *testing.T) {
 	a.toggleLayer(1)
 	a.toggleLayer(0)
 	a.deleteLayer()
-	svg := newSVGPreviewImage(svgArtwork{3, 4, [][]point{{{0, 0}, {3, 4}}}})
+	svg := newSVGPreviewImage(svgArtwork{Width: 3, Height: 4, Paths: [][]point{{{0, 0}, {3, 4}}}})
 	a.finishImport(0, "frame.svg", svg, nil)
 	a.imageX.Set(10)
 	a.imageY.Set(20)

@@ -10,6 +10,7 @@ import (
 	"image/color"
 	"io"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -18,6 +19,24 @@ import (
 type svgArtwork struct {
 	Width, Height float64
 	Paths         [][]point
+	// Only curved paths need source geometry in addition to their preview.
+	curved map[int]svgPathData
+}
+
+type svgPathData struct {
+	knots  []point
+	curves []svgCurve
+}
+
+type svgCurve struct {
+	end    int // index of the endpoint in knots
+	c1, c2 point
+	arc    *svgArc // nil for cubic Béziers
+}
+
+type svgArc struct {
+	ellipse      svgMatrix // maps the unit circle to the transformed ellipse
+	start, sweep float64
 }
 
 type svgPreviewImage struct {
@@ -68,34 +87,16 @@ func decodeSVG(src io.Reader) (svgArtwork, error) {
 	if src == nil {
 		return svgArtwork{}, errors.New("svg: nil reader")
 	}
-	data, err := io.ReadAll(io.LimitReader(src, traceMaxBytes+1))
-	if err != nil {
-		return svgArtwork{}, fmt.Errorf("svg: read: %w", err)
-	}
-	if len(data) > traceMaxBytes {
-		return svgArtwork{}, errors.New("svg: file exceeds 128 MiB limit")
-	}
-	dec := xml.NewDecoder(bytes.NewReader(data))
-	dec.Strict = true
-	for {
-		t, err := dec.Token()
-		if err != nil {
-			if err == io.EOF {
-				break
-			}
-			return svgArtwork{}, fmt.Errorf("svg: XML: %w", err)
-		}
-		if d, ok := t.(xml.Directive); ok && strings.Contains(strings.ToLower(string(d)), "doctype") {
-			return svgArtwork{}, errors.New("svg: directives are not allowed")
-		}
-	}
-	dec = xml.NewDecoder(bytes.NewReader(data))
-	dec.Strict = true
+	input := &io.LimitedReader{R: src, N: traceMaxBytes + 1}
+	dec := xml.NewDecoder(input)
 	var root xml.StartElement
 	for {
 		t, err := dec.Token()
 		if err != nil {
 			return svgArtwork{}, fmt.Errorf("svg: XML: %w", err)
+		}
+		if _, ok := t.(xml.Directive); ok {
+			return svgArtwork{}, errors.New("svg: directives are not allowed")
 		}
 		if start, ok := t.(xml.StartElement); ok {
 			root = start
@@ -129,8 +130,27 @@ func decodeSVG(src io.Reader) (svgArtwork, error) {
 	if err := p.element(dec, root, rootMatrix, true, false); err != nil {
 		return svgArtwork{}, err
 	}
-	if p.err != nil {
-		return svgArtwork{}, p.err
+	// Consume the trailer too: malformed XML and oversized files can otherwise
+	// hide behind a valid closing tag.
+	for {
+		t, err := dec.Token()
+		if input.N == 0 {
+			return svgArtwork{}, errors.New("svg: file exceeds 128 MiB limit")
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return svgArtwork{}, fmt.Errorf("svg: XML: %w", err)
+		}
+		switch v := t.(type) {
+		case xml.Directive, xml.StartElement:
+			return svgArtwork{}, errors.New("svg: unexpected content after root")
+		case xml.CharData:
+			if len(bytes.TrimSpace(v)) != 0 {
+				return svgArtwork{}, errors.New("svg: unexpected text after root")
+			}
+		}
 	}
 	if len(p.out.Paths) == 0 {
 		return svgArtwork{}, errors.New("svg: no drawable paths")
@@ -199,8 +219,9 @@ func svgNumbers(s string) ([]float64, bool) {
 		v = append(v, n)
 	}
 }
-func (p *svgParser) addPath(path []point, m svgMatrix) {
-	if len(path) == 0 {
+func (p *svgParser) addPath(data svgPathData, m svgMatrix) {
+	path := data.knots
+	if len(path) == 0 || p.err != nil {
 		return
 	}
 	if p.points+len(path) > svgMaxPoints {
@@ -213,6 +234,26 @@ func (p *svgParser) addPath(path []point, m svgMatrix) {
 			p.err = errors.New("svg: non-finite transformed point")
 			return
 		}
+	}
+	if len(data.curves) != 0 {
+		for i := range data.curves {
+			c := &data.curves[i]
+			if c.arc != nil {
+				c.arc.ellipse = m.mul(c.arc.ellipse)
+			} else {
+				c.c1, c.c2 = m.apply(c.c1), m.apply(c.c2)
+			}
+		}
+		// The source preview needs subpixel accuracy, not plotter accuracy.
+		tol := max(p.out.Width, p.out.Height) / (4 * traceMaxSide)
+		path, p.err = data.flatten(context.Background(), svgIdentity, tol, svgMaxPoints-p.points)
+		if p.err != nil {
+			return
+		}
+		if p.out.curved == nil {
+			p.out.curved = make(map[int]svgPathData)
+		}
+		p.out.curved[len(p.out.Paths)] = data
 	}
 	p.points += len(path)
 	p.out.Paths = append(p.out.Paths, path)
@@ -277,19 +318,19 @@ func (p *svgParser) element(d *xml.Decoder, e xml.StartElement, m svgMatrix, vis
 			if err != nil {
 				return err
 			}
-			p.addPath(q, m)
+			p.addPath(svgPathData{knots: q}, m)
 		case "line":
 			q, err := svgLine(e)
 			if err != nil {
 				return err
 			}
-			p.addPath(q, m)
+			p.addPath(svgPathData{knots: q}, m)
 		case "polyline", "polygon":
 			q, err := svgPoly(e, name == "polygon")
 			if err != nil {
 				return err
 			}
-			p.addPath(q, m)
+			p.addPath(svgPathData{knots: q}, m)
 		case "circle", "ellipse":
 			q, err := svgEllipse(e, name == "circle")
 			if err != nil {
@@ -299,6 +340,9 @@ func (p *svgParser) element(d *xml.Decoder, e xml.StartElement, m svgMatrix, vis
 		case "svg", "g", "a", "switch", "style", "defs", "metadata", "title", "desc", "clipPath", "mask", "pattern", "linearGradient", "radialGradient", "stop":
 		default:
 			return fmt.Errorf("svg: unsupported drawing element <%s>", name)
+		}
+		if p.err != nil {
+			return p.err
 		}
 	}
 	for {
@@ -374,31 +418,28 @@ func svgPoly(e xml.StartElement, close bool) ([]point, error) {
 	}
 	return q, nil
 }
-func svgEllipse(e xml.StartElement, circle bool) ([]point, error) {
+func svgEllipse(e xml.StartElement, circle bool) (svgPathData, error) {
 	names := []string{"cx", "cy", "rx", "ry"}
 	if circle {
 		names = []string{"cx", "cy", "r"}
 	}
 	v, err := svgNums(e, names...)
 	if err != nil {
-		return nil, err
+		return svgPathData{}, err
 	}
 	rx, ry := v[2], v[2]
 	if !circle {
 		ry = v[3]
 	}
 	if rx < 0 || ry < 0 {
-		return nil, errors.New("svg: negative radius")
+		return svgPathData{}, errors.New("svg: negative radius")
 	}
 	if rx == 0 || ry == 0 {
-		return nil, nil
+		return svgPathData{}, nil
 	}
-	q := make([]point, 33)
-	for i := range q {
-		a := 2 * math.Pi * float64(i) / 32
-		q[i] = point{v[0] + rx*math.Cos(a), v[1] + ry*math.Sin(a)}
-	}
-	return q, nil
+	start := point{v[0] + rx, v[1]}
+	arc := &svgArc{ellipse: svgMatrix{a: rx, d: ry, e: v[0], f: v[1]}, sweep: 2 * math.Pi}
+	return svgPathData{knots: []point{start, start}, curves: []svgCurve{{end: 1, arc: arc}}}, nil
 }
 
 func svgTransform(s string) (svgMatrix, error) {
@@ -451,7 +492,8 @@ func svgTransform(s string) (svgMatrix, error) {
 			a := v[0] * math.Pi / 180
 			n = svgMatrix{a: math.Cos(a), b: math.Sin(a), c: -math.Sin(a), d: math.Cos(a)}
 			if len(v) == 3 {
-				n = svgIdentity.mul(svgMatrix{e: v[1], f: v[2]}).mul(n).mul(svgMatrix{e: -v[1], f: -v[2]})
+				n.e = v[1] - n.a*v[1] - n.c*v[2]
+				n.f = v[2] - n.b*v[1] - n.d*v[2]
 			}
 		case "skewX", "skewY":
 			if len(v) != 1 {
@@ -526,15 +568,16 @@ func (l *svgPathLexer) number() (float64, bool) {
 	v, err := strconv.ParseFloat(l.s[start:l.i], 64)
 	return v, err == nil && finiteTrace(v)
 }
-func svgPath(s string) ([][]point, error) {
+func svgPath(s string) ([]svgPathData, error) {
 	l := svgPathLexer{s: s}
-	var paths [][]point
+	var paths []svgPathData
 	var out []point
+	var curves []svgCurve
 	flush := func() {
 		if len(out) > 1 {
-			paths = append(paths, out)
+			paths = append(paths, svgPathData{knots: out, curves: curves})
 		}
-		out = nil
+		out, curves = nil, nil
 	}
 	cur, start := point{}, point{}
 	prev := byte(0)
@@ -545,6 +588,23 @@ func svgPath(s string) ([][]point, error) {
 		if len(out) == 0 || out[len(out)-1] != p {
 			out = append(out, p)
 		}
+	}
+	curve := func(end point, c svgCurve) {
+		if len(out) == 0 {
+			add(cur)
+		}
+		c.end = len(out)
+		curves = append(curves, c)
+		out = append(out, end)
+	}
+	quadratic := func(ctrl, end point) {
+		// Degree elevation is exact; all Béziers share one flatness test.
+		third := func(p point) point {
+			return point{p.x/3 + (2.0/3)*ctrl.x, p.y/3 + (2.0/3)*ctrl.y}
+		}
+		curve(end, svgCurve{c1: third(cur), c2: third(end)})
+		quad = ctrl
+		cur = end
 	}
 	read := func() (float64, error) {
 		v, ok := l.number()
@@ -569,6 +629,10 @@ func svgPath(s string) ([][]point, error) {
 		upper := cmd
 		if rel {
 			upper -= 32
+		}
+		segments++
+		if segments > 10_000 {
+			return nil, errors.New("svg: too many path commands")
 		}
 		if upper == 'Z' {
 			cur = start
@@ -613,14 +677,7 @@ func svgPath(s string) ([][]point, error) {
 				if prev == 'Q' || prev == 'T' {
 					ctrl = point{2*cur.x - quad.x, 2*cur.y - quad.y}
 				}
-				end := p
-				for k := 1; k <= 12; k++ {
-					t := float64(k) / 12
-					u := 1 - t
-					add(point{u*u*cur.x + 2*u*t*ctrl.x + t*t*end.x, u*u*cur.y + 2*u*t*ctrl.y + t*t*end.y})
-				}
-				cur = end
-				quad = ctrl
+				quadratic(ctrl, p)
 			} else {
 				cur = p
 				add(p)
@@ -669,12 +726,7 @@ func svgPath(s string) ([][]point, error) {
 			if e != nil {
 				return nil, e
 			}
-			from := cur
-			for k := 1; k <= 16; k++ {
-				t := float64(k) / 16
-				u := 1 - t
-				add(point{u*u*u*from.x + 3*u*u*t*c1.x + 3*u*t*t*c2.x + t*t*t*end.x, u*u*u*from.y + 3*u*u*t*c1.y + 3*u*t*t*c2.y + t*t*t*end.y})
-			}
+			curve(end, svgCurve{c1: c1, c2: c2})
 			cur = end
 			cubic = c2
 			prev = upper
@@ -687,14 +739,7 @@ func svgPath(s string) ([][]point, error) {
 			if e != nil {
 				return nil, e
 			}
-			from := cur
-			for k := 1; k <= 12; k++ {
-				t := float64(k) / 12
-				u := 1 - t
-				add(point{u*u*from.x + 2*u*t*c.x + t*t*end.x, u*u*from.y + 2*u*t*c.y + t*t*end.y})
-			}
-			cur = end
-			quad = c
+			quadratic(c, end)
 			prev = upper
 		case 'A':
 			rx, e := read()
@@ -724,47 +769,38 @@ func svgPath(s string) ([][]point, error) {
 			if (large != 0 && large != 1) || (sweep != 0 && sweep != 1) {
 				return nil, errors.New("svg: invalid arc flags")
 			}
-			arcPoints(&out, cur, end, math.Abs(rx), math.Abs(ry), rot, large == 1, sweep == 1)
+			if rx == 0 || ry == 0 || cur == end {
+				add(end)
+			} else {
+				arc := svgEndpointArc(cur, end, math.Abs(rx), math.Abs(ry), rot, large == 1, sweep == 1)
+				curve(end, svgCurve{arc: arc})
+			}
 			cur = end
 			prev = 'A'
 		default:
 			return nil, fmt.Errorf("svg: unsupported path command %q", cmd)
 		}
-		segments++
-		if segments > 10_000 {
-			return nil, errors.New("svg: too many path commands")
-		}
 	}
 	flush()
 	return paths, nil
 }
-func arcPoints(out *[]point, p0, p1 point, rx, ry, angle float64, large, sweep bool) {
-	if rx == 0 || ry == 0 || p0 == p1 {
-		*out = append(*out, p1)
-		return
-	}
-	phi := angle * math.Pi / 180
-	co, si := math.Cos(phi), math.Sin(phi)
+
+func svgEndpointArc(p0, p1 point, rx, ry, angle float64, large, sweep bool) *svgArc {
+	si, co := math.Sincos(math.Mod(angle, 360) * (math.Pi / 180))
 	dx, dy := (p0.x-p1.x)/2, (p0.y-p1.y)/2
 	xp, yp := co*dx+si*dy, -si*dx+co*dy
-	lam := xp*xp/(rx*rx) + yp*yp/(ry*ry)
-	if lam > 1 {
-		z := math.Sqrt(lam)
-		rx *= z
-		ry *= z
+	// Normalize before correcting undersized radii to avoid fourth powers.
+	x, y := xp/rx, yp/ry
+	r := math.Hypot(x, y)
+	if r > 1 {
+		rx, ry = rx*r, ry*r
 	}
-	num := rx*rx*ry*ry - rx*rx*yp*yp - ry*ry*xp*xp
-	den := rx*rx*yp*yp + ry*ry*xp*xp
-	if den == 0 {
-		*out = append(*out, p1)
-		return
-	}
-	factor := math.Sqrt(math.Max(0, num/den))
+	factor := math.Sqrt(max(0, 1-r*r))
 	if large == sweep {
 		factor = -factor
 	}
-	cxp := factor * rx * yp / ry
-	cyp := -factor * ry * xp / rx
+	cxp := factor * rx * (y / r)
+	cyp := -factor * ry * (x / r)
 	cx := co*cxp - si*cyp + (p0.x+p1.x)/2
 	cy := si*cxp + co*cyp + (p0.y+p1.y)/2
 	u := point{(xp - cxp) / rx, (yp - cyp) / ry}
@@ -777,18 +813,110 @@ func arcPoints(out *[]point, p0, p1 point, rx, ry, angle float64, large, sweep b
 	if sweep && delta < 0 {
 		delta += 2 * math.Pi
 	}
-	n := int(math.Ceil(math.Abs(delta) / (math.Pi / 12)))
-	if n < 1 {
-		n = 1
-	}
-	if n > 24 {
-		n = 24
-	}
-	for i := 1; i <= n; i++ {
-		t := start + delta*float64(i)/float64(n)
-		*out = append(*out, point{cx + co*rx*math.Cos(t) - si*ry*math.Sin(t), cy + si*rx*math.Cos(t) + co*ry*math.Sin(t)})
-	}
+	return &svgArc{ellipse: svgMatrix{co * rx, si * rx, -si * ry, co * ry, cx, cy}, start: start, sweep: delta}
 }
+
+type svgFlattener struct {
+	ctx       context.Context
+	points    []point
+	limit     int
+	tolerance float64
+}
+
+func (f *svgFlattener) add(p point) error {
+	if len(f.points) >= f.limit {
+		return errors.New("svg: too many points")
+	}
+	if len(f.points)&1023 == 0 {
+		if err := f.ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if !finiteTrace(p.x) || !finiteTrace(p.y) {
+		return errors.New("svg: vector path contains invalid coordinates")
+	}
+	f.points = append(f.points, p)
+	return nil
+}
+
+func (f *svgFlattener) cubic(a, b, c, d point, depth int) error {
+	// A Bézier stays inside its control hull. Test against the segment, not
+	// its infinite line, so collinear reversals and closed loops survive.
+	tol2 := f.tolerance * f.tolerance
+	if segmentDistanceSquared(b, a, d) <= tol2 && segmentDistanceSquared(c, a, d) <= tol2 {
+		return f.add(d)
+	}
+	if depth >= 32 {
+		return errors.New("svg: curve subdivision limit exceeded")
+	}
+	mid := func(p, q point) point { return point{p.x*.5 + q.x*.5, p.y*.5 + q.y*.5} }
+	ab, bc, cd := mid(a, b), mid(b, c), mid(c, d)
+	left, right := mid(ab, bc), mid(bc, cd)
+	center := mid(left, right)
+	if err := f.cubic(a, ab, left, center, depth+1); err != nil {
+		return err
+	}
+	return f.cubic(center, right, cd, d, depth+1)
+}
+
+func (f *svgFlattener) arc(arc *svgArc, m svgMatrix, end point) error {
+	m = m.mul(arc.ellipse)
+	// Largest singular value bounds how far this affine map can stretch
+	// a unit-circle chord error, including under shear and unequal scaling.
+	r := (math.Hypot(m.a+m.d, m.b-m.c) + math.Hypot(m.a-m.d, m.b+m.c)) * .5
+	if !finiteTrace(r) || !finiteTrace(arc.start) || !finiteTrace(arc.sweep) || !finiteTrace(m.e) || !finiteTrace(m.f) {
+		return errors.New("svg: invalid arc")
+	}
+	if r == 0 {
+		return f.add(end)
+	}
+	// r*(1-cos(step/2)) <= tolerance, without cancellation for small steps.
+	step := 4 * math.Asin(math.Sqrt(min(.5, f.tolerance/r*.5)))
+	count := max(1, math.Ceil(math.Abs(arc.sweep)/step))
+	if math.Abs(arc.sweep) == 2*math.Pi {
+		count = 4 * math.Ceil(count/4) // include all four axis endpoints
+	}
+	if !finiteTrace(count) || count > float64(f.limit-len(f.points)) {
+		return errors.New("svg: too many points")
+	}
+	n := int(count)
+	f.points = slices.Grow(f.points, n)
+	for i := 1; i < n; i++ {
+		s, c := math.Sincos(arc.start + arc.sweep*float64(i)/float64(n))
+		if err := f.add(m.apply(point{c, s})); err != nil {
+			return err
+		}
+	}
+	return f.add(end)
+}
+
+func (data svgPathData) flatten(ctx context.Context, m svgMatrix, tolerance float64, limit int) ([]point, error) {
+	if len(data.knots) > limit {
+		return nil, errors.New("svg: too many points")
+	}
+	f := svgFlattener{ctx: ctx, points: make([]point, 0, len(data.knots)), limit: limit, tolerance: tolerance}
+	curves := data.curves
+	for i, p := range data.knots {
+		end := m.apply(p)
+		var err error
+		if len(curves) == 0 || curves[0].end != i {
+			err = f.add(end)
+		} else {
+			c := curves[0]
+			curves = curves[1:]
+			if c.arc != nil {
+				err = f.arc(c.arc, m, end)
+			} else {
+				err = f.cubic(f.points[len(f.points)-1], m.apply(c.c1), m.apply(c.c2), end, 0)
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return f.points, nil
+}
+
 func traceSVGPaths(ctx context.Context, art svgArtwork, opt traceOptions, toleranceMM float64) ([][]point, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -803,40 +931,44 @@ func traceSVGPaths(ctx context.Context, art svgArtwork, opt traceOptions, tolera
 		return nil, errors.New("svg: invalid vector dimensions or optimization settings")
 	}
 
-	steps := ((opt.Preprocess.RotateSteps % 4) + 4) % 4
-	width, height := art.Width, art.Height
-	if steps%2 != 0 {
-		width, height = height, width
+	w, h := opt.WidthMM, opt.HeightMM
+	var m svgMatrix
+	switch opt.Preprocess.RotateSteps & 3 {
+	case 0:
+		m = svgMatrix{a: w / art.Width, d: -h / art.Height, f: h}
+	case 1:
+		m = svgMatrix{b: -h / art.Width, c: -w / art.Height, e: w, f: h}
+	case 2:
+		m = svgMatrix{a: -w / art.Width, d: h / art.Height, e: w}
+	case 3:
+		m = svgMatrix{b: h / art.Width, c: w / art.Height}
 	}
 	paths := make([][]point, 0, len(art.Paths))
-	for _, src := range art.Paths {
+	remaining := svgMaxPoints
+	for i, src := range art.Paths {
 		if len(src) < 2 {
 			continue
 		}
-		dst := make([]point, 0, len(src))
-		for i, p := range src {
-			if i&4095 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			switch steps {
-			case 1:
-				p.x, p.y = art.Height-p.y, p.x
-			case 2:
-				p.x, p.y = art.Width-p.x, art.Height-p.y
-			case 3:
-				p.x, p.y = p.y, art.Width-p.x
-			}
-			p = point{p.x * opt.WidthMM / width, opt.HeightMM - p.y*opt.HeightMM/height}
-			if !finiteTrace(p.x) || !finiteTrace(p.y) {
-				return nil, errors.New("svg: vector path contains invalid coordinates")
-			}
-			if len(dst) == 0 || dst[len(dst)-1] != p {
-				dst = append(dst, p)
-			}
+		data, curved := art.curved[i]
+		flatness, simplifyMM := toleranceMM, toleranceMM
+		if !curved {
+			data.knots = src
+		} else if toleranceMM == 0 {
+			// Zero disables simplification, but still needs a finite chord error.
+			flatness = minArcToleranceMM
+		} else {
+			// Bound total deviation from the original, not just from the samples.
+			flatness, simplifyMM = toleranceMM/2, toleranceMM/2
 		}
-		dst = simplifySVGPath(dst, toleranceMM)
+		dst, err := data.flatten(ctx, m, flatness, remaining)
+		if err != nil {
+			return nil, err
+		}
+		remaining -= len(dst)
+		dst, err = simplify(ctx, slices.Compact(dst), simplifyMM)
+		if err != nil {
+			return nil, err
+		}
 		if len(dst) >= 2 {
 			paths = append(paths, dst)
 		}
@@ -845,51 +977,4 @@ func traceSVGPaths(ctx context.Context, art svgArtwork, opt traceOptions, tolera
 		paths = filterShortPaths(paths, opt.MinStrokeMM)
 	}
 	return expandContours(ctx, paths, opt)
-}
-
-func simplifySVGPath(src []point, tolerance float64) []point {
-	if len(src) < 3 || tolerance <= 0 {
-		return src
-	}
-	keep := make([]bool, len(src))
-	keep[0], keep[len(src)-1] = true, true
-	stack := [][2]int{{0, len(src) - 1}}
-	tolerance2 := tolerance * tolerance
-	for len(stack) > 0 {
-		last := len(stack) - 1
-		start, end := stack[last][0], stack[last][1]
-		stack = stack[:last]
-		farthest, distance := 0, tolerance2
-		for i := start + 1; i < end; i++ {
-			d := svgPointSegmentDistance2(src[i], src[start], src[end])
-			if d > distance {
-				farthest, distance = i, d
-			}
-		}
-		if farthest != 0 {
-			keep[farthest] = true
-			stack = append(stack, [2]int{start, farthest}, [2]int{farthest, end})
-		}
-	}
-	dst := make([]point, 0, len(src))
-	for i, p := range src {
-		if keep[i] {
-			dst = append(dst, p)
-		}
-	}
-	return dst
-}
-
-func svgPointSegmentDistance2(p, a, b point) float64 {
-	dx, dy := b.x-a.x, b.y-a.y
-	length2 := dx*dx + dy*dy
-	if length2 == 0 {
-		dx, dy = p.x-a.x, p.y-a.y
-		return dx*dx + dy*dy
-	}
-	t := ((p.x-a.x)*dx + (p.y-a.y)*dy) / length2
-	t = max(0, min(1, t))
-	dx = p.x - (a.x + t*dx)
-	dy = p.y - (a.y + t*dy)
-	return dx*dx + dy*dy
 }
