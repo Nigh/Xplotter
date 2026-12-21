@@ -19,7 +19,7 @@ func TestRegionHatchesFinishEachIslandAndRespectHoles(t *testing.T) {
 	opt.WidthMM, opt.HeightMM = 10, 10
 	opt.HatchAngleDeg, opt.HatchSpacingMM = 0, .5
 	opt.RegionAngle, opt.CrossHatch = "固定", true
-	paths, ids, err := regionHatches(context.Background(), r, opt, nil, protected)
+	paths, ids, _, err := regionHatches(context.Background(), r, &opt, nil, protected)
 	if err != nil || len(paths) != len(ids) {
 		t.Fatalf("paths=%d ids=%d err=%v", len(paths), len(ids), err)
 	}
@@ -65,7 +65,7 @@ func TestRegionHatchesDoNotBridgeSubStepSlits(t *testing.T) {
 	opt := traceTestOptions(modeAnimeLineHatch)
 	opt.WidthMM, opt.HeightMM = 10, 10
 	opt.HatchAngleDeg, opt.HatchSpacingMM = 0, 1
-	paths, ids, err := regionHatches(context.Background(), r, opt, nil, nil)
+	paths, ids, _, err := regionHatches(context.Background(), r, &opt, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +112,7 @@ func TestRegionHatchAnglesAndTone(t *testing.T) {
 			}
 		}
 		opt.RegionAngle = tc.mode
-		paths, ids, err := regionHatches(context.Background(), r, opt, nil, nil)
+		paths, ids, _, err := regionHatches(context.Background(), r, &opt, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -146,7 +146,7 @@ func TestRegionHatchShapeUsesPaperScaleAndKeepsRampTogether(t *testing.T) {
 	}
 	opt := traceTestOptions(modeAnimeLineHatch)
 	opt.RegionAngle, opt.WidthMM, opt.HeightMM = "沿形体", 10, 30
-	paths, ids, err := regionHatches(context.Background(), r, opt, nil, nil)
+	paths, ids, _, err := regionHatches(context.Background(), r, &opt, nil, nil)
 	if err != nil || len(paths) == 0 {
 		t.Fatalf("shape hatches: paths=%d err=%v", len(paths), err)
 	}

@@ -453,10 +453,10 @@ func TestPlotFeedRateLimits(t *testing.T) {
 	}
 }
 
-func TestWriteGCodeDrawsBorderFirstAndReturnsToCenter(t *testing.T) {
+func TestWriteGCodeDrawsOnlyContentAndReturnsToCenter(t *testing.T) {
 	cfg := defaultPlotConfig()
 	cfg.PenDownZ, cfg.PenUpZ, cfg.CurrentZ = 5, 9, 5
-	job := plotJob{Config: cfg, DrawBorder: true, Paths: [][]point{{{10, 10}, {20, 20}, {30, 30}}}}
+	job := plotJob{Config: cfg, Paths: [][]point{{{10, 10}, {20, 20}, {30, 30}}}}
 	var output bytes.Buffer
 	if err := writeGCode(&output, job, false); err != nil {
 		t.Fatal(err)
@@ -464,14 +464,11 @@ func TestWriteGCodeDrawsBorderFirstAndReturnsToCenter(t *testing.T) {
 	gcode := output.String()
 	borderMove := strings.Index(gcode, "G1 X30.000 Y10.000 F1200")
 	contentMove := strings.Index(gcode, "G1 X20.000 Y20.000 F1200")
-	if borderMove < 0 || contentMove <= borderMove {
-		t.Fatalf("border must precede content: %s", gcode)
+	if borderMove >= 0 || contentMove < 0 {
+		t.Fatalf("unexpected outline or missing content: %s", gcode)
 	}
 	if !strings.HasSuffix(gcode, "G0 Z29.000 F1200\nG0 X128.000 Y128.000 F3000\nG0 Z90.000 F1200\nM400\n") {
 		t.Fatalf("final lift and return-to-center moves missing: %s", gcode)
-	}
-	if estimateSeconds(job) <= estimateSeconds(plotJob{Config: cfg, Paths: job.Paths}) {
-		t.Fatal("SD estimate omitted border motion")
 	}
 
 	cfg.PenUpZ = 240
@@ -654,6 +651,28 @@ func TestSimplifyKeepsClosedLoopShape(t *testing.T) {
 	}
 }
 
+func TestPenClearanceOnlyRequiredForDrawing(t *testing.T) {
+	for _, up := range []float64{89, 90, 90.49, 90.5, 91} {
+		cfg := defaultPlotConfig()
+		cfg.PenDownZ, cfg.PenUpZ = 90, up
+		preview, err := preparePlot(context.Background(), [][]point{{{10, 10}, {20, 20}}}, cfg)
+		if err != nil {
+			t.Fatalf("preview Z=%.2f: %v", up, err)
+		}
+		_, err = newPlotJob(preview, false)
+		if (err == nil) != (up >= 90.5) {
+			t.Fatalf("job Z=%.2f: %v", up, err)
+		}
+		for _, standalone := range []bool{false, true} {
+			var buf bytes.Buffer
+			err = writeGCode(&buf, plotJob{Config: cfg, Paths: preview.Paths}, standalone)
+			if (err == nil) != (up >= 90.5) || (buf.Len() > 0) != (up >= 90.5) {
+				t.Fatalf("output Z=%.2f standalone=%t: %v, %d bytes", up, standalone, err, buf.Len())
+			}
+		}
+	}
+}
+
 func TestPenHeightsAreIndependentAbsoluteZValues(t *testing.T) {
 	if !validPenHeights(90, 94, 256) || !validPenHeights(0, 20, 256) {
 		t.Fatal("valid absolute pen heights rejected")
@@ -680,8 +699,8 @@ func TestOutlineRectangleAndClearance(t *testing.T) {
 	if z, err := outlineClearance(90, 94, 256); err != nil || z != 104 {
 		t.Fatalf("outline clearance = %g, error=%v; want 104", z, err)
 	}
-	if z, err := outlineClearance(120, 94, 256); err != nil || z != 120 {
-		t.Fatalf("higher current Z was lowered: %g, error=%v", z, err)
+	if z, err := outlineClearance(120, 94, 256); err != nil || z != 104 {
+		t.Fatalf("higher current Z should descend to 104: %g, error=%v", z, err)
 	}
 	if _, err := outlineClearance(90, 247, 256); err == nil {
 		t.Fatal("out-of-range outline clearance accepted")
@@ -743,9 +762,14 @@ func TestOrderPathsSpatialGridReducesTravel(t *testing.T) {
 		return total
 	}
 	raw := travel(paths)
-	ordered, _, err := orderPaths(context.Background(), paths, point{10, 10})
+	order, err := orderPaths(context.Background(), paths, point{10, 10})
 	if err != nil {
 		t.Fatal(err)
+	}
+	ordered := make([][]point, len(order))
+	for i, index := range order {
+		a, b := strokeEnds(paths, index)
+		ordered[i] = []point{a, b}
 	}
 	if len(ordered) != len(paths) {
 		t.Fatalf("ordered %d paths, want %d", len(ordered), len(paths))

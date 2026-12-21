@@ -9,49 +9,95 @@ import (
 // Zero labels are paper, protected ink and the raster's one-pixel border.
 // Only regions producing printable segments need a path bucket.
 type hatchRegions struct {
-	labels []int32
-	angles []int8
-	offset int8
-	inset  float64
-	groups map[int32][][]point
-	count  int
+	labels     []int32
+	angles     []int8
+	directions []int8
+	offset     int8
+	inset      float64
+	histogram  *hatchHistogram
+	groups     map[int32][]hatchStroke
+	count      int
 }
 
-func regionHatches(ctx context.Context, r traceRaster, opt traceOptions, contours [][]point, excluded []bool) ([][]point, []int, error) {
+type hatchStroke struct {
+	line  []point
+	level uint8
+}
+
+type pressureBreak struct {
+	distance float64
+	level    uint8
+}
+
+func regionHatches(ctx context.Context, r traceRaster, opt *traceOptions, contours [][]point, excluded []bool) ([][]point, []int, []uint8, error) {
+	var histogram hatchHistogram
+	regions, err := prepareHatchRegions(ctx, r, *opt, contours, excluded, &histogram)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if opt.Adaptive && opt.Pressure.Count > 1 {
+		opt.Pressure = histogram.tones(opt.Pressure)
+	}
+	return regions.generate(ctx, r, *opt, contours)
+}
+
+// Keep only immutable island data between scans. Generation can run again
+// with a different canvas-wide pressure mapping, even concurrently.
+func prepareHatchRegions(ctx context.Context, r traceRaster, opt traceOptions, contours [][]point, excluded []bool, histogram *hatchHistogram) (hatchRegions, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return hatchRegions{}, err
 	}
 	regions := hatchRegions{
 		labels: make([]int32, len(r.lum)),
 		angles: []int8{0},
 		inset:  opt.PenWidthMM * opt.HatchInsetMultiplier,
-		groups: make(map[int32][][]point),
 	}
-	directions, err := regions.label(ctx, r, opt, excluded)
-	if err != nil {
-		return nil, nil, err
+	var err error
+	regions.directions, err = regions.label(ctx, r, opt, excluded)
+	if err == nil && opt.Adaptive && opt.Pressure.Count > 1 {
+		regions.histogram = histogram
+		err = regions.scan(ctx, r, opt, contours)
+		regions.histogram = nil
 	}
-	// One scan and clearance mask per direction/pass, not per island.
-	// Each bucket receives primary rows first, then the darker passes.
-	for _, offset := range directions {
-		regions.offset = offset
-		scanHatches(ctx, r, opt, contours, opt.Mode == modeRealisticSketch, &regions)
+	return regions, err
+}
+
+func (regions *hatchRegions) scan(ctx context.Context, r traceRaster, opt traceOptions, contours [][]point) error {
+	for _, offset := range regions.directions {
 		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+			return err
 		}
+		regions.offset = offset
+		scanHatches(ctx, r, opt, contours, opt.Mode == modeRealisticSketch, regions)
+	}
+	return ctx.Err()
+}
+
+func (regions hatchRegions) generate(ctx context.Context, r traceRaster, opt traceOptions, contours [][]point) ([][]point, []int, []uint8, error) {
+	opt.Adaptive = false
+	regions.groups = make(map[int32][]hatchStroke)
+	if err := regions.scan(ctx, r, opt, contours); err != nil {
+		return nil, nil, nil, err
 	}
 	paths := make([][]point, 0, regions.count)
 	ids := make([]int, 0, regions.count)
+	var levels []uint8
+	if opt.Pressure.Count > 1 {
+		levels = make([]uint8, 0, regions.count)
+	}
 	for id := 1; id < len(regions.angles); id++ {
 		if id&8191 == 0 && ctx.Err() != nil {
-			return nil, nil, ctx.Err()
+			return nil, nil, nil, ctx.Err()
 		}
-		for _, path := range regions.groups[int32(id)] {
-			paths = append(paths, path)
+		for _, stroke := range regions.groups[int32(id)] {
+			paths = append(paths, stroke.line)
 			ids = append(ids, id)
+			if levels != nil {
+				levels = append(levels, stroke.level)
+			}
 		}
 	}
-	return paths, ids, nil
+	return paths, ids, levels, nil
 }
 
 func (h *hatchRegions) label(ctx context.Context, r traceRaster, opt traceOptions, excluded []bool) ([]int8, error) {
@@ -193,14 +239,39 @@ func (h *hatchRegions) connected(a, b, width int, clearance []bool) bool {
 	return h.labels[i] == id && h.labels[j] == id && !clearanceMaskAt(clearance, i) && !clearanceMaskAt(clearance, j)
 }
 
-func (h *hatchRegions) add(id int32, a, b point) {
-	// Samples are collinear. Keep only the two inset endpoints.
+func (h *hatchRegions) store(id int32, line []point, level uint8) {
+	h.groups[id] = append(h.groups[id], hatchStroke{line, level})
+	h.count++
+}
+
+func (h *hatchRegions) add(id int32, a, b point, changes []pressureBreak, level uint8, collect func(int32, []point, uint8)) {
+	// Inset the whole line, not each pressure band: adjacent shades meet
+	// at a shared endpoint, even on a continuous gradient.
 	dx, dy := b.x-a.x, b.y-a.y
 	length := math.Hypot(dx, dy)
 	if length <= 2*h.inset {
 		return
 	}
 	t := h.inset / length
-	h.groups[id] = append(h.groups[id], []point{{a.x + t*dx, a.y + t*dy}, {b.x - t*dx, b.y - t*dy}})
-	h.count++
+	start := point{a.x + t*dx, a.y + t*dy}
+	end := point{b.x - t*dx, b.y - t*dy}
+	if len(changes) == 0 {
+		collect(id, []point{start, end}, level)
+		return
+	}
+	add := func(to point, level uint8) {
+		h.store(id, []point{start, to}, level)
+		start = to
+	}
+	for _, change := range changes {
+		if change.distance >= length-h.inset {
+			level = change.level
+			break
+		}
+		if change.distance > h.inset {
+			t := change.distance / length
+			add(point{a.x + t*dx, a.y + t*dy}, change.level)
+		}
+	}
+	add(end, level)
 }

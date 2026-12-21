@@ -37,7 +37,7 @@ func runOutline(
 ) (moved bool, err error) {
 	if printer == nil || ctx == nil || !finite(bedSize) || bedSize <= 0 ||
 		!finite(start.x) || !finite(start.y) || start.x < 0 || start.x > bedSize || start.y < 0 || start.y > bedSize ||
-		!finite(currentZ) || currentZ < 0 || currentZ > bedSize || !finite(clearanceZ) || clearanceZ < currentZ || clearanceZ > bedSize ||
+		!finite(currentZ) || currentZ < 0 || currentZ > bedSize || !finite(clearanceZ) || clearanceZ < 0 || clearanceZ > bedSize ||
 		!finite(feed) || feed <= 0 || feed > maxTravelFeed {
 		return false, errors.New("invalid outline motion settings")
 	}
@@ -72,9 +72,9 @@ func runOutline(
 		return nil
 	}
 
-	if clearanceZ > z {
+	if clearanceZ != z {
 		code := fmt.Sprintf("G90\nG0 Z%.3f F1200\nM400", clearanceZ)
-		if err := move(code, clearanceZ-z, 1200, position, clearanceZ); err != nil {
+		if err := move(code, math.Abs(clearanceZ-z), 1200, position, clearanceZ); err != nil {
 			return moved, err
 		}
 	}

@@ -32,7 +32,7 @@ func TestIslandDrawingDoesNotRevisitOrBridgeWhite(t *testing.T) {
 	}
 	cfg := defaultPlotConfig()
 	cfg.ImageWidth, cfg.ImageHeight, cfg.ImageScale = 100, 100, 100
-	p, err := prepareRegions(ctx, paths, n, cfg, details.ids, true)
+	p, err := prepareRegions(ctx, paths, n, cfg, details.ids, details.levels, true)
 	if err != nil {
 		t.Fatal(err)
 	}

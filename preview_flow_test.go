@@ -124,21 +124,12 @@ func TestPreviewUpdatesArcSegmentsAndLifts(t *testing.T) {
 	if precise, loose := check(.005), check(.05); loose >= precise {
 		t.Fatalf("segments: %d then %d", precise, loose)
 	}
-	a.drawBorder.Set(true)
-	tt.Frame()
-	lifts, travel := previewMotion(a.preview.Peek(), true)
-	if lifts != 2 || !tt.HasText(fmt.Sprintf("抬笔 2 次 · 空驶 %.1f mm", travel)) {
-		t.Fatal("border lift missing")
-	}
 }
 
-func TestPreviewMotionIncludesBorderAndInterstrokeGaps(t *testing.T) {
+func TestPreviewMotionIncludesInterstrokeGaps(t *testing.T) {
 	v := plotPreview{Paths: [][]point{{{10, 20}, {20, 20}}, {{23, 24}, {10, 10}}}}
-	if lifts, mm := previewMotion(v, false); lifts != 2 || mm != 5 {
+	if lifts, mm := previewMotion(v); lifts != 2 || mm != 5 {
 		t.Fatalf("motion = %d lifts, %g mm", lifts, mm)
-	}
-	if lifts, mm := previewMotion(v, true); lifts != 3 || mm != 15 {
-		t.Fatalf("motion with border = %d lifts, %g mm", lifts, mm)
 	}
 }
 
@@ -150,7 +141,6 @@ func TestRegionPlaybackPausesBeforeReturnVisit(t *testing.T) {
 	tt := ui.NewTester(func() {
 		a = newAppState(ui.Current())
 		a.penWidth.Set(2)
-		a.drawBorder.Set(false)
 		a.arcFitting.Set(false)
 		a.finalPreview.Set(true)
 		a.preview.Set(plotPreview{Paths: paths, RegionIDs: []int{7, 7, 0, 7}, ContourPaths: paths[2:3], HatchPaths: [][]point{paths[0], paths[1], paths[3]}})

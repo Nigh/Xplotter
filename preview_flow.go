@@ -6,13 +6,16 @@ import (
 	"image"
 	"math"
 	"path/filepath"
+	"slices"
 	"time"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"golang.org/x/image/draw"
 )
 
 type previewFlow struct {
+	thumbnails    map[image.Image]*previewThumbnail
 	showLengths   *ui.Signal[bool]
 	lengths       *ui.Memo[*lengthGroups]
 	importVersion uint64
@@ -32,8 +35,177 @@ func (a *appState) initPreviewFlow() {
 	})
 }
 
+type previewThumbnail struct {
+	bitmap *ui.Bitmap
+	ink    bool
+}
+
+func makeThumbnail(src image.Image) *previewThumbnail {
+	if svgArtworkFromImage(src) != nil {
+		return nil
+	}
+	b := src.Bounds()
+	if side := max(b.Dx(), b.Dy()); side > 640 {
+		scale := 640 / float64(side)
+		dst := image.NewRGBA(image.Rect(0, 0, max(1, int(math.Round(float64(b.Dx())*scale))), max(1, int(math.Round(float64(b.Dy())*scale)))))
+		draw.ApproxBiLinear.Scale(dst, dst.Bounds(), src, b, draw.Src, nil)
+		src, b = dst, dst.Bounds()
+	}
+	t := &previewThumbnail{bitmap: ui.NewBitmap(src)}
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			r, g, blue, alpha := src.At(x, y).RGBA()
+			if min(r, g, blue) < alpha {
+				t.ink = true
+				return t
+			}
+		}
+	}
+	return t
+}
+
+func (a *appState) thumbnail(src image.Image, prepared *previewThumbnail) *previewThumbnail {
+	if t := a.thumbnails[src]; t != nil {
+		return t
+	}
+	if prepared == nil {
+		prepared = makeThumbnail(src)
+	}
+	if prepared != nil {
+		if a.thumbnails == nil {
+			a.thumbnails = make(map[image.Image]*previewThumbnail)
+		}
+		a.thumbnails[src] = prepared
+	}
+	return prepared
+}
+
+// Draw source artwork, never paths from an earlier revision. Rotation is a
+// painter transform, so the same thumbnail serves all four orientations.
+func (a *appState) drawOriginals(p *ui.Painter, bed previewBedLayout, offset point, layers []artworkLayer) bool {
+	ink := false
+	for _, l := range layers {
+		if l.hidden {
+			continue
+		}
+		box := l.box(bed, offset)
+		steps := l.pre.RotateSteps & 3
+		center := box.Center()
+		if steps%2 != 0 {
+			box.W, box.H = box.H, box.W
+			box.X, box.Y = center.X-box.W/2, center.Y-box.H/2
+		}
+		paint := func() {
+			if art := svgArtworkFromImage(l.src); art != nil {
+				var points [][2]float32
+				for _, path := range art.Paths {
+					points = points[:0]
+					for _, v := range path {
+						points = append(points, [2]float32{box.X + float32(v.x/art.Width)*box.W, box.Y + float32(v.y/art.Height)*box.H})
+					}
+					if len(points) > 1 {
+						p.StrokePolyline(points, 1.5, s.Hex("#173143"))
+						ink = true
+					}
+				}
+			} else {
+				t := a.thumbnail(l.src, nil)
+				p.Image(t.bitmap, box, ui.FillBox)
+				ink = ink || t.ink
+			}
+		}
+		if steps == 0 {
+			paint()
+		} else {
+			p.Transform(ui.Rotation(float32(90*steps)).Around(center.X, center.Y), paint)
+		}
+	}
+	return ink
+}
+
+func (a *appState) drawCurrentOriginals(p *ui.Painter, bed previewBedLayout, offset point) bool {
+	if len(a.layers) == 0 {
+		x, y, scale := a.displayedImagePlacement()
+		src := a.image.Peek()
+		steps := a.rotateSteps.Peek()
+		w, h := imageRatios(rotatedDimensions(src.Bounds().Dx(), src.Bounds().Dy(), steps))
+		l := artworkLayer{src: src, x: x, y: y, w: w * scale, h: h * scale}
+		l.pre.RotateSteps = steps
+		return a.drawOriginals(p, bed, offset, []artworkLayer{l})
+	}
+	ink := false
+	for i := range a.layers {
+		l := a.displayLayer(i)
+		if l.hidden {
+			continue
+		}
+		ink = a.drawOriginals(p, bed, offset, []artworkLayer{l}) || ink
+		if l.border.enabled {
+			p.Border(l.outer().box(bed, offset), s.Hex("#173143"), 1.5, 0)
+			ink = true
+		}
+	}
+	return ink
+}
+
+func (a *appState) drawPreviewBitmaps(p *ui.Painter, bed previewBedLayout, offset point, box ui.Rect, classes, underlay bool) bool {
+	if !classes && !underlay {
+		return false
+	}
+	parts := a.outputParts
+	var bmp *ui.Bitmap
+	if parts == nil && a.traceResult != nil {
+		result := a.traceResult.Peek()
+		// The single-image shortcut traces at (0,0). Its editor placement
+		// (including an active resize) lives in box, not the component frame.
+		if result.frame.w > 0 {
+			parts = result.parts
+		}
+		if classes {
+			bmp = result.classes
+		}
+	}
+	if parts == nil {
+		if bmp == nil && underlay && a.underlayBitmap != nil {
+			bmp = a.underlayBitmap.Peek()
+		}
+		if bmp != nil {
+			p.Image(bmp, box, ui.FillBox)
+		}
+		return bmp != nil
+	}
+	drawn := false
+	for i := range parts {
+		part := &parts[i]
+		bmp = nil
+		if classes {
+			bmp = part.trace.classes
+		}
+		if bmp == nil && underlay {
+			bmp = part.trace.underlay
+		}
+		if bmp != nil {
+			p.Image(bmp, part.frame.box(bed, offset), ui.FillBox)
+			drawn = true
+		}
+	}
+	return drawn
+}
+
+func (a *appState) pruneThumbnails() {
+	for src := range a.thumbnails {
+		if !slices.ContainsFunc(a.layers, func(l artworkLayer) bool { return l.src == src }) {
+			delete(a.thumbnails, src)
+		}
+	}
+}
+
 func (a *appState) finishImport(version uint64, path string, img image.Image, err error) {
-	if version != a.importVersion {
+	a.publishImport(version, path, img, nil, err)
+}
+
+func (a *appState) publishImport(version uint64, path string, img image.Image, thumbnail *previewThumbnail, err error) {
+	if version != a.importVersion || a.scanning.Peek() {
 		return
 	}
 	if err != nil {
@@ -41,23 +213,37 @@ func (a *appState) finishImport(version uint64, path string, img image.Image, er
 		a.editorStatus.Set("导入图片失败")
 		return
 	}
+	a.thumbnail(img, thumbnail)
 	a.finishImageDrag(false)
+	a.saveLayer()
+	a.updatingLayers = true
 	if a.image.Peek() != nil {
 		a.rotateSteps.Set(0)
+		a.resetPreprocess()
 	}
 	a.resetPreviewZoom()
 	a.clipApproved.Set(false)
 	a.underlayBitmap.Set(nil)
-	a.correction.Set(imageCorrection{})
 	bounds := img.Bounds()
 	dw, dh := rotatedDimensions(bounds.Dx(), bounds.Dy(), a.rotateSteps.Peek())
 	placement := fitImageToPaper(dw, dh, a.plotConfig())
 	a.imageX.Set(placement.X)
 	a.imageY.Set(placement.Y)
 	a.imageScale.Set(placement.Scale)
-	a.image.Set(img)
+	a.rectWidth.Set(placement.Scale)
+	a.rectHeight.Set(placement.Scale)
+	// Publish the slot before either signal can synchronously notify observers.
+	a.layers = append(a.layers, artworkLayer{src: img})
+	a.selection = map[int]bool{len(a.layers) - 1: true}
+	a.border.Set(imageBorder{linked: !isRectangle(img)})
+	a.selected.Set(len(a.layers) - 1)
 	a.imageName.Set(filepath.Base(path))
-	if svg := svgArtworkFromImage(img); svg != nil {
+	a.image.Set(img)
+	a.saveLayer()
+	a.layersChanged()
+	if isRectangle(img) {
+		a.imageInfo.Set("矩形 · 拖动右下角自由缩放")
+	} else if svg := svgArtworkFromImage(img); svg != nil {
 		a.imageInfo.Set(fmt.Sprintf("SVG 矢量图 · %d 条路径", len(svg.Paths)))
 	}
 	a.editorError.Set("")
@@ -66,7 +252,11 @@ func (a *appState) finishImport(version uint64, path string, img image.Image, er
 // A trace publishes a fresh immutable path set. Feeds, path order and view
 // navigation do not affect which portions are cut away.
 func sameClipGeometry(a, b previewInput) bool {
-	if len(a.result.Paths) == 0 || len(b.result.Paths) == 0 || &a.result.Paths[0] != &b.result.Paths[0] {
+	if len(a.result.parts) != 0 || len(b.result.parts) != 0 {
+		if !slices.Equal(a.result.parts, b.result.parts) {
+			return false
+		}
+	} else if len(a.result.Paths) == 0 || len(b.result.Paths) == 0 || &a.result.Paths[0] != &b.result.Paths[0] {
 		return false
 	}
 	x, y := a.config, b.config
@@ -79,13 +269,8 @@ func sameClipGeometry(a, b previewInput) bool {
 
 // Each output stroke ends with a lift. Count XY travel between strokes only:
 // the approach to the work and the return home depend on the output mode.
-func previewMotion(v plotPreview, drawBorder bool) (lifts int, travelMM float64) {
+func previewMotion(v plotPreview) (lifts int, travelMM float64) {
 	var last point
-	if drawBorder {
-		if border, err := outlineRectangle(v.Paths); err == nil {
-			last, lifts = border[4], 1
-		}
-	}
 	for _, path := range v.Paths {
 		if lifts > 0 {
 			travelMM += math.Hypot(path[0].x-last.x, path[0].y-last.y)
@@ -104,6 +289,9 @@ func (a *appState) resetPlayback() {
 // Advance one contiguous run, not all strokes with the same ID. A later
 // visit to a region must play where the printer actually returns to it.
 func (a *appState) advancePlayback() {
+	if a.preview.Peek().orderDirty && a.prepareShapeOutput(a.advancePlayback) {
+		return
+	}
 	ids := a.preview.Peek().RegionIDs
 	i := a.playEnd.Peek()
 	if i == len(ids) {
@@ -139,8 +327,14 @@ func previewControls(a *appState) {
 		if msg := a.previewError.Get(); msg != "" {
 			return msg
 		}
+		if a.scanning.Get() {
+			return fmt.Sprintf("笔压调试 · %.0f × %.0f mm", a.scanCount.Get()*scanPitch-5, scanHeight)
+		}
 		if a.image.Get() == nil {
 			return "工作区 256 × 256 mm · 安全边距 5 mm"
+		}
+		if a.allHidden() {
+			return "所有图层已隐藏"
 		}
 		v := a.preview.Get()
 		if v.OutSegments > 0 {
@@ -172,9 +366,12 @@ func previewControls(a *appState) {
 				return fmt.Sprintf("轮廓 %d 笔 / %d 段 · 排线 %d 笔", len(v.ContourPaths), segments, len(v.HatchPaths))
 			}).Style(hintStyle, s.Grow(1), s.MinWidth(0), s.MaxLines(1), s.Ellipsis("…")).Tooltip("每笔从落笔到抬笔。圆弧拟合可减少运动段数，不合并独立笔迹。")
 			ui.Text(func() string {
-				lifts, travel := previewMotion(a.preview.Get(), a.drawBorder.Get())
+				if a.preview.Get().orderDirty {
+					return "空驶更新中"
+				}
+				lifts, travel := previewMotion(a.preview.Get())
 				return fmt.Sprintf("抬笔 %d 次 · 空驶 %.1f mm", lifts, travel)
-			}).Style(hintStyle, s.MaxLines(1)).Tooltip("含勾选的绘制边框，不含起始定位和完成后归位")
+			}).Style(hintStyle, s.MaxLines(1)).Tooltip("不含起始定位和完成后归位")
 		})
 	})
 	ui.Row().Style(s.Height(36), s.NoShrink(true), s.Align(s.Center), s.Gap(6)).Children(func() {
@@ -242,6 +439,7 @@ var lengthBands = [...]struct {
 }
 
 type lengthGroups [len(lengthBands)]struct {
+	z     []float64
 	paths [][]point
 	arcs  [][]fittedArc
 }
@@ -270,12 +468,18 @@ func groupLengths(v plotPreview, end int, contours, hatches, fit bool) *lengthGr
 			}
 			group := &g[index]
 			group.paths = append(group.paths, line)
+			if v.Config.Pressure.Count > 1 && len(v.PathZ) > 0 {
+				group.z = append(group.z, v.PathZ[i])
+			}
 			if fit {
 				group.arcs = append(group.arcs, fitted)
 			}
 		}
 	}
-	if end > 0 && end < len(v.Paths) {
+	if end > 0 && end < len(v.Paths) || v.Config.Pressure.Count > 1 && len(v.PathZ) > 0 {
+		if end <= 0 || end > len(v.Paths) {
+			end = len(v.Paths)
+		}
 		add(v.Paths[:end], v.ArcPaths, v.RegionIDs)
 	} else {
 		if contours {

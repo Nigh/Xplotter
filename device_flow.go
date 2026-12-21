@@ -41,6 +41,11 @@ func (a *appState) initDeviceFlow() {
 			a.penHeightsConfirmed.Set(false)
 		}
 	})
+	ui.Watch(a.pressureSettings, func(values, previous pressureProfile) {
+		if values != previous {
+			a.penHeightsConfirmed.Set(false)
+		}
+	})
 	ui.Watch(func() [2]float64 { return [2]float64{a.penDownZ.Get(), a.penUpZ.Get()} },
 		func(values, previous [2]float64) {
 			if values != previous {
@@ -215,13 +220,15 @@ func (a *appState) exportUnavailableReason() string {
 	if reason := a.pathsUnavailableReason(); reason != "" {
 		return reason
 	}
-	cfg := a.preview.Get().Config
+	preview := a.preview.Get()
+	cfg := preview.Config
 	cfg.PenDownZ, cfg.PenUpZ = a.penDownZ.Get(), a.penUpZ.Get()
+	a.applyPressure(&cfg)
 	if err := validateDrawingHeights(cfg); err != nil {
 		return err.Error()
 	}
-	if a.drawBorder.Get() && a.outlineBounds.Get() == ([5]point{}) {
-		return "笔迹无法围成边框，请关闭绘制边框"
+	if err := validatePathZ(cfg, preview.PathZ, len(preview.Paths)); err != nil {
+		return err.Error()
 	}
 	return ""
 }

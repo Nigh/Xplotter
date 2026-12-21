@@ -15,6 +15,94 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+// Exercise the same two watchers and posted callbacks as the desktop editor.
+func previewEditor(t testing.TB) (*appState, *ui.Tester, *geometryStats, func()) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("APPDATA", dir)
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	var a *appState
+	stats := new(geometryStats)
+	tt := ui.NewTester(func() {
+		a = newAppState(ui.Current())
+		a.life = context.WithValue(a.life, geometryStatsKey{}, stats)
+		a.penWidth.Set(.6)
+		a.hatchAngle.Set(0)
+		a.penDownZ.Set(1)
+		a.canvas = ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Draw(func(p *ui.Painter, r ui.Rect) { drawPlotPreview(a, p, r) }).OnPointer(a.handleCanvasPointer)
+		watchPreviewCalculation(a)
+		watchPreviewRepaint(a)
+	}, 640, 640)
+	t.Cleanup(tt.Close)
+	t.Cleanup(a.closeLife)
+	return a, tt, stats, func() {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			tt.Frame()
+			if !a.previewBusy.Peek() {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("preview timeout")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if msg := a.previewError.Peek() + a.editorError.Peek(); msg != "" {
+			t.Fatal(msg)
+		}
+	}
+}
+
+func previewGradient(w, h int) image.Image {
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			i := img.PixOffset(x, y)
+			img.Pix[i], img.Pix[i+1], img.Pix[i+2], img.Pix[i+3] = byte(x*255/w), byte(y*255/h), byte((w-x)*255/w), 255
+		}
+	}
+	return img
+}
+
+func BenchmarkPreviewRefresh(b *testing.B) {
+	a, _, stats, settle := previewEditor(b)
+	img := previewGradient(1024, 768)
+	b.ResetTimer()
+	for i := range b.N {
+		a.finishImport(0, "gradient.png", img, nil)
+		settle()
+		if len(a.preview.Peek().Paths) == 0 || stats.trace != i+1 {
+			b.Fatalf("refresh %d: %+v", i, *stats)
+		}
+		if i+1 < b.N {
+			a.deleteLayer()
+			settle()
+		}
+	}
+	b.ReportMetric(float64(stats.trace)/float64(b.N), "traces/op")
+}
+
+func BenchmarkLayerTranslation(b *testing.B) {
+	a, _, stats, settle := previewEditor(b)
+	for i := range 2 {
+		a.finishImport(0, "gradient.png", previewGradient(256, 256), nil)
+		a.imageX.Set(float64(20 + i*120))
+		a.imageY.Set(40)
+		a.imageScale.Set(80)
+	}
+	settle()
+	*stats = geometryStats{}
+	b.ResetTimer()
+	for i := range b.N {
+		a.imageX.Set(141 - float64(i%2))
+		settle()
+	}
+	if *stats != (geometryStats{}) {
+		b.Fatalf("warm translation rebuilt geometry: %+v", *stats)
+	}
+}
+
 func TestWriteFileAtomicReplacesExistingContent(t *testing.T) {
 	dir := t.TempDir()
 	existing := filepath.Join(dir, "existing.gcode")
@@ -55,7 +143,7 @@ func TestNativeViewKeepsMotionDisabledWithoutPrinter(t *testing.T) {
 	}
 	tt.Resize(1120, 720)
 	tt.SetScale(1.25)
-	if !tt.HasText("XPLOTTER") || !tt.HasText("落笔 Z 高度 mm") || !tt.HasText("抬笔 Z 高度 mm") || !tt.HasText("绘制边框（先画边框，再画内容）") {
+	if !tt.HasText("XPLOTTER") || !tt.HasText("落笔 Z 高度 mm") || !tt.HasText("抬笔 Z 高度 mm") || !tt.HasText("添加矩形") || tt.HasText("绘制边框（先画边框，再画内容）") {
 		t.Fatalf("native view lost controls after resize and scale: %v", tt.Texts())
 	}
 	clip, ok := tt.AccessByRole(ui.RoleCheckBox, "允许裁切")
@@ -66,7 +154,7 @@ func TestNativeViewKeepsMotionDisabledWithoutPrinter(t *testing.T) {
 	if !ok || importButton.Disabled {
 		t.Fatalf("image import must stay available offline: %+v", importButton)
 	}
-	for _, required := range []string{"亮度", "对比度", "Gamma（中间调）", "保边降噪", "最小落笔长度 mm", "最密排线间距 mm", "排线端点收缩倍数", "纯白留白阈值", "圆弧拟合（减少 G-code 线段）", "圆弧拟合误差 mm", "未就绪：请先连接打印机"} {
+	for _, required := range []string{"亮度", "对比度", "Gamma（中间调）", "保边降噪", "最小落笔长度 mm", "最密排线间距 mm", "最疏排线间距 mm", "排线端点收缩倍数", "纯白留白阈值", "圆弧拟合（减少 G-code 线段）", "圆弧拟合误差 mm", "未就绪：请先连接打印机"} {
 		if !tt.HasText(required) {
 			t.Errorf("missing expected control/explanation %q", required)
 		}
@@ -127,6 +215,59 @@ func TestHatchInsetMultiplierSliderRangeAndInput(t *testing.T) {
 	}
 }
 
+func TestHatchSpacingControl(t *testing.T) {
+	var dense, sparse *ui.Signal[float64]
+	tt := ui.NewTester(func() {
+		dense, sparse = ui.NewSignal(.8), ui.NewSignal(3.2)
+		hatchSpacingControl(dense, sparse)
+	}, 334, 120)
+	t.Cleanup(tt.Close)
+	track, ok := tt.Find("排线间距")
+	if !ok || track.Empty() {
+		t.Fatal("missing spacing track")
+	}
+	at := func(mm float32) ui.Point {
+		return ui.Point{X: track.X + 9 + (track.W-18)*(mm-.2)/15.8, Y: track.Center().Y}
+	}
+	check := func(lo, hi float64) {
+		t.Helper()
+		if dense.Peek() != lo || sparse.Peek() != hi {
+			t.Fatalf("spacing %g..%g, want %g..%g", dense.Peek(), sparse.Peek(), lo, hi)
+		}
+	}
+	tt.Drag(at(.8), at(6))
+	check(3.2, 3.2)
+	tt.Drag(at(3.2), at(.75))
+	check(.75, 3.2)
+	tt.Drag(at(3.2), at(.2))
+	check(.75, .75)
+	tt.Drag(at(.75), at(16))
+	check(.75, 16)
+	tt.Drag(at(.75), at(7))
+	check(4, 16)
+	for _, tc := range []struct {
+		label, entry string
+		lo, hi       float64
+	}{
+		{"最疏排线间距 mm", "1.5", 4, 4},
+		{"最疏排线间距 mm", "12", 4, 12},
+		{"最密排线间距 mm", "1.03", 1.05, 12},
+		{"最疏排线间距 mm", "2.5", 1.05, 2.5},
+		{"最密排线间距 mm", "3", 2.5, 2.5},
+	} {
+		field, ok := tt.AccessByRole(ui.RoleTextField, tc.label)
+		if !ok || field.Bounds.Empty() {
+			t.Fatalf("missing input %q", tc.label)
+		}
+		tt.ClickAt(field.Bounds.Center())
+		tt.Key(ui.Ctrl, ui.KeyA)
+		for _, key := range tc.entry {
+			tt.Type(string(key))
+		}
+		check(tc.lo, tc.hi)
+	}
+}
+
 func TestSketchControlsDoNotDependOnOptionalAnimeHatching(t *testing.T) {
 	configDir := t.TempDir()
 	t.Setenv("APPDATA", configDir)
@@ -145,9 +286,17 @@ func TestSketchControlsDoNotDependOnOptionalAnimeHatching(t *testing.T) {
 	if _, ok := tt.AccessByRole(ui.RoleSlider, "主排线角度"); ok {
 		t.Fatal("hatch controls shown for plain line art")
 	}
+	if _, ok := tt.Find("排线间距"); ok {
+		t.Fatal("spacing control shown for plain line art")
+	}
 	state.mode.Set("现实 · 素描交叉排线")
 	tt.Frame()
-	for _, label := range []string{"轮廓阈值（灵敏度）", "主排线角度", "最密排线间距 mm", "纯白留白阈值"} {
+	for _, label := range []string{"最密排线间距 mm", "最疏排线间距 mm"} {
+		if field, ok := tt.AccessByRole(ui.RoleTextField, label); !ok || field.Disabled {
+			t.Errorf("missing sketch spacing input: %s", label)
+		}
+	}
+	for _, label := range []string{"轮廓阈值（灵敏度）", "主排线角度", "纯白留白阈值"} {
 		if slider, ok := tt.AccessByRole(ui.RoleSlider, label); !ok || slider.Disabled {
 			t.Errorf("missing sketch adjustment: %s", label)
 		}
@@ -357,7 +506,6 @@ func TestCurrentJobUsesArcFittingToggle(t *testing.T) {
 	state := &appState{
 		preview:      ui.NewSignalFunc(preview, func(plotPreview, plotPreview) bool { return false }),
 		clipApproved: ui.NewSignal(false),
-		drawBorder:   ui.NewSignal(false),
 		arcFitting:   ui.NewSignal(false),
 		penDownZ:     ui.NewSignal(0.0),
 		penUpZ:       ui.NewSignal(4.0),
@@ -391,10 +539,10 @@ func TestPreviewStatusReflectsArcFittingToggle(t *testing.T) {
 		SegmentsAfter:  40,
 		OutSegments:    3,
 	}
-	if got, want := previewReadyStatus(preview, true, true), "预览就绪 · 1 条笔迹 · 当前 44 段（拟合前 104，减少 60） · 越界 3 段"; got != want {
+	if got, want := previewReadyStatus(preview, true), "预览就绪 · 1 条笔迹 · 当前 40 段（拟合前 100，减少 60） · 越界 3 段"; got != want {
 		t.Fatalf("enabled status = %q, want %q", got, want)
 	}
-	if got, want := previewReadyStatus(preview, false, false), "预览就绪 · 1 条笔迹 · 当前 100 段（拟合后 40，可减少 60） · 越界 3 段"; got != want {
+	if got, want := previewReadyStatus(preview, false), "预览就绪 · 1 条笔迹 · 当前 100 段（拟合后 40，可减少 60） · 越界 3 段"; got != want {
 		t.Fatalf("disabled status = %q, want %q", got, want)
 	}
 }
@@ -462,7 +610,7 @@ func TestDrawPlotPreviewFollowsArcFittingToggle(t *testing.T) {
 		penWidth: ui.NewSignal(.35), minStroke: ui.NewSignal(.5),
 		penDownZ: ui.NewSignal(0.0), penUpZ: ui.NewSignal(4.0),
 		drawFeed: ui.NewSignal(1200.0), travelFeed: ui.NewSignal(3000.0),
-		homed: ui.NewSignal(false), outlineFirst: ui.NewSignal(false), drawBorder: ui.NewSignal(false),
+		homed: ui.NewSignal(false), outlineFirst: ui.NewSignal(false),
 		showUnderlay: ui.NewSignal(false), showContours: ui.NewSignal(true), showHatches: ui.NewSignal(true),
 		showTravel: ui.NewSignal(false), finalPreview: ui.NewSignal(true), previewZoom: ui.NewSignal(1.0),
 		preview: ui.NewSignalFunc(preview, func(plotPreview, plotPreview) bool { return false }),

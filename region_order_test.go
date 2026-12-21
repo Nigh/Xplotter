@@ -20,7 +20,7 @@ func TestRegionOrderingSurvivesClipAndExport(t *testing.T) {
 	paths := [][]point{{{20, 20}, {30, 20}}, {{128, 128}, {130, 128}}, {{40, 40}, {50, 40}}, {{130, 129}, {132, 129}}, {{1, 10}, {5.1, 10}}, {{40, 41}, {50, 41}}}
 	for _, first := range []bool{false, true} {
 		cfg.OutlineFirst = first
-		p, err := prepareRegions(context.Background(), paths, 1, cfg, []int{8, 9, 8, 10, 9}, true)
+		p, err := prepareRegions(context.Background(), paths, 1, cfg, []int{8, 9, 8, 10, 9}, nil, true)
 		if err != nil {
 			t.Fatal(err)
 		}

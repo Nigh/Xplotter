@@ -92,6 +92,11 @@ func TestRunOutlineStopsAfterCompletedEdge(t *testing.T) {
 	}
 
 	commands = nil
+	_, err = runOutline(context.Background(), p, [5]point{{10, 10}, {20, 10}, {20, 20}, {10, 20}, {10, 10}}, point{10, 10}, 105, 256, 104, maxTravelFeed, func() bool { return len(commands) > 0 }, nil)
+	if err != nil || len(commands) != 1 || !strings.Contains(commands[0], "G0 Z104.000") {
+		t.Fatalf("descending outline: %v %v", commands, err)
+	}
+	commands = nil
 	start, final := point{15, 15}, point{}
 	moved, err = runOutline(context.Background(), p,
 		[5]point{{10, 10}, {20, 10}, {20, 20}, {10, 20}, {10, 10}},
