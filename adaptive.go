@@ -6,13 +6,14 @@ type hatchHistogram [255]int
 
 // Count only runs long enough to print. A sample owns half a step on each
 // side, just as it does when splitting the line at pressure transitions.
-func (h *hatchHistogram) record(samples []uint8, step, inset, minStroke float64) {
-	length := float64(len(samples)-1)*step - 2*inset
-	if length <= 0 || length < minStroke {
+func (h *hatchHistogram) record(samples []uint8, step, lo, hi, minStroke float64) {
+	if hi <= lo || hi-lo < minStroke {
 		return
 	}
-	trim := int(inset/step + .5)
-	for _, gray := range samples[trim : len(samples)-trim] {
+	// Interpolated endpoints may extend past the first and last samples.
+	start := min(len(samples)-1, max(0, int(lo/step+.5)))
+	end := max(1, min(len(samples), int(math.Ceil(hi/step+.5))))
+	for _, gray := range samples[start:end] {
 		h[gray]++
 	}
 }

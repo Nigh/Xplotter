@@ -10,6 +10,8 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"math"
+	"runtime"
+	"sync"
 
 	_ "golang.org/x/image/bmp"
 	_ "golang.org/x/image/webp"
@@ -82,6 +84,8 @@ func rotateImage90(ctx context.Context, src image.Image, steps int) (image.Image
 	w, h := b.Dx(), b.Dy()
 	dstW, dstH := rotatedDimensions(w, h, steps)
 	dst := image.NewNRGBA(image.Rect(0, 0, dstW, dstH))
+	straight, _ := src.(*image.NRGBA)
+	rgba, _ := src.(image.RGBA64Image)
 	for y := 0; y < h; y++ {
 		if y&31 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -89,7 +93,6 @@ func rotateImage90(ctx context.Context, src image.Image, steps int) (image.Image
 			}
 		}
 		for x := 0; x < w; x++ {
-			c := color.NRGBAModel.Convert(src.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA)
 			var dx, dy int
 			switch steps {
 			case 1: // 90 deg clockwise
@@ -99,7 +102,15 @@ func rotateImage90(ctx context.Context, src image.Image, steps int) (image.Image
 			case 3: // 270 deg clockwise (90 deg CCW)
 				dx, dy = y, w-1-x
 			}
-			dst.SetNRGBA(dx, dy, c)
+			sx, sy := b.Min.X+x, b.Min.Y+y
+			switch {
+			case straight != nil: // Preserve unassociated colors, even at zero alpha.
+				dst.SetNRGBA(dx, dy, straight.NRGBAAt(sx, sy))
+			case rgba != nil:
+				dst.SetRGBA64(dx, dy, rgba.RGBA64At(sx, sy))
+			default:
+				dst.Set(dx, dy, src.At(sx, sy))
+			}
 		}
 	}
 	return dst, nil
@@ -133,6 +144,17 @@ func buildToneLUT(opt preprocessOptions) [256]uint8 {
 	return lut
 }
 
+// Standard image types, including YCbCr, expose unboxed premultiplied samples.
+func rasterReader(src image.Image) func(int, int) color.RGBA64 {
+	if img, ok := src.(image.RGBA64Image); ok {
+		return img.RGBA64At
+	}
+	return func(x, y int) color.RGBA64 {
+		r, g, b, a := src.At(x, y).RGBA()
+		return color.RGBA64{uint16(r), uint16(g), uint16(b), uint16(a)}
+	}
+}
+
 func buildTraceRaster(ctx context.Context, src image.Image, opt preprocessOptions) (traceRaster, error) {
 	if src == nil {
 		return traceRaster{}, errors.New("trace: nil image")
@@ -144,24 +166,38 @@ func buildTraceRaster(ctx context.Context, src image.Image, opt preprocessOption
 	if err != nil {
 		return traceRaster{}, err
 	}
-	b := rotated.Bounds()
+	read := rasterReader(rotated)
+	return toneRaster(ctx, rotated.Bounds(), opt, func(x, y int) tracePixel {
+		red, green, blue, alpha := read(x, y).RGBA()
+		inv := 65535 - alpha
+		return tracePixel{uint8((red + inv + 128) / 257), uint8((green + inv + 128) / 257), uint8((blue + inv + 128) / 257)}
+	})
+}
+
+// Filters replace the interior and preserve the uniform, tone-mapped paper border.
+func paddedRaster(w, h int, bg tracePixel) traceRaster {
+	r := traceRaster{w: w, h: h, pix: make([]tracePixel, w*h), lum: make([]float64, w*h)}
+	lum := 0.299*float64(bg.r) + 0.587*float64(bg.g) + 0.114*float64(bg.b)
+	for x := range w {
+		i := (h-1)*w + x
+		r.pix[x], r.pix[i] = bg, bg
+		r.lum[x], r.lum[i] = lum, lum
+	}
+	for i := w; i < (h-1)*w; i += w {
+		r.pix[i], r.pix[i+w-1] = bg, bg
+		r.lum[i], r.lum[i+w-1] = lum, lum
+	}
+	return r
+}
+
+func toneRaster(ctx context.Context, b image.Rectangle, opt preprocessOptions, at func(int, int) tracePixel) (traceRaster, error) {
 	w, h := b.Dx(), b.Dy()
 	if w <= 0 || h <= 0 || w > traceMaxPixels/h {
 		return traceRaster{}, fmt.Errorf("trace: image dimensions %dx%d exceed limit", w, h)
 	}
-	r := traceRaster{
-		w:   w + 2,
-		h:   h + 2,
-		pix: make([]tracePixel, (w+2)*(h+2)),
-		lum: make([]float64, (w+2)*(h+2)),
-	}
 	lut := buildToneLUT(opt)
 	bg := lut[255]
-	bgLum := 0.299*float64(bg) + 0.587*float64(bg) + 0.114*float64(bg)
-	for i := range r.pix {
-		r.pix[i] = tracePixel{bg, bg, bg}
-		r.lum[i] = bgLum
-	}
+	r := paddedRaster(w+2, h+2, tracePixel{bg, bg, bg})
 	for y := range h {
 		if y&15 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -169,9 +205,8 @@ func buildTraceRaster(ctx context.Context, src image.Image, opt preprocessOption
 			}
 		}
 		for x := range w {
-			red, green, blue, alpha := rotated.At(b.Min.X+x, b.Min.Y+y).RGBA()
-			inv := 65535 - alpha
-			pr, pg, pb := lut[(red+inv+128)/257], lut[(green+inv+128)/257], lut[(blue+inv+128)/257]
+			c := at(b.Min.X+x, b.Min.Y+y)
+			pr, pg, pb := lut[c.r], lut[c.g], lut[c.b]
 			i := (y+1)*r.w + x + 1
 			r.pix[i] = tracePixel{pr, pg, pb}
 			r.lum[i] = 0.299*float64(pr) + 0.587*float64(pg) + 0.114*float64(pb)
@@ -193,12 +228,11 @@ func buildTraceRaster(ctx context.Context, src image.Image, opt preprocessOption
 
 func applyBilateralDenoise(ctx context.Context, r *traceRaster, strength float64) error {
 	w, h := r.w, r.h
-	srcPix := r.pix
-	srcLum := r.lum
-	dstPix := make([]tracePixel, len(srcPix))
-	dstLum := make([]float64, len(srcLum))
-	copy(dstPix, srcPix)
-	copy(dstLum, srcLum)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	srcPix, srcLum := r.pix, r.lum
+	dst := paddedRaster(w, h, srcPix[0])
 
 	sigmaSpace := (0.9 + strength*0.65) * r.pixelScale()
 	sigmaRange := 10.0 + strength*18.0
@@ -212,87 +246,102 @@ func applyBilateralDenoise(ctx context.Context, r *traceRaster, strength float64
 		rangeWeights[i] = math.Exp(delta * delta * invRange2)
 	}
 	radius := min(5, int(math.Round(2*r.pixelScale())))
-	var spatial [11][11]float64
+	var offsets [121]int
+	var spatial [121]float64
+	n := 0
 	for dy := -radius; dy <= radius; dy++ {
 		for dx := -radius; dx <= radius; dx++ {
-			spatial[dy+radius][dx+radius] = math.Exp(float64(dx*dx+dy*dy) * invSpace2)
+			offsets[n] = dy*w + dx
+			spatial[n] = math.Exp(float64(dx*dx+dy*dy) * invSpace2)
+			n++
 		}
 	}
 
-	for y := 1; y < h-1; y++ {
-		if y&15 == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
+	// Each worker owns a horizontal band. Keep the summation order identical.
+	workers := min(runtime.GOMAXPROCS(0), h-2, 1+(w-2)*(h-2)/(256*256))
+	filter := func(band int) {
+		var edge [121]int
+		for y := 1 + band*(h-2)/workers; y < 1+(band+1)*(h-2)/workers; y++ {
+			if ctx.Err() != nil {
+				return
 			}
-		}
-		for x := 1; x < w-1; x++ {
-			ci := y*w + x
-			cLum := srcLum[ci]
-			var sumR, sumG, sumB, sumW float64
-			for dy := -radius; dy <= radius; dy++ {
-				yy := min(h-1, max(0, y+dy))
-				for dx := -radius; dx <= radius; dx++ {
-					xx := min(w-1, max(0, x+dx))
-					ni := yy*w + xx
+			for x := 1; x < w-1; x++ {
+				neighbors := offsets[:n]
+				if x < radius || x+radius >= w || y < radius || y+radius >= h {
+					k := 0
+					for dy := -radius; dy <= radius; dy++ {
+						row := (min(h-1, max(0, y+dy)) - y) * w
+						for dx := -radius; dx <= radius; dx++ {
+							edge[k] = row + min(w-1, max(0, x+dx)) - x
+							k++
+						}
+					}
+					neighbors = edge[:n]
+				}
+				ci := y*w + x
+				cLum := srcLum[ci]
+				var sumR, sumG, sumB, sumW float64
+				for k, offset := range neighbors {
+					ni := ci + offset
 					dl := math.Abs(srcLum[ni]-cLum) * 32
-					weightIndex := int(dl + 0.5)
-					wt := spatial[dy+radius][dx+radius] * rangeWeights[weightIndex]
+					wt := spatial[k] * rangeWeights[int(dl+0.5)]
 					p := srcPix[ni]
 					sumR += float64(p.r) * wt
 					sumG += float64(p.g) * wt
 					sumB += float64(p.b) * wt
 					sumW += wt
 				}
+				pr := uint8(sumR/sumW + 0.5)
+				pg := uint8(sumG/sumW + 0.5)
+				pb := uint8(sumB/sumW + 0.5)
+				dst.pix[ci] = tracePixel{pr, pg, pb}
+				dst.lum[ci] = 0.299*float64(pr) + 0.587*float64(pg) + 0.114*float64(pb)
 			}
-			pr := uint8(min(255, max(0, int(sumR/sumW+0.5))))
-			pg := uint8(min(255, max(0, int(sumG/sumW+0.5))))
-			pb := uint8(min(255, max(0, int(sumB/sumW+0.5))))
-			dstPix[ci] = tracePixel{pr, pg, pb}
-			dstLum[ci] = 0.299*float64(pr) + 0.587*float64(pg) + 0.114*float64(pb)
 		}
 	}
-	r.pix = dstPix
-	r.lum = dstLum
+	var group sync.WaitGroup
+	for i := 1; i < workers; i++ {
+		group.Go(func() { filter(i) })
+	}
+	filter(0)
+	group.Wait()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	*r = dst
 	return nil
 }
 
 func applyUnsharpMask(ctx context.Context, r *traceRaster, amount float64) error {
 	w, h := r.w, r.h
-	srcPix := r.pix
-	dstPix := make([]tracePixel, len(srcPix))
-	dstLum := make([]float64, len(r.lum))
-	copy(dstPix, srcPix)
-	copy(dstLum, r.lum)
-
-	k := [3]float64{0.25, 0.5, 0.25}
+	dst := paddedRaster(w, h, r.pix[0])
+	// Slide three vertical [1 2 1] sums; divide only after the horizontal pass.
+	column := func(i int) (int, int, int) {
+		a, b, c := r.pix[i-w], r.pix[i], r.pix[i+w]
+		return int(a.r) + 2*int(b.r) + int(c.r), int(a.g) + 2*int(b.g) + int(c.g), int(a.b) + 2*int(b.b) + int(c.b)
+	}
+	sharpen := func(v uint8, sum int) uint8 {
+		return uint8(min(255, max(0, int(float64(v)+amount*(float64(v)-float64(sum)/16)+0.5))))
+	}
 	for y := 1; y < h-1; y++ {
-		if y&31 == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		for x := 1; x < w-1; x++ {
-			var br, bg, bb float64
-			for dy := -1; dy <= 1; dy++ {
-				for dx := -1; dx <= 1; dx++ {
-					wt := k[dx+1] * k[dy+1]
-					p := srcPix[(y+dy)*w+x+dx]
-					br += float64(p.r) * wt
-					bg += float64(p.g) * wt
-					bb += float64(p.b) * wt
-				}
-			}
-			c := srcPix[y*w+x]
-			nr := uint8(min(255, max(0, int(float64(c.r)+amount*(float64(c.r)-br)+0.5))))
-			ng := uint8(min(255, max(0, int(float64(c.g)+amount*(float64(c.g)-bg)+0.5))))
-			nb := uint8(min(255, max(0, int(float64(c.b)+amount*(float64(c.b)-bb)+0.5))))
-			ci := y*w + x
-			dstPix[ci] = tracePixel{nr, ng, nb}
-			dstLum[ci] = 0.299*float64(nr) + 0.587*float64(ng) + 0.114*float64(nb)
+		lr, lg, lb := column(y * w)
+		mr, mg, mb := column(y*w + 1)
+		for i := y*w + 1; i < (y+1)*w-1; i++ {
+			rr, rg, rb := column(i + 1)
+			c := r.pix[i]
+			nr := sharpen(c.r, lr+2*mr+rr)
+			ng := sharpen(c.g, lg+2*mg+rg)
+			nb := sharpen(c.b, lb+2*mb+rb)
+			dst.pix[i] = tracePixel{nr, ng, nb}
+			dst.lum[i] = 0.299*float64(nr) + 0.587*float64(ng) + 0.114*float64(nb)
+			lr, lg, lb = mr, mg, mb
+			mr, mg, mb = rr, rg, rb
 		}
 	}
-	r.pix = dstPix
-	r.lum = dstLum
+	*r = dst
 	return nil
 }
 
@@ -326,6 +375,22 @@ func scaleRaster(ctx context.Context, src image.Image, side int, ink, invert boo
 	}
 	scale := float64(side) / float64(max(w, h))
 	rw, rh := max(1, int(math.Round(float64(w)*scale))), max(1, int(math.Round(float64(h)*scale)))
+	dst, err := reduceRaster(ctx, src, rw, rh, ink, invert, false)
+	if err != nil {
+		return nil, err
+	}
+	return dst, nil
+}
+
+// Layers must retain coverage until after tone mapping. Weight premultiplied
+// colors and coverage together so transparent samples cannot tint the result.
+func reduceRaster(ctx context.Context, src image.Image, rw, rh int, ink, invert, layer bool) (*image.NRGBA, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	read := rasterReader(src)
 	dst := image.NewNRGBA(image.Rect(0, 0, rw, rh))
 	for y := range rh {
 		if err := ctx.Err(); err != nil {
@@ -334,28 +399,35 @@ func scaleRaster(ctx context.Context, src image.Image, side int, ink, invert boo
 		y0, y1 := float64(y*h)/float64(rh), float64((y+1)*h)/float64(rh)
 		for x := range rw {
 			x0, x1 := float64(x*w)/float64(rw), float64((x+1)*w)/float64(rw)
-			var red, green, blue, total float64
-			for sy := int(y0); sy < int(math.Ceil(y1)); sy++ {
+			var red, green, blue, coverage, total float64
+			for sy, end := int(y0), int(math.Ceil(y1)); sy < end; sy++ {
 				wy := min(y1, float64(sy+1)) - max(y0, float64(sy))
-				for sx := int(x0); sx < int(math.Ceil(x1)); sx++ {
+				for sx, right := int(x0), int(math.Ceil(x1)); sx < right; sx++ {
 					weight := wy * (min(x1, float64(sx+1)) - max(x0, float64(sx)))
-					cr, cg, cb, ca := src.At(b.Min.X+sx, b.Min.Y+sy).RGBA()
-					inv := 65535 - ca
-					r, g, bl := float64(cr+inv), float64(cg+inv), float64(cb+inv)
+					cr, cg, cb, ca := read(b.Min.X+sx, b.Min.Y+sy).RGBA()
+					if !layer {
+						inv := 65535 - ca
+						cr, cg, cb, ca = cr+inv, cg+inv, cb+inv, 65535
+					}
+					r, g, bl, a := float64(cr), float64(cg), float64(cb), float64(ca)/65535
 					if ink {
-						dark := 1 - (.299*r+.587*g+.114*bl)/65535
+						lum := (.299*r + .587*g + .114*bl) / 65535
+						dark := a - lum
 						if invert {
-							dark = 1 - dark
+							dark = lum
 						}
 						weight *= 1 + dark
 					}
 					red += r * weight
 					green += g * weight
 					blue += bl * weight
+					coverage += a * weight
 					total += weight
 				}
 			}
-			dst.SetNRGBA(x, y, color.NRGBA{uint8(red/total/257 + .5), uint8(green/total/257 + .5), uint8(blue/total/257 + .5), 255})
+			if coverage > 0 {
+				dst.SetNRGBA(x, y, color.NRGBA{uint8(red/coverage/257 + .5), uint8(green/coverage/257 + .5), uint8(blue/coverage/257 + .5), uint8(coverage/total*255 + .5)})
+			}
 		}
 	}
 	return dst, nil

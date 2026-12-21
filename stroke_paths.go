@@ -26,7 +26,7 @@ func keepOutsideInk(ctx context.Context, r traceRaster, opt traceOptions, origin
 		}
 		var run []point
 		flush := func() {
-			if len(run) >= 2 && polylineLength(run) >= opt.MinStrokeMM {
+			if len(run) >= 2 && reachesLength(run, opt.MinStrokeMM) {
 				paths = append(paths, run)
 			}
 			run = nil
@@ -114,7 +114,7 @@ func redrawInk(ctx context.Context, r traceRaster, opt traceOptions, original []
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if polylineLength(line) < opt.MinStrokeMM {
+		if !reachesLength(line, opt.MinStrokeMM) {
 			continue
 		}
 		paths = append(paths, line)

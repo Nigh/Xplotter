@@ -328,7 +328,11 @@ func previewControls(a *appState) {
 			return msg
 		}
 		if a.scanning.Get() {
-			return fmt.Sprintf("笔压调试 · %.0f × %.0f mm", a.scanCount.Get()*scanPitch-5, scanHeight)
+			if a.calibrationMode.Get() == verifyPressure {
+				return fmt.Sprintf("验证笔压 · %.0f 档 · 已调平", a.pressureCount.Get())
+			}
+			m := a.levelFrame()
+			return fmt.Sprintf("笔压校准 · 5 × 5 · %.1f × %.1f mm", m.W, m.H)
 		}
 		if a.image.Get() == nil {
 			return "工作区 256 × 256 mm · 安全边距 5 mm"

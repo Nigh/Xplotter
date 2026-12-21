@@ -94,6 +94,11 @@ var traceModeOptions = []modeOption{
 		Desc:  "适合彩色插画。保留轮廓，用疏密不同的排线表现阴影。",
 	},
 	{
+		Label: "动漫 · 梯度切向排线",
+		Mode:  modeAnimeFlow,
+		Desc:  "保留线稿，沿局部明暗边缘选择四种排线方向。平坦区域使用主排线角度。",
+	},
+	{
 		Label: "动漫 · XDoG 单线线稿",
 		Mode:  modeAnimeXDoG,
 		Desc:  "适合动漫插画。突出明暗边缘，保留细线。",
@@ -140,6 +145,7 @@ type appState struct {
 	sceneState
 	pressureState
 	scanState
+	levelState
 	contourPasses *ui.Signal[float64]
 	deviceFlow
 	previewFlow
@@ -276,10 +282,10 @@ func view() {
 }
 
 func watchPreviewCalculation(a *appState) {
-	ui.Watch(a.scanning.Get, func(active, _ bool) {
+	ui.Watch(a.editorTab.Get, func(tab, _ int) {
 		a.finishImageDrag(false)
 		a.dragOver.Set(false)
-		if active {
+		if tab != 0 {
 			a.importVersion++
 			a.finalPreview.Set(false)
 			a.preprocessHeld.Set(false)
@@ -613,7 +619,11 @@ func watchPreviewCalculation(a *appState) {
 			a.previewBusy.Set(false)
 			a.preview.Set(*input.scan)
 			a.previewError.Set("")
-			a.editorStatus.Set("笔压调试 · 拖动绘制框定位")
+			if a.calibrationMode.Peek() == readLadder {
+				a.editorStatus.Set("笔压校准 · 录入线数并选择笔压")
+			} else {
+				a.editorStatus.Set(a.jobName() + " · 拖动绘制框定位")
+			}
 			if input.scanErr != nil {
 				a.previewError.Set(input.scanErr.Error())
 			}
@@ -736,8 +746,12 @@ func newAppState(ctx *ui.Context) *appState {
 		if errorText != "" {
 			errorText += "；"
 		}
-		errorText += "读取上次参数失败：" + settingsErr.Error()
-		settings = defaultAppSettings()
+		if errors.Is(settingsErr, errLegacyLevel) {
+			errorText += settingsErr.Error()
+		} else {
+			errorText += "读取上次参数失败：" + settingsErr.Error()
+			settings = defaultAppSettings()
+		}
 	}
 	life, cancel := context.WithCancel(context.Background())
 	a := &appState{
@@ -800,7 +814,19 @@ func newAppState(ctx *ui.Context) *appState {
 		showClasses: ui.NewSignal(false), correctionTool: ui.NewSignal("移动图像"), correction: ui.NewSignal(imageCorrection{}),
 	}
 	a.initScan()
+	a.initLevel(settings)
+	// Levelled motion follows the original polyline, including in preview.
+	var restoreArcs bool
+	ui.Watch(a.levelActive, func(active, previous bool) {
+		if active {
+			restoreArcs = a.arcFitting.Peek()
+			a.arcFitting.Set(false)
+		} else if previous {
+			a.arcFitting.Set(restoreArcs)
+		}
+	})
 	a.initPressure(settings)
+	a.watchLift()
 	a.initDeviceFlow()
 	a.initPreviewFlow()
 	return a
@@ -1026,6 +1052,9 @@ func settingsPanel(a *appState) {
 	ui.Column().Style(panelStyle, s.Width(356), s.Height(s.Fill), s.MinHeight(0), s.Overflow(s.Scroll)).Children(func() {
 		scanControls(a)
 		ui.Show(func() bool { return !a.scanning.Get() }, func() {
+			ui.Show(a.levelActive, func() {
+				ui.Text("绘图调平已启用 · 逐段补偿 Z，暂停圆弧拟合").Style(hintStyle)
+			})
 			ui.Show(func() bool { return a.image.Get() != nil }, func() {
 				layerControls(a)
 				borderControls(a)
@@ -1139,8 +1168,10 @@ func settingsPanel(a *appState) {
 							labeledSlider("纯白留白阈值", a.whiteThreshold, 140, 255, 1, integer,
 								"亮度达到此值时不再排线。调低可扩大留白", nil)
 							hatchSpacingControl(a.hatchSpacing, a.hatchMaxSpacing)
-							ui.Text("区域排线方向").Style(s.FontSize(13))
-							ui.Select(a.regionAngle, regionAngles).Label("区域排线方向")
+							ui.Show(func() bool { return selectedMode(a.mode.Get()) != modeAnimeFlow }, func() {
+								ui.Text("区域排线方向").Style(s.FontSize(13))
+								ui.Select(a.regionAngle, regionAngles).Label("区域排线方向")
+							})
 							labeledSlider("主排线角度", a.hatchAngle, -90, 90, 5,
 								func(v float64) string { return fmt.Sprintf("%.0f°", v) },
 								"第一层排线的倾斜方向", nil)
@@ -1158,7 +1189,7 @@ func settingsPanel(a *appState) {
 					labeledSlider("最小落笔长度 mm", a.minStroke, 0, 5, .1,
 						func(v float64) string { return fmt.Sprintf("%.1f mm", v) },
 						"过滤过短的独立笔迹，避免出墨不稳或扎纸", nil)
-					ui.Checkbox(a.arcFitting, "圆弧拟合（减少 G-code 线段）").Style(checkboxLabelStyle).
+					ui.Checkbox(a.arcFitting, "圆弧拟合（减少 G-code 线段）").Style(checkboxLabelStyle).Disabled(a.levelActive).
 						Tooltip("把连续线段拟合为圆弧，不合并独立笔迹")
 					labeledSlider("圆弧拟合误差 mm", a.arcTolerance, minArcToleranceMM, maxArcToleranceMM, 0.005,
 						func(v float64) string { return fmt.Sprintf("%.3f mm", v) },
@@ -1172,7 +1203,7 @@ func settingsPanel(a *appState) {
 
 func (a *appState) hatchingEnabled() bool {
 	m := selectedMode(a.mode.Get())
-	return !a.scanning.Get() && a.hasRaster() && (m == modeAnimeLineHatch || m == modeRealisticSketch || a.hatch.Get())
+	return !a.scanning.Get() && a.hasRaster() && (m.hasHatching() || a.hatch.Get())
 }
 
 func previewPanel(a *appState) {
@@ -1186,6 +1217,12 @@ func previewPanel(a *appState) {
 			a.canvas.Repaint()
 		}
 	})
+	results := func() bool { return a.scanning.Get() && a.calibrationMode.Get() == readLadder }
+	ui.Show(results, func() { calibrationLadder(a) })
+	ui.Show(func() bool { return !results() }, func() { drawingPreviewPanel(a) })
+}
+
+func drawingPreviewPanel(a *appState) {
 	ui.Column().Style(panelStyle, s.Grow(1), s.MinWidth(0)).Children(func() {
 		ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
 			ui.Text("预览").Style(panelTitleStyle)
@@ -2071,7 +2108,14 @@ func devicePanel(a *appState) {
 			ui.Button("−Y").Disabled(noXY).OnClick(func() { a.jog("Y", -10) })
 			ui.Button("+Y").Disabled(noXY).OnClick(func() { a.jog("Y", 10) })
 		})
-		ui.Button("将当前 Z 设为落笔高度").Disabled(noSurface).OnClick(func() {
+		ui.Button("将当前 Z 设为落笔高度").Disabled(func() bool {
+			return noSurface() || (a.levelActive() || a.scanning.Get()) && !(a.scanning.Get() && a.calibrationMode.Get() == drawLadder)
+		}).OnClick(func() {
+			if a.scanning.Peek() {
+				a.calibrationZ.Set(a.machineZ.Peek())
+				a.status.Set(fmt.Sprintf("已设校准最低 Z = %.3f mm", a.machineZ.Peek()))
+				return
+			}
 			a.penDownZ.Set(a.machineZ.Peek())
 			a.status.Set(fmt.Sprintf("已设落笔 Z = %.3f mm", a.machineZ.Peek()))
 		})
@@ -2082,7 +2126,7 @@ func devicePanel(a *appState) {
 		ui.Accordion(func() {
 			ui.AccordionItem("笔尖高度与运动速度", a.openMachine, func() {
 				pressureControls(a)
-				labeledNumber("抬笔 Z 高度 mm", a.penUpZ, 0, 256, .01, "绘制或导出时，抬笔 Z 至少比落笔 Z 高 0.5 mm", nil)
+				labeledNumber("抬笔 Z 高度 mm", a.penUpZ, 0, 256, .001, "修改落笔高度后自动设为最高落笔 Z 加 0.5 mm，可再手动调高", nil)
 				labeledNumber("绘制速度 mm/min", a.drawFeed, 60, maxDrawFeed, 60, "落笔描线速度，上限 5000 mm/min", nil)
 				labeledNumber("空移速度 mm/min", a.travelFeed, 60, maxTravelFeed, 60, "抬笔空移速度，上限 10000 mm/min", nil)
 				ui.Text("绘制速度控制落笔路径；空移速度控制抬笔移动。速度过高可能导致笔尖跳动或线条偏移。").Style(hintStyle)
@@ -2091,9 +2135,11 @@ func devicePanel(a *appState) {
 		}).Style(s.NoShrink(true))
 		ui.Row().Style(s.Gap(6)).Children(func() {
 			ui.Button("试抬笔").Disabled(func() bool {
-				return noSurface() || !validPenHeights(a.penDownZ.Get(), a.penUpZ.Get(), defaultPlotConfig().BedSize)
+				return noSurface() || !validPenHeights(a.trialZ(), a.penUpZ.Get(), defaultPlotConfig().BedSize)
 			}).OnClick(func() { a.jog("Z", a.penUpZ.Peek()-a.machineZ.Peek()) })
-			ui.Button("试落笔").Disabled(noSurface).OnClick(func() { a.jog("Z", a.penDownZ.Peek()-a.machineZ.Peek()) })
+			ui.Button("试落笔").Disabled(func() bool {
+				return noSurface() || !validPenHeights(a.trialZ(), a.penUpZ.Get(), 256) || a.trialZ() > plotHomeZ
+			}).OnClick(func() { a.jog("Z", a.trialZ()-a.machineZ.Peek()) })
 		})
 		ui.Checkbox(a.penHeightsConfirmed, "落笔和抬笔高度已确认").Style(checkboxLabelStyle).
 			Disabled(func() bool {
@@ -2470,7 +2516,13 @@ func (a *appState) jog(axis string, delta float64) {
 		} else {
 			speed = 1200
 		}
-		if target < 0 || target > 256 || target < a.penDownZ.Peek() {
+		target = math.Round(target*1000) / 1000
+		minZ := math.Round(a.trialZ()*1000) / 1000
+		if a.scanning.Peek() && a.calibrationMode.Peek() == drawLadder && a.contacts.Peek().Count < 5 && contactCorner(a.levelFrame(), a.contacts.Peek().Count) == (point{x, y}) && delta >= -.1 {
+			// Fine approach precedes establishing the ladder's lower limit.
+			minZ = 0
+		}
+		if target < 0 || target > 256 || target < minZ {
 			a.errorText.Set("Z 目标超出安全范围")
 			return
 		}
@@ -2498,6 +2550,7 @@ func (a *appState) jog(axis string, delta float64) {
 	if axis != "Z" {
 		feed = 3000
 	}
+	a.contactZ.Set(-1)
 	a.runAsync("点动移动中…", func(ctx context.Context) error {
 		if err := a.printer.startFreshMotion(ctx); err != nil {
 			return err
@@ -2604,6 +2657,7 @@ func (a *appState) startOutline() {
 		return
 	}
 
+	a.contactZ.Set(-1)
 	a.outlineStop.Store(false)
 	a.outlineActive.Set(true)
 	a.xyClear.Set(false)
@@ -2631,7 +2685,10 @@ func (a *appState) startOutline() {
 
 func (a *appState) jobName() string {
 	if a.scanning.Peek() {
-		return "笔压调试"
+		if a.calibrationMode.Peek() == verifyPressure {
+			return "验证笔压"
+		}
+		return "笔压校准"
 	}
 	if len(a.layers) > 1 {
 		return fmt.Sprintf("画布 · %d 个对象", len(a.layers))
@@ -2645,7 +2702,9 @@ func (a *appState) currentJob() (plotJob, error) {
 	}
 	preview := a.preview.Peek()
 	cfg := preview.Config
-	cfg.PenDownZ = a.penDownZ.Peek()
+	if a.scanning == nil || !a.scanning.Peek() {
+		cfg.PenDownZ = a.penDownZ.Peek()
+	}
 	cfg.PenUpZ = a.penUpZ.Peek()
 	cfg.CurrentX, cfg.CurrentY, cfg.CurrentZ = a.machineX.Peek(), a.machineY.Peek(), a.machineZ.Peek()
 	cfg.DrawFeed = a.drawFeed.Peek()
@@ -2656,6 +2715,7 @@ func (a *appState) currentJob() (plotJob, error) {
 		if a.arcFitting != nil {
 			job.ArcFitting = a.arcFitting.Peek()
 		}
+		a.levelJob(&job)
 	}
 	return job, err
 }
@@ -2705,7 +2765,7 @@ func (a *appState) exportTo(choosePath func() (string, error)) {
 			case name == "":
 				a.exportStatus.Set("已取消导出，未写入文件")
 			default:
-				a.rememberScan(run)
+				a.rememberLevel(run)
 				a.exportStatus.Set("上次导出：" + filepath.Base(name))
 			}
 		})
@@ -2758,7 +2818,7 @@ func (a *appState) startDirect() {
 			}
 			a.ctx.Post(func() { a.progress.Set(fmt.Sprintf("已发送 %d / %d 包 · %s", i+1, len(packets), artwork)) })
 		}
-		a.ctx.Post(func() { a.rememberScan(run) })
+		a.ctx.Post(func() { a.rememberLevel(run) })
 		return nil
 	})
 }
@@ -2829,7 +2889,7 @@ func (a *appState) uploadAndStart() {
 		a.ctx.Post(func() {
 			a.finishSDStart(err)
 			if err == nil {
-				a.rememberScan(run)
+				a.rememberLevel(run)
 			}
 		})
 		return nil

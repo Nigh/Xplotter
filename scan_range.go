@@ -1,0 +1,162 @@
+package main
+
+import (
+	"fmt"
+	"math"
+	"slices"
+
+	"github.com/egoist/mygo/ui"
+)
+
+const (
+	maxLevelLines = 20
+	depthTick     = .005
+)
+
+// Maps saved before variable ladders used 17 lines at 0.025 mm.
+func (m levelMap) lines() int {
+	if m.Lines == 0 {
+		return 17
+	}
+	return m.Lines
+}
+
+// Round each absolute offset, rather than accumulating a rounded step. This
+// keeps both endpoints exact when a wide scan needs more than 19 Z steps.
+func (m *levelMap) ticks(n int) int {
+	if m.Lines == 0 {
+		return (n - 1) * 5
+	}
+	if n <= 0 {
+		return -m.ticks(2)
+	}
+	gaps := m.Lines - 1
+	return (((n-1)*(m.SpanTicks/m.StepTicks) + gaps/2) / gaps) * m.StepTicks
+}
+
+func (m *levelMap) span() float64 { return float64(m.ticks(m.lines())) * depthTick }
+
+func (m *levelMap) inset() (float64, float64) {
+	if m.Lines == 0 {
+		return 3, 6.4
+	}
+	return 4, 7
+}
+
+func (a *appState) scanRange() (levelMap, string) {
+	m := a.levelFrame()
+	series := a.contacts.Get()
+	lo, hi := a.calibrationZ.Get(), a.calibrationZ.Get()+.4
+	if series.Count == 5 {
+		lo = slices.Min(series.Z[:]) - a.contactOffset.Get()
+		hi = slices.Max(series.Z[:]) + a.contactOffset.Get()
+	}
+	step := int(math.Round(a.zResolution.Get() / depthTick))
+	unit := float64(step) * depthTick
+	first := int(math.Floor(lo/unit + 1e-9))
+	if series.Count != 5 {
+		first = int(math.Ceil(lo/unit - 1e-9))
+	}
+	last := int(math.Ceil(hi/unit - 1e-9))
+	if gap := 4 - (last - first); gap > 0 {
+		first = max(0, first-gap/2)
+		last = first + 4
+	}
+	if lo < -1e-9 || first < 0 || last*step > 18000 {
+		return m, "扫描高度超出 0–90 mm，请减小偏移或重新试画"
+	}
+	m.BaseZ = float64(first*step) * depthTick
+	m.Lines = min(maxLevelLines, last-first+1)
+	m.StepTicks = step
+	m.SpanTicks = (last - first) * step
+	return m, ""
+}
+
+func (a *appState) scanDescription() string {
+	if n := a.contacts.Get().Count; n > 0 && n < 5 {
+		return "五点确认后自动计算扫描范围。"
+	}
+	m, msg := a.scanRange()
+	if msg != "" {
+		return msg
+	}
+	return fmt.Sprintf("每组 %d 条 · Z %.3f 至 %.3f mm。由高到低绘制，从下往上数，第 5、10、15、20 条加长。", m.lines(), m.BaseZ+m.span(), m.BaseZ)
+}
+
+// A bilinear cell reaches its maximum at a corner. Include extrapolated edges
+// so the lightest pressure retains 0.5 mm clearance anywhere on the paper.
+func (m *levelMap) peakCorrection() float64 {
+	if m.W == 0 {
+		return 0
+	}
+	bounds, _ := plotBounds(defaultPlotConfig())
+	var xs, ys [7]float64
+	xs[0], xs[6] = bounds.minX, bounds.maxX
+	ys[0], ys[6] = bounds.maxY, bounds.minY
+	for i := range 5 {
+		xs[i+1] = m.sample(i).x
+		ys[i+1] = m.sample(i * 5).y
+	}
+	center := m.height(point{plotHomeX, plotHomeY})
+	peak := center
+	for _, x := range xs {
+		for _, y := range ys {
+			peak = max(peak, m.height(point{x, y}))
+		}
+	}
+	return peak - center
+}
+
+func liftAbove(z float64) float64 { return math.Ceil((z+.5)*1000-1e-8) / 1000 }
+
+func (a *appState) watchLift() {
+	type heights struct {
+		Z     [4]float64
+		Map   levelMap
+		Count int
+	}
+	initial := true
+	activeHeights := func() heights {
+		h := heights{Count: int(a.pressureCount.Get()), Map: a.level.Get()}
+		h.Z[0] = a.penDownZ.Get()
+		for i := 1; i < h.Count; i++ {
+			h.Z[i] = a.extraZ[i-1].Get()
+		}
+		return h
+	}
+	ui.Watch(activeHeights, func(h, _ heights) {
+		if initial {
+			initial = false
+			return
+		}
+		a.penUpZ.Set(liftAbove(slices.Max(h.Z[:h.Count]) + h.Map.peakCorrection()))
+	})
+	type scan struct {
+		Active    bool
+		Low, High float64
+		Complete  bool
+	}
+	ui.Watch(func() scan {
+		if !a.scanning.Get() || a.calibrationMode.Get() != drawLadder {
+			return scan{}
+		}
+		m, msg := a.scanRange()
+		if msg != "" {
+			return scan{}
+		}
+		return scan{true, m.BaseZ, m.BaseZ + m.span(), a.contacts.Get().Count == 5}
+	}, func(v, prev scan) {
+		if !v.Active {
+			if prev.Active && (!a.scanning.Peek() || a.calibrationMode.Peek() != drawLadder) {
+				h := activeHeights()
+				a.penUpZ.Set(max(a.penUpZ.Peek(), liftAbove(slices.Max(h.Z[:h.Count])+h.Map.peakCorrection())))
+			}
+			return
+		}
+		up := liftAbove(v.High)
+		if prev.Active || v.Complete || up > a.penUpZ.Peek() {
+			a.penUpZ.Set(up)
+		}
+		a.penHeightsConfirmed.Set(false)
+	})
+}

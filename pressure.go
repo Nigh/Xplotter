@@ -146,7 +146,7 @@ func (a *appState) pressureSettings() pressureProfile {
 }
 
 func (a *appState) pressureTones() pressureTones {
-	if a.pressureCount == nil || a.scanning != nil && a.scanning.Get() || a.pressureCount.Get() == 1 {
+	if a.pressureCount == nil || a.scanning != nil && a.scanning.Get() && a.calibrationMode.Get() != verifyPressure || a.pressureCount.Get() == 1 {
 		return pressureTones{Count: 1}
 	}
 	t := pressureTones{Count: int(a.pressureCount.Get())}
@@ -177,6 +177,13 @@ func (a *appState) applyPressure(c *plotConfig) {
 func (a *appState) pressureProblem() string {
 	c := defaultPlotConfig()
 	c.PenDownZ, c.PenUpZ = a.penDownZ.Get(), a.penUpZ.Get()
+	if a.scanning != nil && a.scanning.Get() && a.calibrationMode.Get() == drawLadder {
+		m, msg := a.scanRange()
+		if msg != "" {
+			return msg
+		}
+		c.PenDownZ = m.BaseZ + m.span()
+	}
 	a.applyPressure(&c)
 	if err := c.checkPressure(); err != nil {
 		return err.Error()
@@ -185,17 +192,24 @@ func (a *appState) pressureProblem() string {
 }
 
 func pressureControls(a *appState) {
-	ui.Show(func() bool { return !a.scanning.Get() }, func() {
+	ui.Show(func() bool { return !a.scanning.Get() && !a.levelActive() }, func() {
 		labeledNumber("笔压档数", a.pressureCount, 1, 4, 1, "单档使用统一落笔高度，多档按灰度选择排线笔压", nil)
+		labeledNumber("落笔 Z 高度 mm", a.penDownZ, 0, 256, .005, "第 1 档笔压最大，用于轮廓和最深排线", nil)
 	})
-	labeledNumber("落笔 Z 高度 mm", a.penDownZ, 0, 256, .01, "第 1 档笔压最大，用于轮廓、最深排线和笔压扫描起点", nil)
+	ui.Show(a.levelActive, func() {
+		ui.Text(func() string {
+			return fmt.Sprintf("已校准 %d 档 · 中心最重 Z %.3f mm，进入笔压校准调整深度", a.appliedDepths.Get().Count, a.penDownZ.Get())
+		}).Style(hintStyle)
+	})
 	ui.Show(func() bool { return !a.scanning.Get() && a.pressureCount.Get() > 1 }, func() {
 		ui.Text("轮廓用第 1 档。排线按最接近的灰度选档。Z 越低，笔压越大，颜色越深。").Style(hintStyle)
 		ui.Switch(a.adaptivePressure, "自适应笔压灰度").Tooltip("按当前画布的排线灰度分布自动选档，不改变落笔高度")
 		for i, gray := range a.pressureGray {
 			ui.Show(func() bool { return i < int(a.pressureCount.Get()) }, func() {
 				if i > 0 {
-					labeledNumber(fmt.Sprintf("第 %d 档落笔 Z mm", i+1), a.extraZ[i-1], 0, 256, .01, "比上一档的 Z 高，笔压更轻", nil)
+					ui.Show(func() bool { return !a.levelActive() }, func() {
+						labeledNumber(fmt.Sprintf("第 %d 档落笔 Z mm", i+1), a.extraZ[i-1], 0, 256, .005, "比上一档的 Z 高，笔压更轻", nil)
+					})
 				}
 				ui.Show(func() bool { return !a.adaptivePressure.Get() }, func() {
 					labeledNumber(fmt.Sprintf("第 %d 档灰度", i+1), gray, 0, 254, 1, "0 为黑色，纯白不落笔。灰度越高，预览线条越细。", nil)

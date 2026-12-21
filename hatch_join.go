@@ -38,7 +38,7 @@ func matchHatchRows(lines []shortHatch, prev, row int) {
 
 // A successful triple consumes the middle and last rows. Continue from the
 // last leg; a failed triple leaves its two successors available for retry.
-func (first *shortHatch) join(lines []shortHatch, spacing float64, project func(point) float64, r traceRaster, opt traceOptions, clearance []bool, regions *hatchRegions) []point {
+func (first *shortHatch) join(lines []shortHatch, spacing float64, project func(point) float64, r traceRaster, opt traceOptions, clearance hatchMask, regions *hatchRegions) []point {
 	line := first.line
 	for next := first.next; next != 0; {
 		middle := &lines[next]
@@ -68,10 +68,10 @@ func (first *shortHatch) join(lines []shortHatch, spacing float64, project func(
 
 // Walk the diagonal in image coordinates. At a grid corner both neighboring
 // cells must be safe too, even if neither would be hit by a sampled line.
-func clearHatchDiagonal(r traceRaster, opt traceOptions, a, b point, clearance []bool, regions *hatchRegions, id int32, level uint8) bool {
+func clearHatchDiagonal(r traceRaster, opt traceOptions, a, b point, clearance hatchMask, regions *hatchRegions, id int32, level uint8) bool {
 	allowed := func(from, to int) bool {
-		return r.lum[to] < opt.WhiteThreshold && !clearanceMaskAt(clearance, to) &&
-			(regions == nil || regions.labels[to] == id) &&
+		return r.lum[to] < opt.WhiteThreshold && !clearance.at(to) &&
+			(regions == nil || regions.labels[to] == id && regions.active(to)) &&
 			math.Abs(r.lum[from]-r.lum[to]) <= 16 && !hatchColorsDiffer(r.pix[from], r.pix[to]) &&
 			(opt.Pressure.Count <= 1 || opt.Pressure.level(r.lum[to]) == level)
 	}

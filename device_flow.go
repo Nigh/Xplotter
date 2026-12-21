@@ -200,6 +200,12 @@ func (a *appState) motionBlockedReason() string {
 }
 
 func (a *appState) pathsUnavailableReason() string {
+	if a.scanning != nil && a.scanning.Get() && a.calibrationMode.Get() == drawLadder && a.contacts.Get().Count > 0 && a.contacts.Get().Count < 5 {
+		return "请完成五点试画或重置后使用手动范围"
+	}
+	if a.scanning != nil && a.scanning.Get() && a.calibrationMode.Get() == readLadder {
+		return "录入中，请选择绘制图样或验证笔压"
+	}
 	if a.previewBusy.Get() {
 		return "正在计算路径"
 	}
@@ -222,8 +228,11 @@ func (a *appState) exportUnavailableReason() string {
 	}
 	preview := a.preview.Get()
 	cfg := preview.Config
-	cfg.PenDownZ, cfg.PenUpZ = a.penDownZ.Get(), a.penUpZ.Get()
-	a.applyPressure(&cfg)
+	cfg.PenUpZ = a.penUpZ.Get()
+	if a.scanning == nil || !a.scanning.Get() {
+		cfg.PenDownZ = a.penDownZ.Get()
+		a.applyPressure(&cfg)
+	}
 	if err := validateDrawingHeights(cfg); err != nil {
 		return err.Error()
 	}

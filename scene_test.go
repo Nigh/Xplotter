@@ -404,7 +404,7 @@ func TestCanvasSelectionRectangleAndScan(t *testing.T) {
 	if d.previewWidth != 30 || d.previewHeight != 10 || d.previewY != 45 {
 		t.Fatalf("nonuniform resize: %+v", d)
 	}
-	if err := tt.Click("笔压调试"); err != nil {
+	if err := tt.Click("笔压校准"); err != nil {
 		t.Fatal(err)
 	}
 	settle()
@@ -417,11 +417,10 @@ func TestCanvasSelectionRectangleAndScan(t *testing.T) {
 	if len(a.layers) != 3 {
 		t.Fatal("scan changed artwork")
 	}
-	a.scanCount.Set(3)
-	a.scanDescending.Set(true)
+	a.levelBox.Set(levelMap{X: 108, Y: 93, W: 40, H: 70})
 	settle()
 	frame := a.outlineBounds.Peek()
-	if frame[2].x-frame[0].x != 40 || frame[2].y-frame[0].y != 16 {
+	if frame[2].x-frame[0].x != 38 || math.Abs(frame[2].y-frame[0].y-68.8) > 1e-9 {
 		t.Fatalf("wrong scan outline: %v", frame)
 	}
 	bed := a.previewBed(a.canvas.Bounds(), 256)
@@ -442,7 +441,7 @@ func TestCanvasSelectionRectangleAndScan(t *testing.T) {
 	if err := writeGCode(&buf, job, false); err != nil {
 		t.Fatal(err)
 	}
-	for _, z := range []string{"G1 Z1.000", "G1 Z0.950", "G1 Z0.900"} {
+	for _, z := range []string{"G1 Z1.000", "G1 Z1.025", "G1 Z1.400"} {
 		if !strings.Contains(buf.String(), z) {
 			t.Fatal("missing " + z)
 		}

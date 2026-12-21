@@ -41,7 +41,7 @@ func TestTraceWhiteEmptyAndCancelled(t *testing.T) {
 			img.Set(x, y, color.White)
 		}
 	}
-	for _, mode := range []traceMode{modeAnimeLineHatch, modeAnimeXDoG, modeAnimeSkeleton, modeRealisticSketch} {
+	for _, mode := range []traceMode{modeAnimeLineHatch, modeAnimeFlow, modeAnimeXDoG, modeAnimeSkeleton, modeRealisticSketch} {
 		paths, err := trace(context.Background(), img, traceTestOptions(mode))
 		if err != nil {
 			t.Fatalf("mode %s failed: %v", mode, err)
@@ -273,6 +273,18 @@ func TestTraceCrossingKeepsStraightStrokes(t *testing.T) {
 		if math.Hypot(b.x-a.x, b.y-a.y) != 10 {
 			t.Fatalf("stroke turns at crossing: %v", poly)
 		}
+	}
+}
+
+func TestTraceJunctionFollowsUniqueShallowTurn(t *testing.T) {
+	const w = 9
+	mask := make([]bool, w*w)
+	for _, i := range []int{2*w + 2, 3*w + 3, 4*w + 4, 4*w + 5, 4*w + 6, 5*w + 3, 6*w + 2} {
+		mask[i] = true
+	}
+	paths := tracePaths(t.Context(), mask, w, w, 7, 7)
+	if len(paths) != 2 || len(paths[0]) != 5 || paths[0][2] != (point{3.5, 3.5}) || paths[0][4] != (point{5.5, 3.5}) || len(paths[1]) != 3 {
+		t.Fatalf("junction moved, split, or lost a branch: %v", paths)
 	}
 }
 
@@ -851,6 +863,35 @@ func TestPrintableContours(t *testing.T) {
 		if len(p) != 2 || polylineLength(p) < .5 || p[0].y == 1.1 {
 			t.Fatalf("unexpected contour %v", p)
 		}
+	}
+}
+
+func TestPrintableContoursKeepExposedEnds(t *testing.T) {
+	opt := traceTestOptions(modeAnimeSkeleton)
+	for _, width := range []float64{10, 25} {
+		// Longer U wins; only the middle of the horizontal line overlaps.
+		paths := [][]point{{{1, 4}, {1, 1}, {width - 1, 1}, {width - 1, 4}}, {{0, 1.05}, {width, 1.05}}}
+		got, err := printableContours(t.Context(), paths, opt, .07)
+		if err != nil || len(got) != 3 || got[1][0].x != 0 || got[2][len(got[2])-1].x != width {
+			t.Fatalf("width %v: lost exposed ends: %v, %v", width, got, err)
+		}
+		for _, p := range got[1:] {
+			if d := polylineLength(p); d < .75 || d > 1.05 {
+				t.Fatalf("duplicate ink or gap: %v", p)
+			}
+		}
+	}
+}
+
+func TestPrintableContoursRejoinClosedSeam(t *testing.T) {
+	opt := traceTestOptions(modeAnimeSkeleton)
+	paths := [][]point{
+		{{0, 0}, {15, 0}},
+		{{3, 2}, {3, .05}, {6, .05}, {6, 2}, {3, 2}},
+	}
+	got, err := printableContours(t.Context(), paths, opt, .07)
+	if err != nil || len(got) != 2 || len(got[1]) != 4 || got[1][0] != (point{6, .05}) || got[1][3] != (point{3, .05}) {
+		t.Fatalf("open ends must meet the retained stroke, not split at seam: %v, %v", got, err)
 	}
 }
 

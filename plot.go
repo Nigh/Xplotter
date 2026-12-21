@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"math"
 	"slices"
 	"strconv"
@@ -38,6 +39,7 @@ type traceMode string
 
 const (
 	modeAnimeLineHatch  traceMode = "anime-line-hatch"
+	modeAnimeFlow       traceMode = "anime-gradient-hatch"
 	modeAnimeXDoG       traceMode = "anime-xdog"
 	modeAnimeSkeleton   traceMode = "anime-skeleton"
 	modeRealisticSketch traceMode = "realistic-sketch"
@@ -111,7 +113,7 @@ const outlineExtraZ = 10.0
 
 func validPenHeights(penDownZ, penUpZ, bedSize float64) bool {
 	return finite(penDownZ) && finite(penUpZ) && finite(bedSize) &&
-		penDownZ >= 0 && penUpZ >= penDownZ+0.5 && penUpZ <= bedSize
+		penDownZ >= 0 && penUpZ+1e-10 >= penDownZ+0.5 && penUpZ <= bedSize
 }
 
 func outlineClearance(currentZ, penUpZ, bedSize float64) (float64, error) {
@@ -184,6 +186,7 @@ type plotJob struct {
 	ArcPaths   [][]fittedArc
 	Config     plotConfig
 	ArcFitting bool
+	Level      *levelMap
 }
 
 func preparePlot(ctx context.Context, localPaths [][]point, cfg plotConfig) (plotPreview, error) {
@@ -293,6 +296,39 @@ func (job plotJob) downZ(index int) float64 {
 	return job.Config.PenDownZ
 }
 
+func (job *plotJob) levelHome() float64 {
+	if job.Level == nil {
+		return 0
+	}
+	return job.Level.height(point{plotHomeX, plotHomeY})
+}
+
+// Preflight, output and timing must visit the same points, including the
+// initial pen drop and samples between the original polyline vertices.
+func (job *plotJob) leveledPath(index int, home float64) iter.Seq2[point, float64] {
+	const maxStepMM = 2.0
+	base := job.downZ(index)
+	poly := job.Paths[index]
+	return func(yield func(point, float64) bool) {
+		prev := poly[0]
+		for _, p := range poly {
+			dx, dy := p.x-prev.x, p.y-prev.y
+			steps := int(math.Ceil(math.Hypot(dx, dy) / maxStepMM))
+			for k := 1; k < steps; k++ {
+				t := float64(k) / float64(steps)
+				q := point{prev.x + t*dx, prev.y + t*dy}
+				if !yield(q, base+(job.Level.height(q)-home)) {
+					return
+				}
+			}
+			if !yield(p, base+(job.Level.height(p)-home)) {
+				return
+			}
+			prev = p
+		}
+	}
+}
+
 func validateJob(job plotJob) error {
 	if err := validateConfig(job.Config); err != nil {
 		return err
@@ -303,13 +339,24 @@ func validateJob(job plotJob) error {
 	if err := validatePathZ(job.Config, job.PathZ, len(job.Paths)); err != nil {
 		return err
 	}
-	for _, poly := range job.Paths {
+	if job.Level != nil && !job.Level.valid() {
+		return errors.New("绘图调平数据无效，请重新校准或清除")
+	}
+	home := job.levelHome()
+	for i, poly := range job.Paths {
 		if len(poly) < 2 {
 			return ErrNoPaths
 		}
 		for _, p := range poly {
 			if !finite(p.x) || !finite(p.y) || p.x < 0 || p.y < 0 || p.x > job.Config.BedSize || p.y > job.Config.BedSize {
 				return ErrOutOfBounds
+			}
+		}
+		if job.Level != nil {
+			for p, z := range job.leveledPath(i, home) {
+				if !validPenHeights(z, job.Config.PenUpZ, job.Config.BedSize) || z > plotHomeZ {
+					return fmt.Errorf("调平后 X%.3f Y%.3f 处落笔 Z%.3f 超出安全范围（0 至 90 mm，且低于抬笔 Z 至少 0.5 mm）", p.x, p.y, z)
+				}
 			}
 		}
 	}
@@ -327,7 +374,7 @@ const (
 )
 
 func arcPathsForJob(job plotJob) ([][]fittedArc, error) {
-	if !job.ArcFitting {
+	if !job.ArcFitting || job.Level != nil {
 		return nil, nil
 	}
 	if len(job.ArcPaths) == len(job.Paths) {
@@ -416,7 +463,9 @@ func fitArcAt(ctx context.Context, poly []point, start int, tolerance, maxRadius
 
 func fitArcSpan(ctx context.Context, poly []point, start, end int, tolerance, maxRadius float64, bounds rect) (fittedArc, bool, error) {
 	a, b := poly[start], poly[end]
-	if samePoint(a, b) {
+	// At %.3f identical XY endpoints can command a full circle. Keep
+	// sub-grid chords linear, even after translation of cached geometry.
+	if math.Abs(a.x-b.x) <= .001 && math.Abs(a.y-b.y) <= .001 {
 		return fittedArc{}, false, nil
 	}
 	// Constrain the center to the chord bisector so G2/G3 reaches b at
@@ -449,10 +498,15 @@ func fitArcSpan(ctx context.Context, poly []point, start, end int, tolerance, ma
 	k := numerator / (2 * denominator)
 	center := point{a.x + dx/2 - k*dy, a.y + dy/2 + k*dx}
 	radius := math.Hypot(a.x-center.x, a.y-center.y)
-	if !finite(radius) || radius > maxRadius {
+	// I and J must not both round to zero. Otherwise rounding XY and
+	// IJ can change the radius mismatch by at most 4*sqrt(2)*.0005 mm,
+	// below the packetizer's .01 mm limit.
+	if !finite(radius) || radius > maxRadius || (math.Abs(a.x-center.x) <= .0005 && math.Abs(a.y-center.y) <= .0005) {
 		return fittedArc{}, false, nil
 	}
 
+	inner, outer := max(0, radius-tolerance), radius+tolerance
+	inner2, outer2 := inner*inner, outer*outer
 	sweep := 0.0
 	previous := a
 	for i := start + 1; i <= end; i++ {
@@ -464,7 +518,7 @@ func fitArcSpan(ctx context.Context, poly []point, start, end int, tolerance, ma
 		p := poly[i]
 		x, y := p.x-center.x, p.y-center.y
 		// Bound both extremes of every chord, not just its vertices.
-		if math.Abs(math.Hypot(x, y)-radius) > tolerance || radius-distanceToSegment(center, previous, p) > tolerance {
+		if x*x+y*y > outer2 || segmentDistanceSquared(center, previous, p) < inner2 {
 			return fittedArc{}, false, nil
 		}
 		u, v := previous.x-center.x, previous.y-center.y
@@ -545,37 +599,22 @@ func writeGCode(w io.Writer, job plotJob, standalone bool) error {
 	if err != nil {
 		return err
 	}
+	home := job.levelHome()
 	for i, poly := range job.Paths {
 		travelZ := c.PenUpZ
 		if i == 0 {
 			travelZ = initialSafeZ
 		}
 		first := poly[0]
-		if _, err := fmt.Fprintf(w, "G0 Z%.3f F%.0f\nG0 X%.3f Y%.3f F%.0f\nG1 Z%.3f F%.0f\n", travelZ, c.ZFeed, first.x, first.y, c.TravelFeed, job.downZ(i), c.ZFeed); err != nil {
+		if _, err := fmt.Fprintf(w, "G0 Z%.3f F%.0f\nG0 X%.3f Y%.3f F%.0f\n", travelZ, c.ZFeed, first.x, first.y, c.TravelFeed); err != nil {
 			return err
 		}
-		arcIndex := 0
-		for pointIndex := 0; pointIndex+1 < len(poly); {
-			if job.ArcFitting && arcIndex < len(arcPaths[i]) && arcPaths[i][arcIndex].start == pointIndex {
-				arc := arcPaths[i][arcIndex]
-				command := "G3"
-				if arc.sweep < 0 {
-					command = "G2"
-				}
-				end := poly[arc.end]
-				if _, err := fmt.Fprintf(w, "%s X%.3f Y%.3f I%.3f J%.3f F%.0f\n",
-					command, end.x, end.y, arc.center.x-poly[pointIndex].x, arc.center.y-poly[pointIndex].y, c.DrawFeed); err != nil {
-					return err
-				}
-				pointIndex = arc.end
-				arcIndex++
-				continue
-			}
-			p := poly[pointIndex+1]
-			if _, err := fmt.Fprintf(w, "G1 X%.3f Y%.3f F%.0f\n", p.x, p.y, c.DrawFeed); err != nil {
-				return err
-			}
-			pointIndex++
+		var arcs []fittedArc
+		if arcPaths != nil {
+			arcs = arcPaths[i]
+		}
+		if err := job.writeStroke(w, i, home, arcs); err != nil {
+			return err
 		}
 		if _, err := fmt.Fprintf(w, "G0 Z%.3f F%.0f\n", c.PenUpZ, c.ZFeed); err != nil {
 			return err
@@ -584,6 +623,53 @@ func writeGCode(w io.Writer, job plotJob, standalone bool) error {
 	if _, err := fmt.Fprintf(w, "G0 Z%.3f F%.0f\nG0 X%.3f Y%.3f F%.0f\nG0 Z%.3f F%.0f\nM400\n",
 		finalZ, c.ZFeed, plotHomeX, plotHomeY, c.TravelFeed, plotHomeZ, c.ZFeed); err != nil {
 		return err
+	}
+	return nil
+}
+
+func (job *plotJob) writeStroke(w io.Writer, index int, home float64, arcs []fittedArc) error {
+	c := &job.Config
+	if job.Level != nil {
+		first := true
+		for p, z := range job.leveledPath(index, home) {
+			var err error
+			if first {
+				_, err = fmt.Fprintf(w, "G1 Z%.3f F%.0f\n", z, c.ZFeed)
+				first = false
+			} else {
+				_, err = fmt.Fprintf(w, "G1 X%.3f Y%.3f Z%.3f F%.0f\n", p.x, p.y, z, c.DrawFeed)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if _, err := fmt.Fprintf(w, "G1 Z%.3f F%.0f\n", job.downZ(index), c.ZFeed); err != nil {
+		return err
+	}
+	poly := job.Paths[index]
+	for i := 0; i+1 < len(poly); {
+		if len(arcs) > 0 && arcs[0].start == i {
+			arc := arcs[0]
+			command := "G3"
+			if arc.sweep < 0 {
+				command = "G2"
+			}
+			end := poly[arc.end]
+			if _, err := fmt.Fprintf(w, "%s X%.3f Y%.3f I%.3f J%.3f F%.0f\n",
+				command, end.x, end.y, arc.center.x-poly[i].x, arc.center.y-poly[i].y, c.DrawFeed); err != nil {
+				return err
+			}
+			i = arc.end
+			arcs = arcs[1:]
+			continue
+		}
+		p := poly[i+1]
+		if _, err := fmt.Fprintf(w, "G1 X%.3f Y%.3f F%.0f\n", p.x, p.y, c.DrawFeed); err != nil {
+			return err
+		}
+		i++
 	}
 	return nil
 }
@@ -786,6 +872,10 @@ func estimateSeconds(job plotJob) int {
 	if err := validatePathZ(job.Config, job.PathZ, len(job.Paths)); err != nil {
 		return 0
 	}
+	if job.Level != nil && !job.Level.valid() {
+		return 0
+	}
+	home := job.levelHome()
 	arcPaths, err := arcPathsForJob(job)
 	if err != nil {
 		return 0
@@ -798,12 +888,29 @@ func estimateSeconds(job plotJob) int {
 			continue
 		}
 		seconds += math.Hypot(poly[0].x-previous.x, poly[0].y-previous.y) / job.Config.TravelFeed * 60
-		seconds += 2 * (job.Config.PenUpZ - job.downZ(pathIndex)) / job.Config.ZFeed * 60
-		var arcs []fittedArc
-		if job.ArcFitting {
-			arcs = arcPaths[pathIndex]
+		if job.Level != nil {
+			first := true
+			var prev point
+			var prevZ float64
+			for p, z := range job.leveledPath(pathIndex, home) {
+				if first {
+					seconds += (job.Config.PenUpZ - z) / job.Config.ZFeed * 60
+					first = false
+				} else {
+					dx, dy, dz := p.x-prev.x, p.y-prev.y, z-prevZ
+					seconds += math.Sqrt(dx*dx+dy*dy+dz*dz) / job.Config.DrawFeed * 60
+				}
+				prev, prevZ = p, z
+			}
+			seconds += (job.Config.PenUpZ - prevZ) / job.Config.ZFeed * 60
+		} else {
+			seconds += 2 * (job.Config.PenUpZ - job.downZ(pathIndex)) / job.Config.ZFeed * 60
+			var arcs []fittedArc
+			if arcPaths != nil {
+				arcs = arcPaths[pathIndex]
+			}
+			seconds += strokeLength(poly, arcs) / job.Config.DrawFeed * 60
 		}
-		seconds += strokeLength(poly, arcs) / job.Config.DrawFeed * 60
 		previous = poly[len(poly)-1]
 	}
 	seconds += finalPenLiftMM / job.Config.ZFeed * 60
@@ -816,6 +923,12 @@ func simplify(ctx context.Context, poly []point, tolerance float64) ([]point, er
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if len(poly) < 3 || tolerance <= 0 {
+		return poly, nil
+	}
+	keep := make([]bool, len(poly))
+	keep[0], keep[len(poly)-1] = true, true
+	stack := [][2]int{{0, len(poly) - 1}}
 	if len(poly) >= 4 && samePoint(poly[0], poly[len(poly)-1]) {
 		farthest, distance := 1, 0.0
 		for i := 1; i < len(poly)-1; i++ {
@@ -824,43 +937,35 @@ func simplify(ctx context.Context, poly []point, tolerance float64) ([]point, er
 					return nil, err
 				}
 			}
-			if d := math.Hypot(poly[i].x-poly[0].x, poly[i].y-poly[0].y); d > distance {
+			dx, dy := poly[i].x-poly[0].x, poly[i].y-poly[0].y
+			if d := dx*dx + dy*dy; d > distance {
 				farthest, distance = i, d
 			}
 		}
-		if distance > 0 {
-			first, err := simplify(ctx, poly[:farthest+1], tolerance)
-			if err != nil {
-				return nil, err
-			}
-			second, err := simplify(ctx, poly[farthest:], tolerance)
-			if err != nil {
-				return nil, err
-			}
-			return append(slices.Clip(first), second[1:]...), nil
+		if distance == 0 {
+			return poly, nil
 		}
-		return poly, nil
+		keep[farthest] = true
+		stack[0][1] = farthest
+		stack = append(stack, [2]int{farthest, len(poly) - 1})
 	}
-	if len(poly) < 3 || tolerance <= 0 {
-		return poly, nil
-	}
-	keep := make([]bool, len(poly))
-	keep[0], keep[len(poly)-1] = true, true
-	stack := [][2]int{{0, len(poly) - 1}}
 	for len(stack) > 0 {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		span := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		maxDist, index := tolerance, -1
+		maxDist, index := tolerance*tolerance, -1
+		a, b := poly[span[0]], poly[span[1]]
+		dx, dy := b.x-a.x, b.y-a.y
+		length2 := dx*dx + dy*dy
 		for i := span[0] + 1; i < span[1]; i++ {
 			if i&8191 == 0 {
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
 			}
-			if d := distanceToSegment(poly[i], poly[span[0]], poly[span[1]]); d > maxDist {
+			if d := projectedDistanceSquared(poly[i], a, dx, dy, length2); d > maxDist {
 				maxDist, index = d, i
 			}
 		}
@@ -878,14 +983,18 @@ func simplify(ctx context.Context, poly []point, tolerance float64) ([]point, er
 	return out, nil
 }
 
-func distanceToSegment(p, a, b point) float64 {
+func segmentDistanceSquared(p, a, b point) float64 {
 	dx, dy := b.x-a.x, b.y-a.y
-	if dx == 0 && dy == 0 {
-		return math.Hypot(p.x-a.x, p.y-a.y)
+	return projectedDistanceSquared(p, a, dx, dy, dx*dx+dy*dy)
+}
+
+func projectedDistanceSquared(p, a point, dx, dy, length2 float64) float64 {
+	x, y := p.x-a.x, p.y-a.y
+	if dot := x*dx + y*dy; dot > 0 {
+		t := min(1, dot/length2)
+		x, y = x-t*dx, y-t*dy
 	}
-	t := ((p.x-a.x)*dx + (p.y-a.y)*dy) / (dx*dx + dy*dy)
-	t = math.Max(0, math.Min(1, t))
-	return math.Hypot(p.x-(a.x+t*dx), p.y-(a.y+t*dy))
+	return x*x + y*y
 }
 
 type rect struct{ minX, minY, maxX, maxY float64 }
@@ -983,6 +1092,14 @@ func strokeLength(poly []point, arcs []fittedArc) float64 {
 	return total + polylineLength(poly[start:])
 }
 
+func reachesLength(poly []point, minimum float64) bool {
+	length := 0.0
+	for i := 1; i < len(poly) && length < minimum; i++ {
+		length += math.Hypot(poly[i].x-poly[i-1].x, poly[i].y-poly[i-1].y)
+	}
+	return length >= minimum
+}
+
 func polylineLength(poly []point) float64 {
 	if len(poly) < 2 {
 		return 0
@@ -1038,35 +1155,40 @@ func assemblePolylines(ctx context.Context, paths [][]point, tolMM float64) ([][
 		return cellKey{int(math.Floor(p.x / cellSize)), int(math.Floor(p.y / cellSize))}
 	}
 
-	active := make(map[int][]point, len(paths))
+	active := make([][]point, 0, len(paths))
 	grid := make(map[cellKey][]endpointRef, len(paths)*2)
 	addEndpoint := func(id int, end bool, p point) {
 		k := cellOf(p)
 		grid[k] = append(grid[k], endpointRef{id: id, end: end})
 	}
-	orderIDs := make([]int, 0, len(paths))
+	removeEndpoint := func(id int, end bool, p point) {
+		k := cellOf(p)
+		refs := grid[k]
+		if i := slices.Index(refs, endpointRef{id, end}); i >= 0 {
+			grid[k] = slices.Delete(refs, i, i+1)
+		}
+	}
 	for _, p := range paths {
 		if len(p) < 2 {
 			continue
 		}
-		id := len(orderIDs)
-		active[id] = p
-		orderIDs = append(orderIDs, id)
+		id := len(active)
+		active = append(active, p)
 		if !samePoint(p[0], p[len(p)-1]) {
 			addEndpoint(id, false, p[0])
 			addEndpoint(id, true, p[len(p)-1])
 		}
 	}
 
-	for _, id := range orderIDs {
+	for id := range active {
 		if id&255 == 0 {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 		}
 		for {
-			poly, ok := active[id]
-			if !ok || samePoint(poly[0], poly[len(poly)-1]) {
+			poly := active[id]
+			if poly == nil || samePoint(poly[0], poly[len(poly)-1]) {
 				break
 			}
 			tail := poly[len(poly)-1]
@@ -1078,10 +1200,7 @@ func assemblePolylines(ctx context.Context, paths [][]point, tolMM float64) ([][
 						if ref.id == id {
 							continue
 						}
-						other, exists := active[ref.id]
-						if !exists {
-							continue
-						}
+						other := active[ref.id]
 						if samePoint(other[0], other[len(other)-1]) {
 							continue
 						}
@@ -1100,7 +1219,10 @@ func assemblePolylines(ctx context.Context, paths [][]point, tolMM float64) ([][
 				break
 			}
 			other := active[bestID]
-			delete(active, bestID)
+			removeEndpoint(id, true, tail)
+			removeEndpoint(bestID, false, other[0])
+			removeEndpoint(bestID, true, other[len(other)-1])
+			active[bestID] = nil
 			if bestEnd {
 				for i, j := 0, len(other)-1; i < j; i, j = i+1, j-1 {
 					other[i], other[j] = other[j], other[i]
@@ -1112,13 +1234,7 @@ func assemblePolylines(ctx context.Context, paths [][]point, tolMM float64) ([][
 		}
 	}
 
-	out := make([][]point, 0, len(active))
-	for _, id := range orderIDs {
-		if poly, ok := active[id]; ok {
-			out = append(out, poly)
-		}
-	}
-	return out, nil
+	return slices.DeleteFunc(active, func(poly []point) bool { return poly == nil }), nil
 }
 
 func orderPaths(ctx context.Context, paths [][]point, current point) ([]int, error) {
@@ -1160,21 +1276,22 @@ func orderEntries(ctx context.Context, paths [][]point, order []int, current poi
 		return cellKey{int(math.Floor(p.x / cellSize)), int(math.Floor(p.y / cellSize))}
 	}
 
-	remaining := make(map[int]bool, len(order))
+	// Grid entries reference slots in this run, not global path IDs.
+	remaining := make([]int, len(order))
 	grid := make(map[cellKey][]int)
 	for k, idx := range order {
 		if k&4095 == 0 && ctx.Err() != nil {
 			return ctx.Err()
 		}
 		i := strokeIndex(idx)
-		remaining[i] = true
+		remaining[k] = i
 		if len(order) > 16 {
 			a, b := strokeEnds(paths, i)
 			ks := cellOf(a)
-			grid[ks] = append(grid[ks], i)
+			grid[ks] = append(grid[ks], k)
 			if i < reversible && a != b {
 				ke := cellOf(b)
-				grid[ke] = append(grid[ke], ^i)
+				grid[ke] = append(grid[ke], ^k)
 			}
 		}
 	}
@@ -1184,25 +1301,30 @@ func orderEntries(ctx context.Context, paths [][]point, order []int, current poi
 			return ctx.Err()
 		}
 		curCell := cellOf(current)
-		best, bestD2 := 0, math.Inf(1)
-		consider := func(i int) {
+		best, slot, bestD2 := 0, 0, math.Inf(1)
+		consider := func(k int) {
+			i := remaining[strokeIndex(k)]
+			if i < 0 {
+				return
+			}
+			if k < 0 {
+				i = ^i
+			}
 			pt, _ := strokeEnds(paths, i)
 			dx, dy := pt.x-current.x, pt.y-current.y
 			d2 := dx*dx + dy*dy
 			if d2 < bestD2 || d2 == bestD2 && strokeIndex(i) < strokeIndex(best) {
-				best, bestD2 = i, d2
+				best, slot, bestD2 = i, strokeIndex(k), d2
 			}
 		}
-		for r := 0; len(remaining) > 16 && r <= maxRing; r++ {
+		for r := 0; len(order)-step > 16 && r <= maxRing; r++ {
 			for dx := -r; dx <= r; dx++ {
 				for dy := -r; dy <= r; dy++ {
 					if r > 0 && dx != -r && dx != r && dy != -r && dy != r {
 						continue
 					}
-					for _, i := range grid[cellKey{curCell.cx + dx, curCell.cy + dy}] {
-						if remaining[strokeIndex(i)] {
-							consider(i)
-						}
+					for _, k := range grid[cellKey{curCell.cx + dx, curCell.cy + dy}] {
+						consider(k)
 					}
 				}
 			}
@@ -1212,14 +1334,17 @@ func orderEntries(ctx context.Context, paths [][]point, order []int, current poi
 			}
 		}
 		if bestD2 > maxRing*maxRing*cellSize*cellSize {
-			for i := range remaining {
-				consider(i)
+			for k, i := range remaining {
+				if i < 0 {
+					continue
+				}
+				consider(k)
 				if i < reversible {
-					consider(^i)
+					consider(^k)
 				}
 			}
 		}
-		delete(remaining, strokeIndex(best))
+		remaining[slot] = -1
 		order[step] = best
 		_, current = strokeEnds(paths, best)
 	}

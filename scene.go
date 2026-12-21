@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"image"
-	"image/color"
 	"math"
 	"slices"
 
@@ -65,7 +64,7 @@ func (a *appState) addRectangle() {
 var rectangleImage = newRectangleImage()
 
 func newRectangleImage() image.Image {
-	src := newSVGPreviewImage(svgArtwork{1, 1, [][]point{{{0, 0}, {1, 0}, {1, 1}, {0, 1}, {0, 0}}}}).(*svgPreviewImage)
+	src := newSVGPreviewImage(svgArtwork{Width: 1, Height: 1, Paths: [][]point{{{0, 0}, {1, 0}, {1, 1}, {0, 1}, {0, 0}}}}).(*svgPreviewImage)
 	src.rectangle = true
 	return src
 }
@@ -288,40 +287,27 @@ func (scene *canvasScene) compose(ctx context.Context, opt traceOptions, toleran
 		x, y := px(l.x-f.x), px(f.y+f.h-l.y-l.h)
 		dst := image.Rect(x, y, max(x+1, px(l.x+l.w-f.x)), max(y+1, px(f.y+f.h-l.y)))
 		w, h := rotatedDimensions(dst.Dx(), dst.Dy(), l.pre.RotateSteps)
-		scaled := image.NewNRGBA(image.Rect(0, 0, w, h))
-		draw.ApproxBiLinear.Scale(scaled, scaled.Bounds(), l.src, l.src.Bounds(), draw.Src, nil)
+		if err := validatePreprocessOptions(l.pre); err != nil {
+			return nil, nil, err
+		}
+		var scaled *image.NRGBA
+		var err error
+		if b := l.src.Bounds(); b.Dx() > w || b.Dy() > h {
+			scaled, err = reduceRaster(ctx, l.src, w, h, opt.Mode != modeRealisticSketch, l.pre.Invert, true)
+			if err != nil {
+				return nil, nil, err
+			}
+		} else {
+			scaled = image.NewNRGBA(image.Rect(0, 0, w, h))
+			draw.ApproxBiLinear.Scale(scaled, scaled.Bounds(), l.src, b, draw.Src, nil)
+		}
 		rotated, err := rotateImage90(ctx, scaled, l.pre.RotateSteps)
 		if err != nil {
 			return nil, nil, err
 		}
 		src := rotated.(*image.NRGBA)
-		pre := l.pre
-		pre.RotateSteps = 0
-		// Process unassociated color, then composite with the original alpha.
-		alpha := make([]byte, dst.Dx()*dst.Dy())
-		for i := range alpha {
-			if i&65535 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, nil, err
-				}
-			}
-			alpha[i] = src.Pix[4*i+3]
-			src.Pix[4*i+3] = 255
-		}
-		r, err := buildTraceRaster(ctx, src, pre)
-		if err != nil {
+		if err := processLayer(ctx, src, l.pre); err != nil {
 			return nil, nil, err
-		}
-		for y := range dst.Dy() {
-			if y&31 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, nil, err
-				}
-			}
-			for x := range dst.Dx() {
-				c := r.pix[(y+1)*r.w+x+1]
-				src.SetNRGBA(x, y, color.NRGBA{c.r, c.g, c.b, alpha[y*dst.Dx()+x]})
-			}
 		}
 		draw.Draw(canvas, dst, src, image.Point{}, draw.Over)
 	}
@@ -329,4 +315,39 @@ func (scene *canvasScene) compose(ctx context.Context, opt traceOptions, toleran
 		return nil, vectors, nil
 	}
 	return canvas, vectors, nil
+}
+
+// The scaled buffer belongs to this layer. Map straight RGB without touching
+// alpha, allocating a padded raster only for filters that need neighboring pixels.
+func processLayer(ctx context.Context, src *image.NRGBA, pre preprocessOptions) error {
+	if pre.Denoise == 0 && pre.Sharpen == 0 {
+		lut := buildToneLUT(pre)
+		for y := range src.Rect.Dy() {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			row := src.Pix[y*src.Stride : y*src.Stride+4*src.Rect.Dx()]
+			for i := 0; i < len(row); i += 4 {
+				row[i], row[i+1], row[i+2] = lut[row[i]], lut[row[i+1]], lut[row[i+2]]
+			}
+		}
+		return nil
+	}
+	r, err := toneRaster(ctx, src.Bounds(), pre, func(x, y int) tracePixel {
+		c := src.NRGBAAt(x, y)
+		return tracePixel{c.R, c.G, c.B}
+	})
+	if err != nil {
+		return err
+	}
+	for y := range src.Rect.Dy() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		row := src.Pix[y*src.Stride:]
+		for x, c := range r.pix[(y+1)*r.w+1 : (y+2)*r.w-1] {
+			row[4*x], row[4*x+1], row[4*x+2] = c.r, c.g, c.b
+		}
+	}
+	return nil
 }

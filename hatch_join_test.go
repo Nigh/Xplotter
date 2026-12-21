@@ -136,11 +136,14 @@ func TestHatchZBlocked(t *testing.T) {
 
 func TestHatchZRetryAndMissingRows(t *testing.T) {
 	r, opt := shortHatchFixture(4)
-	mask := make([]bool, len(r.lum))
-	mask[16*r.w+86] = true
+	mask := newHatchMask(len(r.lum))
+	mask.set(16*r.w + 86)
 	scan := func(skip int) [][]point {
-		return scanDirectionalHatch(context.Background(), r, opt, .3, 0, .05,
-			func(row int, _ float64) bool { return row != skip }, mask, nil)
+		thresholds := []float64{255, 255, 255, 255}
+		if skip >= 0 {
+			thresholds[skip] = 0
+		}
+		return scanDirectionalHatch(context.Background(), r, opt, .3, 0, .05, thresholds, mask, nil)
 	}
 	ink := filterShortPaths(scan(-1), opt.MinStrokeMM)
 	if len(ink) != 1 || len(ink[0]) != 4 || !samePoint(ink[0][0], point{1.1, .7}) {

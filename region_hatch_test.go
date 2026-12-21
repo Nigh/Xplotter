@@ -6,6 +6,30 @@ import (
 	"testing"
 )
 
+func TestGradientHatchFollowsLocalEdges(t *testing.T) {
+	const w = 202
+	r := traceRaster{w: w, h: w, lum: make([]float64, w*w), pix: make([]tracePixel, w*w)}
+	opt := traceTestOptions(modeAnimeFlow)
+	opt.WidthMM, opt.HeightMM = 40, 40
+	opt.RegionAngle = "固定"
+	for _, tc := range []struct{ dx, dy float64 }{{1, 0}, {0, 1}, {0, 0}} {
+		for i := range r.lum {
+			r.lum[i] = 10 + tc.dx*float64(i%w) + tc.dy*float64(i/w)
+		}
+		lines, _, _, err := regionHatches(t.Context(), r, &opt, nil, nil)
+		if err != nil || len(lines) == 0 {
+			t.Fatalf("missing hatches: %v", err)
+		}
+		for _, line := range lines {
+			a, b := line[0], line[1]
+			dx, dy := b.x-a.x, b.y-a.y
+			if math.Abs(dx*tc.dx+dy*tc.dy) > 1e-6 || tc.dx+tc.dy == 0 && math.Abs(dx+dy) > 1e-6 {
+				t.Fatalf("gradient %v: wrong tangent or flat fallback %v", tc, line)
+			}
+		}
+	}
+}
+
 func TestRegionHatchesFinishEachIslandAndRespectHoles(t *testing.T) {
 	r := solidHatchRaster()
 	protected := make([]bool, len(r.lum))

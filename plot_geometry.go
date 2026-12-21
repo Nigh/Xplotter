@@ -240,6 +240,7 @@ func (g *placedGeometry) prepare(ctx context.Context, frame artworkLayer, cfg pl
 		if len(line) < 2 {
 			continue
 		}
+		contained := true
 		for j, p := range line {
 			if j&8191 == 0 && ctx.Err() != nil {
 				return ctx.Err()
@@ -248,6 +249,7 @@ func (g *placedGeometry) prepare(ctx context.Context, frame artworkLayer, cfg pl
 				return errors.New("path coordinate outside image or not finite")
 			}
 			l.extent.include(p)
+			contained = contained && p.x >= b.minX && p.x <= b.maxX && p.y >= b.minY && p.y <= b.maxY
 		}
 		if stats != nil {
 			stats.simplify++
@@ -259,9 +261,18 @@ func (g *placedGeometry) prepare(ctx context.Context, frame artworkLayer, cfg pl
 		if stats != nil {
 			stats.clip++
 		}
-		inside, outside, err := clipPolyline(ctx, simple, b)
-		if err != nil {
-			return err
+		var inside, outside [][]point
+		// Clipping also removes zero-length segments. Preserve that behavior.
+		for j := 1; contained && j < len(simple); j++ {
+			contained = !samePoint(simple[j-1], simple[j])
+		}
+		if contained {
+			inside = [][]point{simple}
+		} else {
+			inside, outside, err = clipPolyline(ctx, simple, b)
+			if err != nil {
+				return err
+			}
 		}
 		for _, poly := range outside {
 			g.preview.OutSegments += len(poly) - 1
@@ -275,7 +286,7 @@ func (g *placedGeometry) prepare(ctx context.Context, frame artworkLayer, cfg pl
 			g.preview.OutOfBoundsHatches = append(g.preview.OutOfBoundsHatches, outside...)
 		}
 		for _, stroke := range inside {
-			if cfg.MinStrokeMM > 0 && polylineLength(stroke) < cfg.MinStrokeMM {
+			if !reachesLength(stroke, cfg.MinStrokeMM) {
 				continue
 			}
 			l.paths = append(l.paths, stroke)
@@ -470,12 +481,14 @@ func (g *placedGeometry) orient(ctx context.Context, c, h int, reversed []bool, 
 				g.splitPaths()
 				copied = true
 			}
-			l.paths[i], p.Paths[i] = slices.Clone(l.paths[i]), slices.Clone(p.Paths[i])
+			p.Paths[i] = slices.Clone(p.Paths[i])
 			for _, arc := range l.arcs[i] {
 				p.SegmentsAfter += arc.end - arc.start - 1
 			}
 		}
 		if flip {
+			// Unclipped strokes may still reference the source trace.
+			l.paths[i] = slices.Clone(l.paths[i])
 			slices.Reverse(l.paths[i])
 			slices.Reverse(p.Paths[i])
 			l.reversed[i] = reversed[index]
