@@ -11,6 +11,7 @@ import (
 	_ "image/png"
 	"io"
 	"math"
+	"math/bits"
 	"slices"
 )
 
@@ -105,9 +106,13 @@ func (opt traceOptions) withDefaults() traceOptions {
 	return opt
 }
 
+func (m traceMode) hasHatching() bool {
+	return m == modeAnimeLineHatch || m == modeAnimeFlow || m == modeRealisticSketch
+}
+
 func validTraceMode(mode traceMode) bool {
 	switch mode {
-	case modeAnimeLineHatch, modeAnimeXDoG, modeAnimeSkeleton, modeRealisticSketch:
+	case modeAnimeLineHatch, modeAnimeFlow, modeAnimeXDoG, modeAnimeSkeleton, modeRealisticSketch:
 		return true
 	default:
 		return false
@@ -196,10 +201,15 @@ func (cache *scaleCache) traceArtwork(ctx context.Context, src image.Image, opt 
 	case modeAnimeSkeleton:
 		mask, err = adaptiveSkeletonMask(ctx, r, opt.EdgeThreshold)
 		join = 0.12
-	case modeAnimeXDoG, modeAnimeLineHatch:
+	case modeAnimeXDoG:
 		mask, err = xdogMask(ctx, r, opt.EdgeThreshold)
-		if err == nil && opt.Mode == modeAnimeLineHatch {
+	case modeAnimeLineHatch, modeAnimeFlow:
+		mask, err = xdogResponse(ctx, r, opt.EdgeThreshold)
+		if err == nil {
 			for i, edge := range chromaEdgeMask(ctx, r, opt.EdgeThreshold) {
+				if i&16383 == 0 && ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
 				mask[i] = mask[i] || edge
 			}
 		}
@@ -212,11 +222,9 @@ func (cache *scaleCache) traceArtwork(ctx context.Context, src image.Image, opt 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if opt.Mode == modeAnimeLineHatch || opt.Mode == modeRealisticSketch {
-		if err := removeSmallMaskComponents(ctx, mask, r.w, r.h, int(math.Round(4*r.pixelScale()))); err != nil {
-			return nil, err
-		}
-		if err := thin(ctx, mask, r.w, r.h); err != nil {
+	if opt.Mode.hasHatching() {
+		mask, err = cleanTraceMask(ctx, r, mask)
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -232,6 +240,9 @@ func (cache *scaleCache) traceArtwork(ctx context.Context, src image.Image, opt 
 	}
 	var excluded []bool
 	var classes []uint8
+	if opt.Mode == modeAnimeFlow {
+		opt.RegionAngle = "固定" // Per-pixel directions replace the per-island setting.
+	}
 	regional := opt.RegionAngle != "" && opt.RegionAngle != "固定"
 	if regional || opt.ProtectText || opt.OverrideClass != 0 || opt.ShowClasses || opt.StrokeStyle != "" && opt.StrokeStyle != "原样" {
 		paths, excluded, classes, err = classifyStrokes(ctx, r, opt, paths)
@@ -246,7 +257,7 @@ func (cache *scaleCache) traceArtwork(ctx context.Context, src image.Image, opt 
 		}
 	}
 	contourCount := len(paths)
-	hatching := opt.Mode == modeRealisticSketch || opt.Mode == modeAnimeLineHatch || opt.Hatch
+	hatching := opt.Mode.hasHatching() || opt.Hatch
 	contours := paths
 	if hatching && details != nil && len(details.vectorContours) != 0 {
 		contours = append(contours, details.vectorContours...)
@@ -398,13 +409,37 @@ func printableContours(ctx context.Context, paths [][]point, opt traceOptions, p
 		}
 		return 0
 	})
+	covered := func(s sample) bool {
+		x, y := int(s.p.x/radius), int(s.p.y/radius)
+		for i := x - 1; i <= x+1; i++ {
+			for j := y - 1; j <= y+1; j++ {
+				for _, q := range grid[cell{i, j}] {
+					dx, dy := s.p.x-q.p.x, s.p.y-q.p.y
+					if dx*dx+dy*dy <= radius*radius && math.Abs(s.dir.x*q.dir.x+s.dir.y*q.dir.y) >= .94 {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
 	var samples []sample
+	type fragment struct {
+		line       []point
+		start, end int
+	}
+	var runs []fragment
 	for _, stroke := range strokes {
 		poly := stroke.points
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		samples = samples[:0]
+		runs = runs[:0]
+		var run []point
+		start := 0
+		split := false
+		cut := false
 		for i := 1; i < len(poly); i++ {
 			a, b := poly[i-1], poly[i]
 			dx, dy := b.x-a.x, b.y-a.y
@@ -416,32 +451,65 @@ func printableContours(ctx context.Context, paths [][]point, opt traceOptions, p
 			n := int(math.Ceil(length / (radius * .5)))
 			for j := range n {
 				t := (float64(j) + .5) / float64(n)
-				samples = append(samples, sample{point{a.x + t*dx, a.y + t*dy}, dir})
-			}
-		}
-		covered := 0
-	lookup:
-		for _, s := range samples {
-			x, y := int(s.p.x/radius), int(s.p.y/radius)
-			for i := x - 1; i <= x+1; i++ {
-				for j := y - 1; j <= y+1; j++ {
-					for _, q := range grid[cell{i, j}] {
-						dx, dy := s.p.x-q.p.x, s.p.y-q.p.y
-						if dx*dx+dy*dy <= radius*radius && math.Abs(s.dir.x*q.dir.x+s.dir.y*q.dir.y) >= .94 {
-							covered++
-							continue lookup
+				s := sample{point{a.x + t*dx, a.y + t*dy}, dir}
+				if covered(s) {
+					if !cut {
+						if !split {
+							run = poly[:i:i]
+							split = true
 						}
+						if j > 0 {
+							u := float64(j) / float64(n)
+							run = append(run, point{a.x + u*dx, a.y + u*dy})
+						}
+						if len(run) > 1 {
+							runs = append(runs, fragment{run, start, len(samples)})
+						}
+						run = nil
 					}
+					cut = true
+					continue
+				}
+				if cut {
+					u := float64(j) / float64(n)
+					start = len(samples)
+					run = []point{{a.x + u*dx, a.y + u*dy}}
+					cut = false
+				}
+				samples = append(samples, s)
+				if split && j == n-1 {
+					run = append(run, b)
 				}
 			}
 		}
-		if covered*10 >= len(samples)*9 {
-			continue
+		if !split {
+			run = poly
 		}
-		kept = append(kept, poly)
-		for _, s := range samples {
-			k := cell{int(s.p.x / radius), int(s.p.y / radius)}
-			grid[k] = append(grid[k], s)
+		if len(run) > 1 {
+			runs = append(runs, fragment{run, start, len(samples)})
+		}
+		index := func(f fragment) {
+			for _, s := range samples[f.start:f.end] {
+				k := cell{int(s.p.x / radius), int(s.p.y / radius)}
+				grid[k] = append(grid[k], s)
+			}
+		}
+		// A closed contour may have one printable run across its seam.
+		if len(runs) > 1 {
+			last := runs[len(runs)-1]
+			if samePoint(last.line[len(last.line)-1], runs[0].line[0]) {
+				runs[0].line = append(last.line, runs[0].line[1:]...)
+				runs = runs[:len(runs)-1]
+				if reachesLength(runs[0].line, opt.MinStrokeMM) {
+					index(last)
+				}
+			}
+		}
+		for _, f := range runs {
+			if !split || reachesLength(f.line, opt.MinStrokeMM) {
+				kept = append(kept, f.line)
+				index(f)
+			}
 		}
 	}
 	return kept, nil
@@ -449,16 +517,14 @@ func printableContours(ctx context.Context, paths [][]point, opt traceOptions, p
 
 func finiteTrace(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
 
-func otsu(v []float64) float64 {
-	var hist [256]int
-	for _, x := range v {
-		hist[min(255, max(0, int(x)))]++
-	}
+func otsu(hist *[256]int) float64 {
 	var sum float64
+	total := 0
 	for i, n := range hist {
 		sum += float64(i * n)
+		total += n
 	}
-	total, leftN, leftSum, best, threshold := len(v), 0, 0.0, -1.0, 127
+	leftN, leftSum, best, threshold := 0, 0.0, -1.0, 127
 	for i, n := range hist {
 		leftN += n
 		if leftN == 0 {
@@ -478,53 +544,101 @@ func otsu(v []float64) float64 {
 	return float64(threshold)
 }
 
+// Each bit indicates a Guo-Hall deletion phase, with neighbors clockwise from north.
+var thinPhases = func() (table [256]uint8) {
+	for pattern := range table {
+		var n [8]bool
+		for k := range n {
+			n[k] = pattern&(1<<k) != 0
+		}
+		transitions, left, right := 0, 0, 0
+		for k := 0; k < 8; k += 2 {
+			if !n[k] && (n[k+1] || n[(k+2)%8]) {
+				transitions++
+			}
+			if n[(k+7)%8] || n[k] {
+				left++
+			}
+			if n[k] || n[k+1] {
+				right++
+			}
+		}
+		if neighbors := min(left, right); transitions != 1 || neighbors < 2 || neighbors > 3 {
+			continue
+		}
+		if !(n[6] && (n[4] || n[5] || !n[7])) {
+			table[pattern] |= 1
+		}
+		if !(n[2] && (n[0] || n[1] || !n[3])) {
+			table[pattern] |= 2
+		}
+	}
+	return table
+}()
+
 func thin(ctx context.Context, m []bool, w, h int) error {
-	changed := true
-	remove := make([]int, 0)
-	for changed {
-		changed = false
-		for phase := 0; phase < 2; phase++ {
-			remove = remove[:0]
-			for y := 1; y < h-1; y++ {
-				if y&31 == 0 {
-					if err := ctx.Err(); err != nil {
-						return err
-					}
-				}
-				for x := 1; x < w-1; x++ {
-					i := y*w + x
-					if !m[i] {
-						continue
-					}
-					n := [8]bool{m[i-w], m[i-w+1], m[i+1], m[i+w+1], m[i+w], m[i+w-1], m[i-1], m[i-w-1]}
-					// Guo-Hall counts connected neighbor pairs. Opposite
-					// sides of a two-pixel diagonal must not vanish together.
-					transitions, left, right := 0, 0, 0
-					for k := 0; k < 8; k += 2 {
-						if !n[k] && (n[k+1] || n[(k+2)%8]) {
-							transitions++
-						}
-						if n[(k+7)%8] || n[k] {
-							left++
-						}
-						if n[k] || n[k+1] {
-							right++
-						}
-					}
-					if neighbors := min(left, right); transitions != 1 || neighbors < 2 || neighbors > 3 {
-						continue
-					}
-					if phase == 0 && n[6] && (n[4] || n[5] || !n[7]) ||
-						phase == 1 && n[2] && (n[0] || n[1] || !n[3]) {
-						continue
-					}
-					remove = append(remove, i)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	offsets := [8]int{-w, 1 - w, 1, w + 1, w, w - 1, -1, -w - 1}
+	// Only unqueued interior ink can be reactivated. Raster limits fit int32.
+	idle := make([]bool, len(m))
+	var active, remove []int32
+	visit := func(i int, phase uint8) {
+		var pattern uint8
+		for k, offset := range offsets {
+			if m[i+offset] {
+				pattern |= 1 << k
+			}
+		}
+		switch phases := thinPhases[pattern]; {
+		case phases&phase != 0:
+			remove = append(remove, int32(i))
+		case phases != 0:
+			// The other phase may delete this pixel even if no neighbor changes.
+			active = append(active, int32(i))
+		default:
+			idle[i] = true
+		}
+	}
+	for y := 1; y < h-1; y++ {
+		if y&31 == 0 && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		for i := y*w + 1; i < (y+1)*w-1; i++ {
+			if !m[i] {
+				continue
+			}
+			if m[i-w] && m[i+1] && m[i+w] && m[i-1] {
+				idle[i] = true // No transitions until a neighbor disappears.
+				continue
+			}
+			visit(i, 1)
+		}
+	}
+	for phase := uint8(2); len(remove)+len(active) != 0; phase ^= 3 {
+		// Commit a whole phase before inspecting any changed neighborhood.
+		for k, index := range remove {
+			if k&8191 == 0 && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			m[index] = false
+			for _, offset := range offsets {
+				j := int(index) + offset
+				if idle[j] {
+					idle[j] = false
+					active = append(active, int32(j))
 				}
 			}
-			for _, i := range remove {
-				m[i] = false
-				changed = true
+		}
+		remove = remove[:0]
+		queue := active
+		active = active[:0] // visit retains at most one entry per input.
+		for k, index := range queue {
+			if k&8191 == 0 && ctx.Err() != nil {
+				return ctx.Err()
 			}
+			visit(int(index), phase)
 		}
 	}
 	return ctx.Err()
@@ -535,29 +649,34 @@ func thin(ctx context.Context, m []bool, w, h int) error {
 func sketchEdges(ctx context.Context, r traceRaster, threshold, white float64) []bool {
 	w, h := r.w, r.h
 	pixels := make([]tracePixel, len(r.pix))
-	k := [3]float64{.25, .5, .25}
-	for y := 0; y < h; y++ {
+	// Keep three horizontal [1,2,1] rows. Round only after both passes.
+	type rgb16 struct{ r, g, b uint16 }
+	rows := make([]rgb16, 3*w)
+	horizontal := func(y int, dst []rgb16) {
+		row := r.pix[y*w : (y+1)*w]
+		for x, p := range row {
+			a, b := row[max(0, x-1)], row[min(w-1, x+1)]
+			dst[x] = rgb16{uint16(a.r) + 2*uint16(p.r) + uint16(b.r), uint16(a.g) + 2*uint16(p.g) + uint16(b.g), uint16(a.b) + 2*uint16(p.b) + uint16(b.b)}
+		}
+	}
+	top, mid, bot := rows[:w], rows[w:2*w], rows[2*w:]
+	horizontal(0, mid)
+	copy(top, mid)
+	for y := range h {
 		if y&31 == 0 && ctx.Err() != nil {
 			return nil
 		}
-		for x := 0; x < w; x++ {
-			var rgb [3]float64
-			for dy := -1; dy <= 1; dy++ {
-				for dx := -1; dx <= 1; dx++ {
-					xx, yy := min(w-1, max(0, x+dx)), min(h-1, max(0, y+dy))
-					p := r.pix[yy*w+xx]
-					weight := k[dx+1] * k[dy+1]
-					rgb[0] += float64(p.r) * weight
-					rgb[1] += float64(p.g) * weight
-					rgb[2] += float64(p.b) * weight
-				}
-			}
+		horizontal(min(h-1, y+1), bot)
+		for x, p := range mid {
+			a, b := top[x], bot[x]
+			red, green, blue := a.r+2*p.r+b.r, a.g+2*p.g+b.g, a.b+2*p.b+b.b
 			i := y*w + x
-			pixels[i] = tracePixel{uint8(rgb[0] + .5), uint8(rgb[1] + .5), uint8(rgb[2] + .5)}
+			pixels[i] = tracePixel{uint8((red + 8) >> 4), uint8((green + 8) >> 4), uint8((blue + 8) >> 4)}
 			if r.lum[i] < white {
-				r.lum[i] = .299*rgb[0] + .587*rgb[1] + .114*rgb[2]
+				r.lum[i] = (.299*float64(red) + .587*float64(green) + .114*float64(blue)) / 16
 			}
 		}
+		top, mid, bot = mid, bot, top
 	}
 	mag, gxAll, gyAll := make([]float64, w*h), make([]int16, w*h), make([]int16, w*h)
 	for y := 1; y < h-1; y++ {
@@ -566,39 +685,30 @@ func sketchEdges(ctx context.Context, r traceRaster, threshold, white float64) [
 		}
 		for x := 1; x < w-1; x++ {
 			i := y*w + x
-			var gx2, gy2, strongest float64
-			var dirX, dirY float64
-			for channel := range 3 {
-				var cx, cy float64
-				for dy := -1; dy <= 1; dy++ {
-					for dx := -1; dx <= 1; dx++ {
-						p := pixels[(y+dy)*w+x+dx]
-						v := float64(p.r)
-						if channel == 1 {
-							v = float64(p.g)
-						} else if channel == 2 {
-							v = float64(p.b)
-						}
-						weightX, weightY := 1.0, 1.0
-						if dy == 0 {
-							weightX = 2
-						}
-						if dx == 0 {
-							weightY = 2
-						}
-						cx += v * float64(dx) * weightX
-						cy += v * float64(dy) * weightY
-					}
-				}
-				gx2 += cx * cx
-				gy2 += cy * cy
-				if strength := cx*cx + cy*cy; strength > strongest {
-					strongest, dirX, dirY = strength, cx, cy
+			var gx, gy [3]int
+			for dy := -1; dy <= 1; dy++ {
+				row := i + dy*w
+				for dx := -1; dx <= 1; dx++ {
+					p := pixels[row+dx]
+					wx, wy := dx*(2-dy*dy), dy*(2-dx*dx)
+					gx[0] += int(p.r) * wx
+					gx[1] += int(p.g) * wx
+					gx[2] += int(p.b) * wx
+					gy[0] += int(p.r) * wy
+					gy[1] += int(p.g) * wy
+					gy[2] += int(p.b) * wy
 				}
 			}
-			gxAll[i], gyAll[i] = int16(dirX), int16(dirY)
-			// Normalize RMS Sobel magnitude to [0..255] scale so EdgeThreshold behaves intuitively.
-			mag[i] = math.Sqrt((gx2+gy2)/3.0) / 4.0
+			total, strongest := 0, 0
+			for c := range gx {
+				strength := gx[c]*gx[c] + gy[c]*gy[c]
+				total += strength
+				if strength > strongest {
+					strongest = strength
+					gxAll[i], gyAll[i] = int16(gx[c]), int16(gy[c])
+				}
+			}
+			mag[i] = math.Sqrt(float64(total)/3) / 4
 		}
 	}
 	return gradientEdges(ctx, w, h, mag, gxAll, gyAll, threshold, true)
@@ -686,37 +796,34 @@ func gradientEdges(ctx context.Context, w, h int, mag []float64, gx, gy []int16,
 }
 
 func tracePaths(ctx context.Context, mask []bool, w, h int, widthMM, heightMM float64) [][]point {
-	n := len(mask)
-	seen := make(map[uint64]bool)
-	paths := make([][]point, 0)
-	neighbors := func(i int, out *[8]int) int {
-		x, y, count := i%w, i/w, 0
-		for dy := -1; dy <= 1; dy++ {
-			for dx := -1; dx <= 1; dx++ {
-				if dx == 0 && dy == 0 {
-					continue
-				}
-				xx, yy := x+dx, y+dy
-				if xx < 0 || yy < 0 || xx >= w || yy >= h {
-					continue
-				}
-				if dx != 0 && dy != 0 && (mask[y*w+xx] || mask[yy*w+x]) {
-					continue
-				}
-				if mask[yy*w+xx] {
-					out[count] = yy*w + xx
-					count++
-				}
+	// Each bit is an unvisited neighbor. Opposite directions sum to 7.
+	offset := [8]int{-w - 1, -w, -w + 1, -1, 1, w - 1, w, w + 1}
+	edges := make([]uint8, len(mask))
+	var ends []int
+	for i, on := range mask {
+		if i&8191 == 0 && ctx.Err() != nil {
+			return nil
+		}
+		if !on {
+			continue
+		}
+		x := i % w
+		for d := 4; d < 8; d++ {
+			j := i + offset[d]
+			if j >= len(mask) || (d == 5 && x == 0) || ((d == 4 || d == 7) && x == w-1) || !mask[j] {
+				continue
 			}
+			if (d == 5 || d == 7) && (mask[i+w] || mask[j-w]) {
+				continue
+			}
+			edges[i] |= 1 << d
+			edges[j] |= 1 << (7 - d)
 		}
-		return count
-	}
-	key := func(a, b int) uint64 {
-		if a > b {
-			a, b = b, a
+		if bits.OnesCount8(edges[i]) == 1 {
+			ends = append(ends, i)
 		}
-		return uint64(a)*uint64(n) + uint64(b)
 	}
+	var paths [][]point
 	pointAt := func(i int) point {
 		// Pixel centers match the bitmap and bilinear hatch sampling.
 		x, y := float64(i%w)-.5, float64(i/w)-.5
@@ -724,103 +831,94 @@ func tracePaths(ctx context.Context, mask []bool, w, h int, widthMM, heightMM fl
 		y = max(0, min(float64(h-2), y))
 		return point{x * widthMM / float64(w-2), heightMM - y*heightMM/float64(h-2)}
 	}
-	walk := func(start, next int) {
-		ids := []int{start, next}
-		seen[key(start, next)] = true
-		prev, cur := start, next
+	var ids []int
+	walk := func(start int) {
+		ids = append(ids[:0], start)
+		cur, d := start, bits.TrailingZeros8(edges[start])
 		for {
 			if len(ids)&4095 == 0 && ctx.Err() != nil {
 				return
 			}
-			var ns [8]int
-			count := neighbors(cur, &ns)
-			following := -1
-			for _, j := range ns[:count] {
-				// Continue through crossings only along the incoming tangent.
-				if count > 2 && j-cur != cur-prev {
-					continue
-				}
-				if j != prev && !seen[key(cur, j)] {
-					following = j
-					break
-				}
-			}
-			if following < 0 {
+			edges[cur] &^= 1 << d
+			cur += offset[d]
+			edges[cur] &^= 1 << (7 - d)
+			ids = append(ids, cur)
+			available := edges[cur]
+			if available == 0 {
 				break
 			}
-			seen[key(cur, following)] = true
-			ids = append(ids, following)
-			prev, cur = cur, following
-		}
-		if len(ids) > 1 {
-			p := make([]point, len(ids))
-			for j, id := range ids {
-				p[j] = pointAt(id)
+			if available&(available-1) == 0 {
+				d = bits.TrailingZeros8(available)
+				continue
 			}
-			// Smooth pixel stairs, not corners or junctions. Use original
-			// neighbors on both sides to avoid drift along the stroke.
-			prevPoint := p[0]
-			for j := 1; j+1 < len(p); j++ {
-				curPoint, nextPoint := p[j], p[j+1]
-				ax, ay := curPoint.x-prevPoint.x, curPoint.y-prevPoint.y
-				bx, by := nextPoint.x-curPoint.x, nextPoint.y-curPoint.y
-				if ax*bx+ay*by > 0 {
-					p[j] = point{curPoint.x + (bx-ax)*.25, curPoint.y + (by-ay)*.25}
+			// On an eight-connected grid only straight or ±45° turns
+			// have positive dot product. Don't guess between equal turns.
+			ids[len(ids)-1] = ^cur
+			if available&(1<<d) != 0 {
+				continue
+			}
+			prev := cur - offset[d]
+			dx, dy := cur%w-prev%w, cur/w-prev/w
+			next := -1
+			for available != 0 {
+				k := bits.TrailingZeros8(available)
+				available &= available - 1
+				j := cur + offset[k]
+				if dx*(j%w-cur%w)+dy*(j/w-cur/w) > 0 {
+					if next >= 0 {
+						next = -1
+						break
+					}
+					next = k
 				}
-				prevPoint = curPoint
 			}
-			paths = append(paths, p)
+			if next < 0 {
+				break
+			}
+			d = next
 		}
+		p := make([]point, len(ids))
+		for j, id := range ids {
+			if id < 0 {
+				id = ^id
+			}
+			p[j] = pointAt(id)
+		}
+		// Smooth pixel stairs, not corners or junctions. Use original
+		// neighbors on both sides to avoid drift along the stroke.
+		prevPoint := p[0]
+		for j := 1; j+1 < len(p); j++ {
+			curPoint, nextPoint := p[j], p[j+1]
+			ax, ay := curPoint.x-prevPoint.x, curPoint.y-prevPoint.y
+			bx, by := nextPoint.x-curPoint.x, nextPoint.y-curPoint.y
+			if ids[j] >= 0 && ax*bx+ay*by > 0 {
+				p[j] = point{curPoint.x + (bx-ax)*.25, curPoint.y + (by-ay)*.25}
+			}
+			prevPoint = curPoint
+		}
+		paths = append(paths, p)
 	}
-	for i := 0; i < n; i++ {
-		if i&8191 == 0 && ctx.Err() != nil {
+	for _, i := range ends {
+		if ctx.Err() != nil {
 			return paths
 		}
-		if !mask[i] {
-			continue
-		}
-		var ns [8]int
-		count := neighbors(i, &ns)
-		// Start at free ends before visiting junctions and closed loops.
-		if count != 1 {
-			continue
-		}
-		for _, j := range ns[:count] {
-			if !seen[key(i, j)] {
-				walk(i, j)
-			}
+		if edges[i] != 0 {
+			walk(i)
 		}
 	}
-	for i := 0; i < n; i++ {
-		if i&8191 == 0 && ctx.Err() != nil {
-			return paths
-		}
-		if !mask[i] {
-			continue
-		}
-		var ns [8]int
-		count := neighbors(i, &ns)
-		for _, j := range ns[:count] {
-			if !seen[key(i, j)] {
-				walk(i, j)
+	for i := range edges {
+		for edges[i] != 0 {
+			if ctx.Err() != nil {
+				return paths
 			}
+			walk(i)
 		}
 	}
 	return paths
 }
 
-func sampleLumBilinear(r traceRaster, xMM, yMM, widthMM, heightMM, white float64) float64 {
+func sampleLumBilinear(r traceRaster, px, py float64) float64 {
 	cw, ch := r.w-2, r.h-2
-	if cw <= 0 || ch <= 0 {
-		return 255
-	}
-	px := xMM / widthMM * float64(cw)
-	py := yMM / heightMM * float64(ch)
-	nx := min(cw-1, max(0, int(px)))
-	ny := min(ch-1, max(0, int(py)))
-	if r.lum[(ny+1)*r.w+nx+1] >= white {
-		return 255
-	}
 	fx := max(1.0, min(float64(cw), px+0.5))
 	fy := max(1.0, min(float64(ch), py+0.5))
 	x0, y0 := int(fx), int(fy)
@@ -833,14 +931,15 @@ func sampleLumBilinear(r traceRaster, xMM, yMM, widthMM, heightMM, white float64
 	return (v00*(1-tx)+v10*tx)*(1-ty) + (v01*(1-tx)+v11*tx)*ty
 }
 
-func scanDirectionalHatch(ctx context.Context, r traceRaster, opt traceOptions, spacingMM, angleDeg, stepMM float64, accept func(lineIdx int, lum float64) bool, clearanceMask []bool, regions *hatchRegions) [][]point {
+func scanDirectionalHatch(ctx context.Context, r traceRaster, opt traceOptions, spacingMM, angleDeg, stepMM float64, thresholds []float64, clearanceMask hatchMask, regions *hatchRegions) [][]point {
 	widthMM, heightMM, white := opt.WidthMM, opt.HeightMM, opt.WhiteThreshold
-	if spacingMM <= 0 || widthMM <= 0 || heightMM <= 0 {
+	if spacingMM <= 0 || widthMM <= 0 || heightMM <= 0 || r.w <= 2 || r.h <= 2 {
 		return nil
 	}
-	rad := angleDeg * math.Pi / 180.0
-	ux, uy := math.Cos(rad), math.Sin(rad) // direction along hatch line (image coords, +y down)
-	nx, ny := -uy, ux                      // normal across hatch lines
+	uy, ux := math.Sincos(angleDeg * math.Pi / 180) // image coordinates, +y down
+	nx, ny := -uy, ux
+	sx, sy := float64(r.w-2)/widthMM, float64(r.h-2)/heightMM
+	inset := opt.PenWidthMM * opt.HatchInsetMultiplier
 	if regions != nil {
 		// Never skip a whole pixel of paper or protected ink between samples.
 		stepMM = min(stepMM, .75*widthMM/(float64(r.w-2)*math.Abs(ux)), .75*heightMM/(float64(r.h-2)*math.Abs(uy)))
@@ -911,79 +1010,122 @@ func scanDirectionalHatch(ctx context.Context, r traceRaster, opt traceOptions, 
 			continue
 		}
 		steps := max(1, int(math.Ceil(span/stepMM)))
-		var current []point
-		var start, last point
+		step := span / float64(steps)
+		threshold := thresholds[lineIdx%len(thresholds)]
+		dx, dy := ux, uy
+		if lineIdx&1 != 0 {
+			u0, dx, dy = u1, -dx, -dy
+		}
+		x0, y0 := u0*ux+nVal*nx, u0*uy+nVal*ny
+		px0, py0, pxStep, pyStep := x0*sx, y0*sy, dx*sx, dy*sy
+		at := func(s float64) point {
+			return point{max(0, min(widthMM, x0+s*dx)), heightMM - max(0, min(heightMM, y0+s*dy))}
+		}
+		// Work in distances along the line. Only emitted endpoints need paper
+		// coordinates, and pressure changes stay fixed when the ends move.
+		var start, first float64
 		var id int32
 		var level uint8
-		var firstSample int
-		previous := -1
-		flush := func() {
-			if regions != nil {
-				if len(samples) != 0 {
-					regions.histogram.record(samples, span/float64(steps), regions.inset, opt.MinStrokeMM)
-					samples = samples[:0]
-				} else if previous >= 0 && !samePoint(start, last) {
-					regions.add(id, start, last, changes, level, collect)
-					changes = changes[:0]
-				}
-			} else if len(current) > 1 {
-				if line := trimPolylineEnds(current, opt.PenWidthMM*opt.HatchInsetMultiplier); len(line) > 1 {
-					collect(0, line, 0)
+		running := false
+		flush := func(end float64) {
+			if !running {
+				return
+			}
+			running = false
+			lo, hi := start+inset, end-inset
+			if len(samples) != 0 {
+				regions.histogram.record(samples, step, lo-first, hi-first, opt.MinStrokeMM)
+				samples = samples[:0]
+			} else if hi > lo {
+				if len(changes) == 0 {
+					collect(id, []point{at(lo), at(hi)}, level)
+				} else {
+					regions.add(id, lo, hi, at, changes, level)
 				}
 			}
-			current = nil
-			previous = -1
+			changes = changes[:0]
 		}
+		// A true luminance crossing can lie between samples. Never extend it
+		// into a white pixel, even if bilinear filtering darkened that pixel.
+		cross := func(s, sign float64, inside, outside int, lum, other float64) float64 {
+			d := step
+			if r.lum[outside] >= white {
+				px, py := px0+s*pxStep, py0+s*pyStep
+				vx, vy := sign*pxStep, sign*pyStep
+				other = sampleLumBilinear(r, px+step*vx, py+step*vy)
+				clip := func(from, to int, p, v float64) {
+					if to > from {
+						d = min(d, (float64(from)-p)/v)
+					} else if to < from {
+						d = min(d, (float64(from-1)-p)/v)
+					}
+				}
+				clip(inside%r.w, outside%r.w, px, vx)
+				clip(inside/r.w, outside/r.w, py, vy)
+			}
+			if other >= threshold {
+				d = min(d, step*(threshold-lum)/(other-lum))
+			}
+			return s + sign*max(0, d)
+		}
+		previous := -1
+		var prevLum float64
 		for k := 0; k <= steps; k++ {
-			t := float64(k) / float64(steps)
-			if lineIdx&1 != 0 {
-				t = 1 - t
+			if k&4095 == 0 && ctx.Err() != nil {
+				return out
 			}
-			u := u0 + span*t
-			x := u*ux + nVal*nx
-			y := u*uy + nVal*ny
-			x = max(0, min(widthMM, x))
-			y = max(0, min(heightMM, y))
-			index := hatchPixelIndex(r, x, y, widthMM, heightMM)
-			if regions != nil && !regions.active(index) || clearanceMaskAt(clearanceMask, index) {
-				flush()
+			// Indexed DDA avoids cumulative drift at pixel boundaries.
+			s := float64(k) * step
+			px, py := px0+s*pxStep, py0+s*pyStep
+			index := hatchPixelAt(r, px, py)
+			paper := r.lum[index] >= white
+			if clearanceMask.at(index) || regions != nil && !paper && !regions.active(index) {
+				flush(s - step)
+				previous = -1
 				continue
 			}
-			lum := sampleLumBilinear(r, x, y, widthMM, heightMM, white)
-			if !accept(lineIdx, lum) {
-				flush()
+			if paper {
+				if running {
+					flush(cross(s-step, 1, previous, index, prevLum, 255))
+				}
+				previous = index
 				continue
 			}
-			p := point{x, heightMM - y}
-			if regions != nil {
-				if previous >= 0 && !regions.connected(previous, index, r.w, clearanceMask) {
-					flush()
+			lum := sampleLumBilinear(r, px, py)
+			if previous >= 0 && previous != index && r.lum[previous] < white &&
+				(regions != nil && !regions.connected(previous, index, r.w, clearanceMask) ||
+					regions == nil && hatchColorsDiffer(r.pix[previous], r.pix[index])) {
+				flush(s - step)
+				previous = -1
+			}
+			if lum >= threshold {
+				if running {
+					flush(cross(s-step, 1, previous, index, prevLum, lum))
 				}
-				if previous < 0 {
-					start, id, firstSample = p, regions.labels[index], k
+			} else {
+				if !running {
+					start, first = s, s
+					if previous >= 0 {
+						start = cross(s, -1, index, previous, lum, prevLum)
+					}
+					if regions != nil {
+						id = regions.labels[index]
+					}
 				}
-				if regions.histogram != nil {
+				if regions != nil && regions.histogram != nil {
 					samples = append(samples, uint8(min(254, int(lum+.5))))
-				} else if opt.Pressure.Count > 1 {
+				} else if regions != nil && opt.Pressure.Count > 1 {
 					next := opt.Pressure.level(lum)
-					if previous >= 0 && next != level {
-						distance := (float64(k-firstSample) - .5) * span / float64(steps)
-						changes = append(changes, pressureBreak{distance, level})
+					if running && next != level {
+						changes = append(changes, pressureBreak{s - .5*step, level})
 					}
 					level = next
 				}
-				last = p
-			} else {
-				if previous >= 0 && hatchColorsDiffer(r.pix[previous], r.pix[index]) {
-					flush()
-				}
-				if len(current) == 0 || !samePoint(current[len(current)-1], p) {
-					current = append(current, p)
-				}
+				running = true
 			}
-			previous = index
+			previous, prevLum = index, lum
 		}
-		flush()
+		flush(span)
 		if len(short) > rowStart {
 			if lineIdx&1 != 0 {
 				slices.Reverse(short[rowStart:])
@@ -1004,15 +1146,21 @@ func scanDirectionalHatch(ctx context.Context, r traceRaster, opt traceOptions, 
 }
 
 func hatchPixelIndex(r traceRaster, xMM, yMM, widthMM, heightMM float64) int {
-	cw, ch := r.w-2, r.h-2
-	px := min(cw-1, max(0, int(xMM/widthMM*float64(cw))))
-	py := min(ch-1, max(0, int(yMM/heightMM*float64(ch))))
-	return (py+1)*r.w + px + 1
+	return hatchPixelAt(r, xMM/widthMM*float64(r.w-2), yMM/heightMM*float64(r.h-2))
 }
 
-func clearanceMaskAt(mask []bool, index int) bool {
-	return index >= 0 && index < len(mask) && mask[index]
+func hatchPixelAt(r traceRaster, px, py float64) int {
+	return (min(r.h-3, max(0, int(py)))+1)*r.w + min(r.w-3, max(0, int(px))) + 1
 }
+
+// One bit per pixel per distinct clearance direction, shared by pressure scans.
+type hatchMask []uint64
+
+func newHatchMask(n int) hatchMask { return make(hatchMask, (n+63)/64) }
+
+func (m hatchMask) at(i int) bool { return m != nil && m[i>>6]&(1<<(i&63)) != 0 }
+
+func (m hatchMask) set(i int) { m[i>>6] |= 1 << (i & 63) }
 
 // ponytail: ignore opponent-color deltas below 16 levels; expose threshold only if real inputs need softer boundaries.
 func hatchColorsDiffer(a, b tracePixel) bool {
@@ -1022,148 +1170,91 @@ func hatchColorsDiffer(a, b tracePixel) bool {
 	return dr*dr+dg*dg+db*db > 3*16*16
 }
 
-func trimPolylineEnds(poly []point, inset float64) []point {
-	if len(poly) < 2 || inset <= 0 {
-		return poly
-	}
-	total := 0.0
-	for i := 1; i < len(poly); i++ {
-		total += math.Hypot(poly[i].x-poly[i-1].x, poly[i].y-poly[i-1].y)
-	}
-	if total <= 2*inset {
-		return nil
-	}
-	start, startIndex, remaining := poly[0], 0, inset
-	for i := 0; i < len(poly)-1; i++ {
-		length := math.Hypot(poly[i+1].x-poly[i].x, poly[i+1].y-poly[i].y)
-		if length <= 1e-12 {
-			continue
-		}
-		if remaining < length {
-			t := remaining / length
-			start = point{poly[i].x + (poly[i+1].x-poly[i].x)*t, poly[i].y + (poly[i+1].y-poly[i].y)*t}
-			startIndex = i
-			break
-		}
-		remaining -= length
-		start, startIndex = poly[i+1], i+1
-	}
-	end, endIndex, remaining := poly[len(poly)-1], len(poly)-1, inset
-	for i := len(poly) - 1; i > 0; i-- {
-		length := math.Hypot(poly[i].x-poly[i-1].x, poly[i].y-poly[i-1].y)
-		if length <= 1e-12 {
-			continue
-		}
-		if remaining < length {
-			t := remaining / length
-			end = point{poly[i].x + (poly[i-1].x-poly[i].x)*t, poly[i].y + (poly[i-1].y-poly[i].y)*t}
-			endIndex = i
-			break
-		}
-		remaining -= length
-		end, endIndex = poly[i-1], i-1
-	}
-	if startIndex == endIndex {
-		poly[startIndex], poly[startIndex+1] = start, end
-		return poly[startIndex : startIndex+2]
-	}
-	if startIndex > endIndex {
-		return nil
-	}
-	trimmed := poly[startIndex : endIndex+1]
-	trimmed[0], trimmed[len(trimmed)-1] = start, end
-	return trimmed
-}
-
-// ponytail: fixed ±22.5° alignment and square dilation; use exact vector clearance if over-clearance matters.
-func hatchContourClearanceMask(ctx context.Context, r traceRaster, contours [][]point, widthMM, heightMM, angleDeg, clearanceMM float64) []bool {
+func hatchContourClearanceMask(ctx context.Context, r traceRaster, contours [][]point, widthMM, heightMM, angleDeg, clearanceMM float64) hatchMask {
 	cw, ch := r.w-2, r.h-2
 	if len(contours) == 0 || cw <= 0 || ch <= 0 || widthMM <= 0 || heightMM <= 0 || clearanceMM <= 0 {
 		return nil
 	}
-	source := make([]bool, r.w*r.h)
-	aligned := math.Cos(math.Pi / 8)
-	hatchAngle := -angleDeg * math.Pi / 180
-	found := false
+	const aligned2 = (2 + math.Sqrt2) / 4 // cos²(π/8), either direction
+	uy, ux := math.Sincos(-angleDeg * math.Pi / 180)
+	sx, sy := float64(cw)/widthMM, float64(ch)/heightMM
+	var source hatchMask
 	for pathIndex, poly := range contours {
 		if pathIndex&127 == 0 && ctx.Err() != nil {
 			return nil
 		}
 		for i := 1; i < len(poly); i++ {
-			dx, dy := poly[i].x-poly[i-1].x, poly[i].y-poly[i-1].y
-			if math.Hypot(dx, dy) <= 1e-12 || math.Abs(math.Cos(math.Atan2(dy, dx)-hatchAngle)) < aligned {
+			if i&4095 == 0 && ctx.Err() != nil {
+				return nil
+			}
+			a, b := poly[i-1], poly[i]
+			dx, dy := b.x-a.x, b.y-a.y
+			dot, length2 := dx*ux+dy*uy, dx*dx+dy*dy
+			if length2 <= 1e-24 || dot*dot < aligned2*length2 {
 				continue
 			}
-			x0 := 1 + poly[i-1].x/widthMM*float64(cw)
-			y0 := 1 + (heightMM-poly[i-1].y)/heightMM*float64(ch)
-			x1 := 1 + poly[i].x/widthMM*float64(cw)
-			y1 := 1 + (heightMM-poly[i].y)/heightMM*float64(ch)
-			steps := max(1, int(math.Ceil(math.Max(math.Abs(x1-x0), math.Abs(y1-y0)))))
-			for step := 0; step <= steps; step++ {
-				if step&4095 == 0 && ctx.Err() != nil {
+			if source == nil {
+				source = newHatchMask(r.w * r.h)
+			}
+			x0, y0 := a.x*sx, (heightMM-a.y)*sy
+			dx, dy = dx*sx, -dy*sy
+			steps := max(1, int(math.Ceil(max(math.Abs(dx), math.Abs(dy)))))
+			dx, dy = dx/float64(steps), dy/float64(steps)
+			for k := 0; k <= steps; k++ {
+				if k&4095 == 4095 && ctx.Err() != nil {
 					return nil
 				}
-				t := float64(step) / float64(steps)
-				x := max(0, min(r.w-1, int(math.Round(x0+(x1-x0)*t))))
-				y := max(0, min(r.h-1, int(math.Round(y0+(y1-y0)*t))))
-				source[y*r.w+x] = true
-				found = true
+				source.set(hatchPixelAt(r, x0+float64(k)*dx, y0+float64(k)*dy))
 			}
 		}
 	}
-	if !found {
-		return nil
+	if source == nil || clearanceMM*max(sx, sy) < 1 {
+		return source
 	}
-	rx := min(cw, max(0, int(math.Ceil(clearanceMM*float64(cw)/widthMM))))
-	ry := min(ch, max(0, int(math.Ceil(clearanceMM*float64(ch)/heightMM))))
-	return dilateHatchMask(ctx, source, r.w, r.h, rx, ry)
+	return dilateHatchMask(ctx, source, r.w, r.h, clearanceMM*sx, clearanceMM*sy)
 }
 
-func dilateHatchMask(ctx context.Context, source []bool, width, height, rx, ry int) []bool {
-	horizontal := make([]bool, len(source))
-	result := make([]bool, len(source))
-	for y := 0; y < height; y++ {
-		if y&31 == 0 && ctx.Err() != nil {
-			return nil
-		}
-		count := 0
-		for x := 0; x <= min(rx, width-1); x++ {
-			if source[y*width+x] {
-				count++
-			}
-		}
-		for x := 0; x < width; x++ {
-			horizontal[y*width+x] = count > 0
-			if x+1 < width {
-				remove, add := x-rx, x+rx+1
-				if remove >= 0 && source[y*width+remove] {
-					count--
-				}
-				if add < width && source[y*width+add] {
-					count++
-				}
-			}
-		}
+// Each vertical sweep only needs the nearest source in each column. Its
+// disk covers all earlier disks in that column on this row. Union the
+// horizontal intervals in linear time, even for a pen wider than the image.
+func dilateHatchMask(ctx context.Context, source hatchMask, width, height int, rx, ry float64) hatchMask {
+	reach := make([]int, 1+int(min(float64(height-1), ry)))
+	for dy := range reach {
+		t := float64(dy) / ry
+		reach[dy] = int(min(float64(width-1), rx*math.Sqrt(max(0, 1-t*t))+1e-9))
 	}
-	for x := 0; x < width; x++ {
-		if x&31 == 0 && ctx.Err() != nil {
-			return nil
+	result := newHatchMask(width * height)
+	age, ends := make([]int, width), make([]int, width)
+	for _, step := range [...]int{1, -1} {
+		for x := range age {
+			age[x] = len(reach)
 		}
-		count := 0
-		for y := 0; y <= min(ry, height-1); y++ {
-			if horizontal[y*width+x] {
-				count++
+		for row := range height {
+			if row&31 == 0 && ctx.Err() != nil {
+				return nil
 			}
-		}
-		for y := 0; y < height; y++ {
-			result[y*width+x] = count > 0
-			if y+1 < height {
-				remove, add := y-ry, y+ry+1
-				if remove >= 0 && horizontal[remove*width+x] {
-					count--
+			base := row * width
+			if step < 0 {
+				base = (height - 1 - row) * width
+			}
+			for x := range age {
+				if source.at(base + x) {
+					age[x] = 0
+				} else {
+					age[x]++
 				}
-				if add < height && horizontal[add*width+x] {
-					count++
+				if age[x] < len(reach) {
+					d := reach[age[x]]
+					start := max(0, x-d)
+					ends[start] = max(ends[start], x+d+1)
+				}
+			}
+			until := 0
+			for x, end := range ends {
+				until = max(until, end)
+				ends[x] = 0
+				if x < until {
+					result.set(base + x)
 				}
 			}
 		}
@@ -1236,11 +1327,23 @@ func scanHatches(ctx context.Context, r traceRaster, opt traceOptions, contours 
 		extent := opt.WidthMM*math.Abs(sin) + opt.HeightMM*math.Abs(cos)
 		n := int(min(math.Floor(hi/spacing), math.Ceil(extent/spacing)+1))
 		thresholds := hatchCutoffs(n, cutoff)
-		accept := func(row int, lum float64) bool {
-			return lum < thresholds[row%n]
+		var clearance hatchMask
+		var cached bool
+		axis := math.Mod(angle, 180)
+		if axis < 0 {
+			axis += 180
 		}
-		clearance := hatchContourClearanceMask(ctx, r, contours, opt.WidthMM, opt.HeightMM, angle, opt.PenWidthMM)
-		lines := scanDirectionalHatch(ctx, r, opt, spacing, angle, stepMM, accept, clearance, regions)
+		if regions != nil {
+			clearance, cached = regions.clearance[axis]
+		}
+		if !cached {
+			clearance = hatchContourClearanceMask(ctx, r, contours, opt.WidthMM, opt.HeightMM, axis, opt.PenWidthMM)
+			// Generation may run concurrently; only measurement writes the cache.
+			if regions != nil && regions.histogram != nil && regions.clearance != nil {
+				regions.clearance[axis] = clearance
+			}
+		}
+		lines := scanDirectionalHatch(ctx, r, opt, spacing, angle, stepMM, thresholds, clearance, regions)
 		if len(all) == 0 {
 			all = lines
 		} else {
