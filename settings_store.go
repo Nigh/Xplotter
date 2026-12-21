@@ -12,7 +12,13 @@ import (
 
 const maxAppSettingsSize = 16 * 1024
 
+var errLegacyLevel = errors.New("旧调平数据缺少起始 Z，已停用，请重新校准笔压")
+
 type appSettings struct {
+	ScanOffset           float64         `json:"scan_offset"`
+	ZResolution          float64         `json:"z_resolution"`
+	Level                levelMap        `json:"drawing_level"`
+	Depths               depthSelection  `json:"pressure_depths"`
 	Adaptive             bool            `json:"adaptive_pressure"`
 	ContourPasses        int             `json:"contour_passes"`
 	StrokeStyle          string          `json:"stroke_style"`
@@ -50,6 +56,7 @@ type appSettings struct {
 func defaultAppSettings() appSettings {
 	pre := defaultPreprocessOptions()
 	return appSettings{
+		ScanOffset: .2, ZResolution: .025,
 		Mode: traceModeOptions[0].Label, Contrast: pre.Contrast, Gamma: pre.Gamma,
 		StrokeStyle: strokeStyles[0], RegionAngle: regionAngles[0],
 		ContourPasses: 1,
@@ -64,6 +71,25 @@ func defaultAppSettings() appSettings {
 }
 
 func (s appSettings) validate() error {
+	if !inSettingsRange(s.ScanOffset, 0, 1) || !inSettingsRange(s.ZResolution, .005, .1) {
+		return errors.New("试画偏移或 Z 分辨率无效")
+	}
+	if s.Level != (levelMap{}) && !s.Level.valid() {
+		return errors.New("调平数据无效")
+	}
+	if s.Level.W != 0 {
+		z, err := s.Depths.heights(s.Level)
+		if err != nil || s.Depths.Count != s.Pressure.Count || s.PenDownZ != z[0] {
+			return errors.New("校准笔压与触纸高度不一致")
+		}
+		for i := 1; i < s.Depths.Count; i++ {
+			if s.Pressure.ExtraZ[i-1] != z[i] {
+				return errors.New("校准档位高度不一致")
+			}
+		}
+	} else if s.Depths != (depthSelection{}) {
+		return errors.New("缺少笔压校准数据")
+	}
 	modeOK := false
 	for _, option := range traceModeOptions {
 		if s.Mode == option.Label {
@@ -97,6 +123,8 @@ func inSettingsRange(v, min, max float64) bool {
 
 func (a *appState) settingsSnapshot() appSettings {
 	return appSettings{
+		Level: a.level.Get(), Depths: a.appliedDepths.Get(),
+		ScanOffset: a.contactOffset.Get(), ZResolution: a.zResolution.Get(),
 		Mode: a.mode.Get(), RotateSteps: a.rotateSteps.Get(),
 		StrokeStyle: a.strokeStyle.Get(), RegionAngle: a.regionAngle.Get(), ProtectText: a.protectText.Get(), ByRegion: a.byRegion.Get(),
 		ContourPasses: int(a.contourPasses.Get()),
@@ -183,6 +211,15 @@ func readAppSettingsFile(path string) (appSettings, error) {
 			settings.Mode = option.Label
 			break
 		}
+	}
+	// Old relative maps did not record the ladder's base Z. Never infer it
+	// from a pressure circle: that would silently change contact depth.
+	if settings.Level.W != 0 && settings.Depths.Count == 0 && settings.Level.valid() {
+		settings.Level = levelMap{}
+		if err := settings.validate(); err != nil {
+			return defaultAppSettings(), err
+		}
+		return settings, errLegacyLevel
 	}
 	settings.DrawFeed = min(settings.DrawFeed, maxDrawFeed)
 	settings.TravelFeed = min(settings.TravelFeed, maxTravelFeed)

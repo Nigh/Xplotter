@@ -304,6 +304,14 @@ func TestSketchControlsDoNotDependOnOptionalAnimeHatching(t *testing.T) {
 	if _, ok := tt.AccessByRole(ui.RoleCheckBox, "深暗部追加交叉排线"); ok {
 		t.Fatal("sketch offers an ineffective extra crosshatch toggle")
 	}
+	state.mode.Set("动漫 · 梯度切向排线")
+	tt.Frame()
+	if _, ok := tt.Find("区域排线方向"); ok {
+		t.Fatal("flow exposes conflicting island direction")
+	}
+	if _, ok := tt.AccessByRole(ui.RoleCheckBox, "深暗部追加交叉排线"); !ok || !state.hatchingEnabled() {
+		t.Fatal("missing flow hatch controls")
+	}
 }
 
 func TestDrawingAcceptsAbsolutePenCalibration(t *testing.T) {
