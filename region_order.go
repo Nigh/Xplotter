@@ -188,7 +188,13 @@ func optimizeOrder(ctx context.Context, paths [][]point, order []int, start poin
 			end = i + 1
 		}
 		prev := before(i)
-		for j := i; j < min(end, i+window); j++ {
+		limit := min(end, i+window)
+		// Spend extra probes only at long jumps, not every hatch row.
+		a := after(i)
+		if limit < end && math.Abs(prev.x-a.x)+math.Abs(prev.y-a.y) > 6 {
+			limit = min(end, i+4*window)
+		}
+		for j := i; j < limit; j++ {
 			a, b := after(i), before(j+1)
 			next := after(j + 1)
 			var old, flipped travelCost

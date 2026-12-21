@@ -12,8 +12,9 @@ type hatchRegions struct {
 	labels     []int32
 	angles     []int8
 	directions []int8
+	tangent    []int8
 	offset     int8
-	inset      float64
+	clearance  map[float64]hatchMask
 	histogram  *hatchHistogram
 	groups     map[int32][]hatchStroke
 	count      int
@@ -50,11 +51,16 @@ func prepareHatchRegions(ctx context.Context, r traceRaster, opt traceOptions, c
 	regions := hatchRegions{
 		labels: make([]int32, len(r.lum)),
 		angles: []int8{0},
-		inset:  opt.PenWidthMM * opt.HatchInsetMultiplier,
 	}
 	var err error
 	regions.directions, err = regions.label(ctx, r, opt, excluded)
+	if err == nil && opt.Mode == modeAnimeFlow && len(regions.directions) > 0 {
+		err = regions.tangentDirections(ctx, r, opt)
+	}
 	if err == nil && opt.Adaptive && opt.Pressure.Count > 1 {
+		if len(contours) != 0 {
+			regions.clearance = make(map[float64]hatchMask)
+		}
 		regions.histogram = histogram
 		err = regions.scan(ctx, r, opt, contours)
 		regions.histogram = nil
@@ -106,7 +112,7 @@ func (h *hatchRegions) label(ctx context.Context, r traceRaster, opt traceOption
 			return nil, ctx.Err()
 		}
 		for i := y*r.w + 1; i < (y+1)*r.w-1; i++ {
-			if r.lum[i] < opt.WhiteThreshold && !clearanceMaskAt(excluded, i) {
+			if r.lum[i] < opt.WhiteThreshold && (i >= len(excluded) || !excluded[i]) {
 				h.labels[i] = -1 // unvisited
 			}
 		}
@@ -216,12 +222,75 @@ func (s regionStats) angle(r traceRaster, opt traceOptions) int8 {
 	return 0
 }
 
+// Average doubled tangent angles weighted by squared gradient strength.
+// Opposite edges of a thin stroke reinforce rather than cancel each other.
+func (h *hatchRegions) tangentDirections(ctx context.Context, r traceRaster, opt traceOptions) error {
+	w := r.w
+	sx, sy := float64(w-2)/opt.WidthMM, float64(r.h-2)/opt.HeightMM
+	aspect := sx / sy
+	xx, xy := make([]float64, len(r.lum)), make([]float64, len(r.lum))
+	for y := 1; y < r.h-1; y++ {
+		if y&31 == 0 && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		for i := y*w + 1; i < (y+1)*w-1; i++ {
+			dx, dy := r.lum[i+1]-r.lum[i-1], r.lum[i+w]-r.lum[i-w]
+			xx[i], xy[i] = dy*dy/aspect-dx*dx*aspect, -2*dx*dy
+		}
+	}
+	for _, buf := range [][]float64{xx, xy} {
+		// Extend the nearest tensor across the raster padding. Zero padding
+		// would suppress weak gradients near the edges of the drawing.
+		for y := 1; y < r.h-1; y++ {
+			row := buf[y*w:][:w]
+			row[0], row[w-1] = row[1], row[w-2]
+		}
+		copy(buf[:w], buf[w:2*w])
+		copy(buf[(r.h-1)*w:], buf[(r.h-2)*w:])
+		if _, err := boxGaussian(ctx, buf, buf, w, r.h, 17*r.pixelScale()); err != nil {
+			return err
+		}
+	}
+	s, c := math.Sincos(2 * opt.HatchAngleDeg * math.Pi / 180)
+	h.tangent = make([]int8, len(h.labels))
+	h.directions = nil
+	for i, id := range h.labels {
+		if i&8191 == 0 && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if id <= 0 {
+			continue
+		}
+		var offset int8
+		if xx[i]*xx[i]+xy[i]*xy[i] > 9 {
+			// In doubled-angle space the four candidates are the cardinal axes.
+			x, y := c*xx[i]+s*xy[i], c*xy[i]-s*xx[i]
+			if math.Abs(y) > math.Abs(x) {
+				offset = 45
+				if y < 0 {
+					offset = -45
+				}
+			} else if x < 0 {
+				offset = 90
+			}
+		}
+		h.tangent[i] = offset
+		if !slices.Contains(h.directions, offset) {
+			h.directions = append(h.directions, offset)
+		}
+	}
+	return nil
+}
+
 func (h *hatchRegions) active(i int) bool {
 	id := h.labels[i]
+	if h.tangent != nil {
+		return id > 0 && h.tangent[i] == h.offset
+	}
 	return id > 0 && h.angles[id] == h.offset
 }
 
-func (h *hatchRegions) connected(a, b, width int, clearance []bool) bool {
+func (h *hatchRegions) connected(a, b, width int, clearance hatchMask) bool {
 	id := h.labels[a]
 	if id != h.labels[b] {
 		return false
@@ -236,7 +305,7 @@ func (h *hatchRegions) connected(a, b, width int, clearance []bool) bool {
 		a, b = b, a
 	}
 	i, j := a+width, b-width
-	return h.labels[i] == id && h.labels[j] == id && !clearanceMaskAt(clearance, i) && !clearanceMaskAt(clearance, j)
+	return h.labels[i] == id && h.labels[j] == id && h.active(i) && h.active(j) && !clearance.at(i) && !clearance.at(j)
 }
 
 func (h *hatchRegions) store(id int32, line []point, level uint8) {
@@ -244,34 +313,19 @@ func (h *hatchRegions) store(id int32, line []point, level uint8) {
 	h.count++
 }
 
-func (h *hatchRegions) add(id int32, a, b point, changes []pressureBreak, level uint8, collect func(int32, []point, uint8)) {
-	// Inset the whole line, not each pressure band: adjacent shades meet
-	// at a shared endpoint, even on a continuous gradient.
-	dx, dy := b.x-a.x, b.y-a.y
-	length := math.Hypot(dx, dy)
-	if length <= 2*h.inset {
-		return
-	}
-	t := h.inset / length
-	start := point{a.x + t*dx, a.y + t*dy}
-	end := point{b.x - t*dx, b.y - t*dy}
-	if len(changes) == 0 {
-		collect(id, []point{start, end}, level)
-		return
-	}
-	add := func(to point, level uint8) {
-		h.store(id, []point{start, to}, level)
-		start = to
-	}
+// Adjacent pressure bands share one endpoint; only the entire line is inset.
+func (h *hatchRegions) add(id int32, lo, hi float64, at func(float64) point, changes []pressureBreak, level uint8) {
+	start := at(lo)
 	for _, change := range changes {
-		if change.distance >= length-h.inset {
+		if change.distance >= hi {
 			level = change.level
 			break
 		}
-		if change.distance > h.inset {
-			t := change.distance / length
-			add(point{a.x + t*dx, a.y + t*dy}, change.level)
+		if change.distance > lo {
+			end := at(change.distance)
+			h.store(id, []point{start, end}, change.level)
+			start = end
 		}
 	}
-	add(end, level)
+	h.store(id, []point{start, at(hi)}, level)
 }

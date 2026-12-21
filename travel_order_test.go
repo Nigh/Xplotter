@@ -8,6 +8,25 @@ import (
 	"testing"
 )
 
+func TestOrderSparseSubsetAcrossGridLimit(t *testing.T) {
+	paths := make([][]point, 60)
+	var order []int
+	for i := range 20 {
+		x := float64(i+1) * 80
+		paths[3*i] = []point{{x + 1, 0}, {x, 0}}
+		order = append(order, 3*i)
+	}
+	slices.Reverse(order)
+	if err := orderEntries(t.Context(), paths, order, point{}, len(paths)); err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range order {
+		if id != ^(3 * i) {
+			t.Fatalf("sparse route revisits or skips path: %v", order)
+		}
+	}
+}
+
 func TestTravelEscapesNearestEndpointDetour(t *testing.T) {
 	// Nearest entry spends 4 mm approaching the second line but leaves a
 	// 9.5 mm gap to the third. Entering from the right costs 4.5 + 1 mm.
