@@ -505,6 +505,41 @@ func TestAppendDashedLineBreaksAtGaps(t *testing.T) {
 	}
 }
 
+func TestArcFittingHoverWhenLevelled(t *testing.T) {
+	t.Setenv("APPDATA", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	var a *appState
+	tt := ui.NewTester(func() {
+		a = newAppState(ui.Current())
+		settingsPanel(a)
+	}, 640, 2600)
+	defer tt.Close()
+	defer a.closeLife()
+	a.level.Set(levelMap{X: 28, Y: 28, W: 200, H: 200, BaseZ: 1})
+	tt.Frame()
+	const label = "圆弧拟合（减少 G-code 线段）"
+	box, ok := tt.AccessByRole(ui.RoleCheckBox, label)
+	if !ok || box.Disabled {
+		t.Fatal("arc fitting unavailable while leveling")
+	}
+	tt.MoveTo(box.Bounds.Center())
+	tt.Advance(time.Second)
+	if !tt.HasText("调平时按弧长分段，每段不超过 30 mm，沿弧线性调整 Z。") {
+		t.Fatal("missing leveling explanation on hover")
+	}
+	tt.ClickAt(box.Bounds.Center())
+	tt.Frame()
+	slider, ok := tt.AccessByRole(ui.RoleSlider, "圆弧拟合误差 mm")
+	if !ok || !slider.Disabled {
+		t.Fatal("tolerance available without fitting")
+	}
+	tt.MoveTo(slider.Bounds.Center())
+	tt.Advance(time.Second)
+	if !tt.HasText("请先开启圆弧拟合，再调整拟合误差。") {
+		t.Fatal("missing tolerance explanation on hover")
+	}
+}
+
 func TestCurrentJobUsesArcFittingToggle(t *testing.T) {
 	preview := plotPreview{
 		Paths:    [][]point{{{10, 10}, {20, 10}}},

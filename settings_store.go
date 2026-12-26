@@ -8,17 +8,24 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 )
 
 const maxAppSettingsSize = 16 * 1024
 
-var errLegacyLevel = errors.New("旧调平数据缺少起始 Z，已停用，请重新校准笔压")
+type savedCalibration struct {
+	Level          levelMap       `json:"drawing_level"`
+	Depths         depthSelection `json:"pressure_depths"`
+	CenterContactZ *float64       `json:"center_contact_z"`
+	Cleared        bool           `json:"cleared"`
+	Estimated      bool           `json:"estimated,omitempty"`
+	RelativeOnly   bool           `json:"relative_only,omitempty"`
+	MigratedUp     *float64       `json:"-"` // Original lift on the first startup only.
+}
 
 type appSettings struct {
 	ScanOffset           float64         `json:"scan_offset"`
 	ZResolution          float64         `json:"z_resolution"`
-	Level                levelMap        `json:"drawing_level"`
-	Depths               depthSelection  `json:"pressure_depths"`
 	Adaptive             bool            `json:"adaptive_pressure"`
 	ContourPasses        int             `json:"contour_passes"`
 	StrokeStyle          string          `json:"stroke_style"`
@@ -74,22 +81,6 @@ func (s appSettings) validate() error {
 	if !inSettingsRange(s.ScanOffset, 0, 1) || !inSettingsRange(s.ZResolution, .005, .1) {
 		return errors.New("试画偏移或 Z 分辨率无效")
 	}
-	if s.Level != (levelMap{}) && !s.Level.valid() {
-		return errors.New("调平数据无效")
-	}
-	if s.Level.W != 0 {
-		z, err := s.Depths.heights(s.Level)
-		if err != nil || s.Depths.Count != s.Pressure.Count || s.PenDownZ != z[0] {
-			return errors.New("校准笔压与触纸高度不一致")
-		}
-		for i := 1; i < s.Depths.Count; i++ {
-			if s.Pressure.ExtraZ[i-1] != z[i] {
-				return errors.New("校准档位高度不一致")
-			}
-		}
-	} else if s.Depths != (depthSelection{}) {
-		return errors.New("缺少笔压校准数据")
-	}
 	modeOK := false
 	for _, option := range traceModeOptions {
 		if s.Mode == option.Label {
@@ -123,7 +114,6 @@ func inSettingsRange(v, min, max float64) bool {
 
 func (a *appState) settingsSnapshot() appSettings {
 	return appSettings{
-		Level: a.level.Get(), Depths: a.appliedDepths.Get(),
 		ScanOffset: a.contactOffset.Get(), ZResolution: a.zResolution.Get(),
 		Mode: a.mode.Get(), RotateSteps: a.rotateSteps.Get(),
 		StrokeStyle: a.strokeStyle.Get(), RegionAngle: a.regionAngle.Get(), ProtectText: a.protectText.Get(), ByRegion: a.byRegion.Get(),
@@ -159,27 +149,34 @@ func saveAppSettings(settings appSettings) error {
 	return writeAppSettingsFile(path, settings)
 }
 
+func readSettingsData(path string) ([]byte, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxAppSettingsSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxAppSettingsSize {
+		return nil, errors.New("app settings exceed size limit")
+	}
+	return data, nil
+}
+
 func readAppSettingsFile(path string) (appSettings, error) {
 	settings := defaultAppSettings()
-	file, err := os.Open(path)
+	data, err := readSettingsData(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return settings, nil
 	}
 	if err != nil {
-		return settings, fmt.Errorf("open app settings: %w", err)
-	}
-	defer file.Close()
-
-	data, err := io.ReadAll(io.LimitReader(file, maxAppSettingsSize+1))
-	if err != nil {
 		return settings, fmt.Errorf("read app settings: %w", err)
-	}
-	if len(data) > maxAppSettingsSize {
-		return settings, errors.New("app settings exceed size limit")
 	}
 	settings.HatchMaxSpacing = 0
 	if err := json.Unmarshal(data, &settings); err != nil {
-		return settings, fmt.Errorf("decode app settings: %w", err)
+		return defaultAppSettings(), fmt.Errorf("decode app settings: %w", err)
 	}
 	if settings.HatchMaxSpacing == 0 {
 		settings.HatchMaxSpacing = 4 * settings.HatchSpacing
@@ -212,15 +209,6 @@ func readAppSettingsFile(path string) (appSettings, error) {
 			break
 		}
 	}
-	// Old relative maps did not record the ladder's base Z. Never infer it
-	// from a pressure circle: that would silently change contact depth.
-	if settings.Level.W != 0 && settings.Depths.Count == 0 && settings.Level.valid() {
-		settings.Level = levelMap{}
-		if err := settings.validate(); err != nil {
-			return defaultAppSettings(), err
-		}
-		return settings, errLegacyLevel
-	}
 	settings.DrawFeed = min(settings.DrawFeed, maxDrawFeed)
 	settings.TravelFeed = min(settings.TravelFeed, maxTravelFeed)
 	if err := settings.validate(); err != nil {
@@ -234,7 +222,11 @@ func writeAppSettingsFile(path string, settings appSettings) error {
 		return err
 	}
 	settings.Mode = string(selectedMode(settings.Mode))
-	data, err := json.Marshal(settings)
+	return writeSettingsData(path, settings)
+}
+
+func writeSettingsData(path string, value any) error {
+	data, err := json.Marshal(value)
 	if err != nil {
 		return fmt.Errorf("encode app settings: %w", err)
 	}
@@ -248,4 +240,223 @@ func writeAppSettingsFile(path string, settings appSettings) error {
 		return fmt.Errorf("save app settings: %w", err)
 	}
 	return nil
+}
+
+// A clear marker is authoritative, just like a map. Only a missing file
+// permits migration; an unreadable one must never revive an older map.
+func loadCalibration() (savedCalibration, error) {
+	path, err := userAppFilePath("calibration.json")
+	if err != nil {
+		return savedCalibration{}, err
+	}
+	data, err := readSettingsData(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return migrateCalibration(filepath.Join(filepath.Dir(path), "settings.json"))
+	}
+	var c savedCalibration
+	if err == nil {
+		c, err = decodeCalibration(data, false)
+	}
+	if err != nil {
+		return savedCalibration{}, fmt.Errorf("%s: %w", path, err)
+	}
+	return c, nil
+}
+
+func migrateCalibration(path string) (savedCalibration, error) {
+	data, err := readSettingsData(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return savedCalibration{}, nil
+	}
+	var c savedCalibration
+	if err == nil {
+		c, err = decodeCalibration(data, true)
+	}
+	if err == nil && c.Level.W != 0 {
+		err = saveCalibration(c)
+	}
+	if err != nil {
+		return savedCalibration{}, fmt.Errorf("迁移 %s: %w", path, err)
+	}
+	return c, nil
+}
+
+func saveCalibration(c savedCalibration) error {
+	path, err := userAppFilePath("calibration.json")
+	if err != nil {
+		return err
+	}
+	if c.Cleared {
+		if c != (savedCalibration{Cleared: true}) {
+			return errors.New("清除标志与校准数据冲突")
+		}
+	} else {
+		if !c.Level.valid() {
+			return errors.New("调平数据无效")
+		}
+		if c.CenterContactZ != nil || c.Depths != (depthSelection{}) {
+			base := plotHomeZ
+			if c.CenterContactZ != nil {
+				base = *c.CenterContactZ
+			}
+			if _, err := c.Depths.heights(c.Level, base); err != nil {
+				return err
+			}
+		}
+	}
+	if err := writeSettingsData(path, c); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	return nil
+}
+
+// Decode the map independently. Bad pressure data makes the contact height
+// unknown, not the 25 samples unusable. Never substitute ordinary defaults.
+func decodeCalibration(data []byte, legacy bool) (savedCalibration, error) {
+	type scanFields struct {
+		Level struct {
+			levelMap
+			Counts []*int
+		} `json:"drawing_level"`
+		Depths json.RawMessage `json:"pressure_depths"`
+		Up     json.RawMessage `json:"pen_up_z"`
+	}
+	var raw struct {
+		scanFields
+		CenterContactZ json.RawMessage `json:"center_contact_z"`
+		Cleared        bool            `json:"cleared"`
+		Estimated      bool            `json:"estimated"`
+		RelativeOnly   bool            `json:"relative_only"`
+	}
+	var target any = &raw
+	if legacy {
+		target = &raw.scanFields
+	}
+	if err := json.Unmarshal(data, target); err != nil {
+		return savedCalibration{}, err
+	}
+	m := raw.Level.levelMap
+	if len(raw.Level.Counts) != 0 && len(raw.Level.Counts) != len(m.Counts) {
+		return savedCalibration{}, errors.New("调平数据须包含 25 组线数")
+	}
+	for i, count := range raw.Level.Counts {
+		if count == nil {
+			return savedCalibration{}, errors.New("调平线数无效")
+		}
+		m.Counts[i] = *count
+	}
+	if raw.Cleared {
+		if m != (levelMap{}) {
+			return savedCalibration{}, errors.New("清除标志与调平数据冲突")
+		}
+		return savedCalibration{Cleared: true}, nil
+	}
+	if legacy && m == (levelMap{}) {
+		return savedCalibration{}, nil
+	}
+	if !m.valid() || len(raw.Level.Counts) == 0 {
+		return savedCalibration{}, errors.New("调平数据无效")
+	}
+
+	c := savedCalibration{Level: m, RelativeOnly: raw.RelativeOnly}
+	d, ok := decodeDepths(raw.Depths, m)
+	if !ok {
+		return c, nil
+	}
+	if legacy && d.Count == 0 {
+		c.RelativeOnly = true
+		var up *float64
+		if json.Unmarshal(raw.Up, &up) == nil && up != nil {
+			if z, ok := inferredPenDownZ(m, *up); ok {
+				c.Depths.Count = 1
+				c.CenterContactZ, c.Estimated, c.MigratedUp = &z, true, up
+			}
+		}
+		return c, nil
+	}
+	c.Depths = d
+	var base *float64
+	if legacy {
+		z := m.contact(point{plotHomeX, plotHomeY})
+		base = &z
+	} else if json.Unmarshal(raw.CenterContactZ, &base) != nil || base == nil {
+		return c, nil
+	}
+	if _, err := d.heights(m, *base); err == nil {
+		c.CenterContactZ, c.Estimated = base, raw.Estimated
+	}
+	return c, nil
+}
+
+func decodeDepths(data json.RawMessage, m levelMap) (depthSelection, bool) {
+	var d depthSelection
+	if data == nil {
+		return d, true
+	}
+	// A fixed array would silently fill missing depths with zero.
+	var raw struct {
+		Count *int
+		Ticks []*int
+	}
+	if json.Unmarshal(data, &raw) != nil || raw.Count == nil || len(raw.Ticks) < *raw.Count || len(raw.Ticks) > len(d.Ticks) {
+		return d, false
+	}
+	d.Count = *raw.Count
+	for i, tick := range raw.Ticks {
+		if tick == nil {
+			return d, false
+		}
+		d.Ticks[i] = *tick
+	}
+	if d == (depthSelection{}) {
+		return d, true
+	}
+	// Check the depth selection independently of the possibly missing base.
+	_, err := d.heights(m, plotHomeZ)
+	return d, err == nil
+}
+
+// Match the actual %.3f command, including half-way cases.
+func commandZ(z float64) float64 {
+	var buf [32]byte
+	v, _ := strconv.ParseFloat(string(strconv.AppendFloat(buf[:0], z, 'f', 3, 64)), 64)
+	return v
+}
+
+func inferredPenDownZ(m levelMap, up float64) (float64, bool) {
+	if !m.valid() || !inSettingsRange(up, .5, 256-finalPenLiftMM) {
+		return 0, false
+	}
+	peak := m.peakCorrection()
+	z := up - .5 - peak
+	if _, err := (depthSelection{Count: 1}).adjustedHeights(m, z); err != nil ||
+		!validPenHeights(z+peak, up, 256) || !validPenHeights(commandZ(z+peak), commandZ(up), 256) {
+		return 0, false
+	}
+	return z, true
+}
+
+func (c savedCalibration) restore(s *appSettings) {
+	if c.CenterContactZ == nil {
+		return
+	}
+	z, err := c.Depths.heights(c.Level, *c.CenterContactZ)
+	if err != nil {
+		return
+	}
+	n := c.Depths.Count
+	if s.Pressure.Count != n {
+		s.Pressure.Count = n
+		for i := range n {
+			s.Pressure.Gray[i] = int(pressureGrayAt(i, n))
+		}
+	}
+	s.PenDownZ = z[0]
+	copy(s.Pressure.ExtraZ[:], z[1:n])
+	up := liftAbove(z[n-1] + c.Level.peakCorrection())
+	if c.MigratedUp != nil {
+		s.PenUpZ = *c.MigratedUp
+	} else if !inSettingsRange(s.PenUpZ, up, 256-finalPenLiftMM) {
+		s.PenUpZ = up
+	}
 }

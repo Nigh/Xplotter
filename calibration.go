@@ -69,18 +69,20 @@ func (a *appState) levelEntries() levelEntries {
 
 // Store each pressure as its Z at bed center. The existing XYZ writer adds
 // H(x,y)-H(center), yielding local first-ink Z minus the selected depth.
-func (d depthSelection) heights(m levelMap) ([4]float64, error) {
+func (d depthSelection) heights(m levelMap, centerContactZ float64) ([4]float64, error) {
 	var z [4]float64
 	if d.Count < 1 || d.Count > 4 {
 		return z, errors.New("请选择 1–4 档笔压")
 	}
-	contact := m.contact(point{plotHomeX, plotHomeY})
+	if !inSettingsRange(centerContactZ, 0, plotHomeZ) {
+		return z, errors.New("中心接触 Z 须在 0–90 mm 之间")
+	}
 	for i := range d.Count {
 		t := d.Ticks[i]
 		if t < 0 || t > m.ticks(m.lines()) || i > 0 && t >= d.Ticks[i-1] {
 			return z, errors.New("下压深度须由大到小，且不可重复")
 		}
-		z[i] = contact - float64(t)*depthTick
+		z[i] = centerContactZ - float64(t)*depthTick
 		if math.Abs(z[i]) < 1e-10 {
 			z[i] = 0
 		}
@@ -89,6 +91,44 @@ func (d depthSelection) heights(m levelMap) ([4]float64, error) {
 		}
 	}
 	return z, nil
+}
+
+// A paper change must be safe across the entire drawing area, including
+// extrapolation. Original scans still use per-job path validation.
+func (d depthSelection) adjustedHeights(m levelMap, centerContactZ float64) ([4]float64, error) {
+	z, err := d.heights(m, centerContactZ)
+	if err != nil {
+		return z, err
+	}
+	b, _ := plotBounds(defaultPlotConfig())
+	lo, hi := m.heightRange(b)
+	center := m.height(point{plotHomeX, plotHomeY})
+	if z[0]+lo-center < -1e-10 || z[d.Count-1]+hi-center > plotHomeZ+1e-10 {
+		return z, errors.New("调平后落笔 Z 超出 0–90 mm，请调整中心接触 Z 或笔压")
+	}
+	return z, nil
+}
+
+const missingContact = "底图已保留，无法安全反推，请设置中心接触 Z"
+
+func (a *appState) calibrationBlocker() string {
+	if a.calibrationLoadError == nil || a.scanning.Get() && a.calibrationMode.Get() == drawLadder {
+		return ""
+	}
+	if msg := a.calibrationLoadError.Get(); msg != "" {
+		return msg
+	}
+	if a.levelActive() && a.centerContactZ.Get() < 0 {
+		return missingContact
+	}
+	return ""
+}
+
+func (a *appState) calibrationBase(m levelMap) float64 {
+	if m == a.level.Get() {
+		return a.centerContactZ.Get()
+	}
+	return m.contact(point{plotHomeX, plotHomeY})
 }
 
 func (a *appState) calibrationProblem() string {
@@ -100,7 +140,11 @@ func (a *appState) calibrationProblem() string {
 		return "所有样本均未出墨，请调整最低 Z 后重测"
 	}
 	d := a.depths.Get()
-	z, err := d.heights(r.data)
+	base := a.calibrationBase(r.data)
+	if base < 0 && r.data == a.level.Get() {
+		return missingContact
+	}
+	z, err := d.heights(r.data, base)
 	if err != nil {
 		return err.Error()
 	}
@@ -121,6 +165,9 @@ func (a *appState) calibrationHint() string {
 	if a.calibrationApplied() {
 		return "已应用。可验证笔压，或返回图像处理。"
 	}
+	if a.entries.Get().data == a.level.Get() {
+		return "保留当前中心接触 Z，仅替换笔压档位。"
+	}
 	return "应用后以首次连续出墨为零点，替换现有档位并自动调平。"
 }
 
@@ -132,11 +179,70 @@ func (a *appState) trialZ() float64 {
 		}
 		return m.BaseZ
 	}
+	if a.calibrationBlocker() != "" {
+		return math.NaN()
+	}
 	m := a.level.Get()
 	if m.W == 0 {
 		return a.penDownZ.Get()
 	}
-	return m.contact(point{a.machineX.Get(), a.machineY.Get()}) - float64(a.appliedDepths.Get().Ticks[0])*.005
+	return a.penDownZ.Get() + m.correction(point{a.machineX.Get(), a.machineY.Get()})
+}
+
+func (a *appState) persistCalibration(c savedCalibration) bool {
+	if err := saveCalibration(c); err != nil {
+		a.errorText.Set("保存校准数据失败：" + err.Error())
+		return false
+	}
+	a.errorText.Set("")
+	a.calibrationLoadError.Set("")
+	a.estimatedContact.Set(c.Estimated)
+	a.relativeOnly.Set(c.RelativeOnly)
+	a.penHeightsConfirmed.Set(false)
+	a.invalidateContact()
+	return true
+}
+
+func (a *appState) setCalibratedHeights(base float64, d depthSelection, z [4]float64) {
+	a.centerContactZ.Set(base)
+	a.contactDraft.Set(base)
+	a.penDownZ.Set(z[0])
+	a.pressureCount.Set(float64(d.Count))
+	for i := 1; i < d.Count; i++ {
+		a.extraZ[i-1].Set(z[i])
+	}
+	a.appliedDepths.Set(d)
+}
+
+func (a *appState) contactDepths() depthSelection {
+	d := a.appliedDepths.Get()
+	if d.Count == 0 {
+		return depthSelection{Count: 1}
+	}
+	return d
+}
+
+func (a *appState) applyContactBase(base float64) {
+	m := a.level.Get()
+	if a.calibrationLocked() || !m.valid() || a.calibrationLoadError.Get() != "" {
+		return
+	}
+	d := a.contactDepths()
+	z, err := d.adjustedHeights(m, base)
+	if err != nil {
+		a.errorText.Set(err.Error())
+		return
+	}
+	if !a.persistCalibration(savedCalibration{Level: m, Depths: d, CenterContactZ: &base, RelativeOnly: a.relativeOnly.Get()}) {
+		return
+	}
+	if a.appliedDepths.Get().Count == 0 && a.calibrationApplied() {
+		a.depths.Set(d)
+	}
+	a.setCalibratedHeights(base, d, z)
+	// Confirming the same estimate need not change any watchLift input.
+	a.penUpZ.Set(max(a.penUpZ.Peek(), liftAbove(z[d.Count-1]+m.peakCorrection())))
+	a.status.Set(fmt.Sprintf("已应用中心接触 Z %.3f mm，请重新确认高度", base))
 }
 
 func (a *appState) applyCalibration() {
@@ -144,29 +250,29 @@ func (a *appState) applyCalibration() {
 		return
 	}
 	m, d := a.entries.Get().data, a.depths.Get()
-	z, _ := d.heights(m)
-	a.penHeightsConfirmed.Set(false)
-	a.penDownZ.Set(z[0])
-	a.pressureCount.Set(float64(d.Count))
+	base := a.calibrationBase(m)
+	z, _ := d.heights(m, base)
+	same := m == a.level.Get()
+	if !a.persistCalibration(savedCalibration{Level: m, Depths: d, CenterContactZ: &base,
+		Estimated: same && a.estimatedContact.Get(), RelativeOnly: same && a.relativeOnly.Get()}) {
+		return
+	}
+	a.setCalibratedHeights(base, d, z)
 	for i := range d.Count {
-		if i > 0 {
-			a.extraZ[i-1].Set(z[i])
-		}
 		a.pressureGray[i].Set(pressureGrayAt(i, d.Count))
 	}
-	a.appliedDepths.Set(d)
 	a.level.Set(m)
 	a.status.Set(fmt.Sprintf("已应用调平和 %d 档笔压，请重新确认高度", d.Count))
 }
 
 func (a *appState) clearCalibration() {
-	if a.calibrationLocked() {
+	if a.calibrationLocked() || !a.persistCalibration(savedCalibration{Cleared: true}) {
 		return
 	}
-	a.penHeightsConfirmed.Set(false)
+	a.centerContactZ.Set(-1)
+	a.contactDraft.Set(-1)
 	a.calibrationMode.Set(drawLadder)
 	a.contacts.Set(contactSeries{})
-	a.contactZ.Set(-1)
 	if a.levelActive() {
 		a.pressureCount.Set(1)
 		for _, z := range a.extraZ {

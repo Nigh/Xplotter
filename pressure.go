@@ -175,6 +175,9 @@ func (a *appState) applyPressure(c *plotConfig) {
 }
 
 func (a *appState) pressureProblem() string {
+	if msg := a.calibrationBlocker(); msg != "" {
+		return msg
+	}
 	c := defaultPlotConfig()
 	c.PenDownZ, c.PenUpZ = a.penDownZ.Get(), a.penUpZ.Get()
 	if a.scanning != nil && a.scanning.Get() && a.calibrationMode.Get() == drawLadder {
@@ -191,14 +194,21 @@ func (a *appState) pressureProblem() string {
 	return ""
 }
 
+func estimatedContactWarning(a *appState) {
+	ui.Show(a.estimatedContact, func() {
+		ui.Text("落笔 Z 由旧抬笔高度估算，未实测；请先核对纸笔高度").Role(ui.RoleAlert).Style(hintStyle, s.TextColor(s.Palette.Danger))
+	})
+}
+
 func pressureControls(a *appState) {
 	ui.Show(func() bool { return !a.scanning.Get() && !a.levelActive() }, func() {
 		labeledNumber("笔压档数", a.pressureCount, 1, 4, 1, "单档使用统一落笔高度，多档按灰度选择排线笔压", nil)
 		labeledNumber("落笔 Z 高度 mm", a.penDownZ, 0, 256, .005, "第 1 档笔压最大，用于轮廓和最深排线", nil)
 	})
-	ui.Show(a.levelActive, func() {
+	estimatedContactWarning(a)
+	ui.Show(func() bool { return a.levelActive() && a.centerContactZ.Get() >= 0 }, func() {
 		ui.Text(func() string {
-			return fmt.Sprintf("已校准 %d 档 · 中心最重 Z %.3f mm，进入笔压校准调整深度", a.appliedDepths.Get().Count, a.penDownZ.Get())
+			return fmt.Sprintf("已校准 %d 档 · 中心接触 Z %.3f mm · 最重档 Z %.3f mm\n笔压校准 · 换纸调高", a.appliedDepths.Get().Count, a.centerContactZ.Get(), a.penDownZ.Get())
 		}).Style(hintStyle)
 	})
 	ui.Show(func() bool { return !a.scanning.Get() && a.pressureCount.Get() > 1 }, func() {

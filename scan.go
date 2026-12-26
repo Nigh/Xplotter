@@ -28,7 +28,14 @@ const (
 	drawLadder = iota
 	readLadder
 	verifyPressure
+	adjustContact
 )
+
+const adjustContactTitle = "换纸调高 · 点击画布选试画起点"
+
+func (a *appState) adjustingContact() bool {
+	return a.scanning != nil && a.scanning.Get() && a.calibrationMode.Get() == adjustContact
+}
 
 func (a *appState) initScan() {
 	a.editorTab = ui.NewSignal(0)
@@ -41,7 +48,8 @@ func (a *appState) initScan() {
 		}
 		a.scanDragging = false
 		if a.contactZ != nil {
-			a.contactZ.Set(-1)
+			a.invalidateContact()
+			a.contactDraft.Set(a.centerContactZ.Peek())
 		}
 		a.levelDrag.box = levelMap{}
 		a.penHeightsConfirmed.Set(false)
@@ -82,7 +90,7 @@ func (a *appState) scanSnapshot() levelMap {
 
 func (a *appState) scanPreview(cfg plotConfig) (plotPreview, error) {
 	switch a.calibrationMode.Get() {
-	case readLadder:
+	case readLadder, adjustContact:
 		return plotPreview{Config: cfg}, nil
 	case verifyPressure:
 		return pressureScan(cfg, a.scanX.Get(), a.scanY.Get())
@@ -176,7 +184,49 @@ func pressureScan(cfg plotConfig, x, y float64) (plotPreview, error) {
 	return v, nil
 }
 
+const probeSideMM = 5
+
+func probeRectangle(p point, bounds rect) ([5]point, error) {
+	x, y := p.x+probeSideMM, p.y+probeSideMM
+	if x > bounds.maxX {
+		x = p.x - probeSideMM
+	}
+	if y > bounds.maxY {
+		y = p.y - probeSideMM
+	}
+	box := [5]point{p, {x, p.y}, {x, y}, {p.x, y}, p}
+	for _, q := range box {
+		if !pointInRect(bounds, q) {
+			return [5]point{}, errors.New("试画正方形超出绘制区，请重新选点")
+		}
+	}
+	return box, nil
+}
+
+func (a *appState) probePoint() point {
+	return point{a.probeX.Get(), a.probeY.Get()}
+}
+
+func (a *appState) probeBox() ([5]point, error) {
+	bounds, _ := plotBounds(defaultPlotConfig())
+	return probeRectangle(a.probePoint(), bounds)
+}
+
 func (a *appState) drawScanFrame(p *ui.Painter, bed previewBedLayout) {
+	if a.calibrationMode.Peek() == adjustContact {
+		box, err := a.probeBox()
+		if err != nil {
+			return
+		}
+		var path [5][2]float32
+		for i, q := range box {
+			path[i] = previewPoint(q, bed.x, bed.y, bed.scale, bed.size)
+		}
+		ink := s.Hex("#c56213")
+		p.StrokePolyline(path[:], 2, ink)
+		p.Fill(ui.Rect{X: path[0][0] - 4, Y: path[0][1] - 4, W: 8, H: 8}, ink, 4)
+		return
+	}
 	if a.calibrationMode.Peek() != verifyPressure {
 		a.drawLevelFrame(p, bed)
 		return
@@ -189,19 +239,34 @@ func (a *appState) drawScanFrame(p *ui.Painter, bed previewBedLayout) {
 }
 
 func (a *appState) handleScanPointer(ev ui.PointerEvent) {
-	if a.calibrationMode.Peek() != verifyPressure {
+	mode := a.calibrationMode.Peek()
+	if mode == drawLadder {
 		a.handleLevelPointer(ev)
 		return
 	}
 	cfg := defaultPlotConfig()
 	bed := a.previewBed(a.canvas.Bounds(), cfg.BedSize)
-	if bed.scale <= 0 || a.busy.Peek() {
+	if bed.scale <= 0 || a.calibrationLocked() {
 		a.scanDragging = false
 		return
 	}
 	bounds, _ := plotBounds(cfg)
-	frame := scanFrame(bounds, int(a.pressureCount.Peek()), a.scanX.Peek(), a.scanY.Peek())
 	pos := point{float64((ev.Window.X - bed.x) / bed.scale), float64(bed.size - (ev.Window.Y-bed.y)/bed.scale)}
+	if mode == adjustContact {
+		if ev.Kind != ui.PointerPress || ev.Button != 0 {
+			return
+		}
+		pos.x, pos.y = math.Round(pos.x*1000)/1000, math.Round(pos.y*1000)/1000
+		if _, err := probeRectangle(pos, bounds); err != nil {
+			a.status.Set(err.Error())
+			return
+		}
+		a.probeX.Set(pos.x)
+		a.probeY.Set(pos.y)
+		a.status.Set("已选试画起点，设备未移动")
+		return
+	}
+	frame := scanFrame(bounds, int(a.pressureCount.Peek()), a.scanX.Peek(), a.scanY.Peek())
 	switch ev.Kind {
 	case ui.PointerPress:
 		a.scanDragging = ev.Button == 0 && pointInRect(frame, pos)

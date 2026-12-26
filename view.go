@@ -269,7 +269,7 @@ func view() {
 	})
 
 	ui.WatchFunc(a.settingsSnapshot, func(settings, _ appSettings) {
-		if settings.Pressure.validate(settings.PenDownZ, 256) != nil {
+		if a.calibrationLoadError.Peek() != "" || settings.Pressure.validate(settings.PenDownZ, 256) != nil {
 			return
 		}
 		if err := saveAppSettings(settings); err != nil {
@@ -478,8 +478,11 @@ func watchPreviewCalculation(a *appState) {
 		side := 0
 		if input.scene != nil {
 			a.imageInfo.Set(fmt.Sprintf("画布对象 %d / %d", a.selected.Peek()+1, len(a.layers)))
+			// Keep the last processed frame visible while the slider worker replaces it.
+			if !input.preprocessHeld || previous.scene == nil || previous.scene.frame != input.scene.frame || previous.image != input.image {
+				a.underlayBitmap.Set(nil)
+			}
 			a.underlayFrame = input.scene.frame
-			a.underlayBitmap.Set(nil)
 		} else if input.svg == nil {
 			b := input.image.Bounds()
 			side = traceSide(b, input.options)
@@ -598,6 +601,15 @@ func watchPreviewCalculation(a *appState) {
 		}
 		return previewInput{result: result, config: cfg, byRegion: a.byRegion.Get(), shapes: shapes}
 	}, func(input, previous previewInput) {
+		// Keep the last processed artwork for read-only placement. Scan jobs
+		// still publish only their own paths, never the artwork underneath.
+		if input.scan != nil && previous.scan == nil {
+			if a.previewBusy.Peek() || a.previewError.Peek() != "" {
+				a.editGeometry, a.editingParts = plotPreview{}, nil
+			} else if a.outputParts != nil {
+				a.editGeometry, a.editingParts = a.preview.Peek(), a.outputParts
+			}
+		}
 		published = input
 		a.outputReady = false
 		a.outputParts = nil
@@ -614,14 +626,17 @@ func watchPreviewCalculation(a *appState) {
 		a.previewVersion++
 		version := a.previewVersion
 		if input.scan != nil {
-			a.editGeometry, shapeCache, a.editingParts = plotPreview{}, nil, nil
+			shapeCache = nil
 			a.geometryBusy.Set(false)
 			a.previewBusy.Set(false)
 			a.preview.Set(*input.scan)
 			a.previewError.Set("")
-			if a.calibrationMode.Peek() == readLadder {
+			switch a.calibrationMode.Peek() {
+			case readLadder:
 				a.editorStatus.Set("笔压校准 · 录入线数并选择笔压")
-			} else {
+			case adjustContact:
+				a.editorStatus.Set(adjustContactTitle)
+			default:
 				a.editorStatus.Set(a.jobName() + " · 拖动绘制框定位")
 			}
 			if input.scanErr != nil {
@@ -741,18 +756,16 @@ func newAppState(ctx *ui.Context) *appState {
 			status += "；请输入访问码"
 		}
 	}
+	saved, calibrationErr := loadCalibration()
 	settings, settingsErr := loadAppSettings()
 	if settingsErr != nil {
 		if errorText != "" {
 			errorText += "；"
 		}
-		if errors.Is(settingsErr, errLegacyLevel) {
-			errorText += settingsErr.Error()
-		} else {
-			errorText += "读取上次参数失败：" + settingsErr.Error()
-			settings = defaultAppSettings()
-		}
+		errorText += "读取上次参数失败：" + settingsErr.Error()
+		settings = defaultAppSettings()
 	}
+	saved.restore(&settings)
 	life, cancel := context.WithCancel(context.Background())
 	a := &appState{
 		ctx: ctx, life: life, closeLife: cancel,
@@ -814,17 +827,10 @@ func newAppState(ctx *ui.Context) *appState {
 		showClasses: ui.NewSignal(false), correctionTool: ui.NewSignal("移动图像"), correction: ui.NewSignal(imageCorrection{}),
 	}
 	a.initScan()
-	a.initLevel(settings)
-	// Levelled motion follows the original polyline, including in preview.
-	var restoreArcs bool
-	ui.Watch(a.levelActive, func(active, previous bool) {
-		if active {
-			restoreArcs = a.arcFitting.Peek()
-			a.arcFitting.Set(false)
-		} else if previous {
-			a.arcFitting.Set(restoreArcs)
-		}
-	})
+	a.initLevel(settings, saved)
+	if calibrationErr != nil {
+		a.calibrationLoadError.Set("读取校准数据失败：" + calibrationErr.Error())
+	}
 	a.initPressure(settings)
 	a.watchLift()
 	a.initDeviceFlow()
@@ -1053,7 +1059,12 @@ func settingsPanel(a *appState) {
 		scanControls(a)
 		ui.Show(func() bool { return !a.scanning.Get() }, func() {
 			ui.Show(a.levelActive, func() {
-				ui.Text("绘图调平已启用 · 逐段补偿 Z，暂停圆弧拟合").Style(hintStyle)
+				ui.Text(func() string {
+					if a.centerContactZ.Get() < 0 {
+						return missingContact
+					}
+					return "绘图调平已启用 · 逐段补偿 Z，单段圆弧最长 30 mm"
+				}).Style(hintStyle)
 			})
 			ui.Show(func() bool { return a.image.Get() != nil }, func() {
 				layerControls(a)
@@ -1189,12 +1200,21 @@ func settingsPanel(a *appState) {
 					labeledSlider("最小落笔长度 mm", a.minStroke, 0, 5, .1,
 						func(v float64) string { return fmt.Sprintf("%.1f mm", v) },
 						"过滤过短的独立笔迹，避免出墨不稳或扎纸", nil)
-					ui.Checkbox(a.arcFitting, "圆弧拟合（减少 G-code 线段）").Style(checkboxLabelStyle).Disabled(a.levelActive).
-						Tooltip("把连续线段拟合为圆弧，不合并独立笔迹")
+					ui.Checkbox(a.arcFitting, "圆弧拟合（减少 G-code 线段）").Style(checkboxLabelStyle).
+						Tooltip(func() string {
+							if a.levelActive() {
+								return "调平时按弧长分段，每段不超过 30 mm，沿弧线性调整 Z。"
+							}
+							return "把连续线段拟合为圆弧，不合并独立笔迹"
+						})
 					labeledSlider("圆弧拟合误差 mm", a.arcTolerance, minArcToleranceMM, maxArcToleranceMM, 0.005,
 						func(v float64) string { return fmt.Sprintf("%.3f mm", v) },
-						"拟合允许的最大径向误差；值越小越精确，值越大压缩线段越多",
-						func() bool { return !a.arcFitting.Get() })
+						"", func() bool { return !a.arcFitting.Get() }).Tooltip(func() string {
+						if !a.arcFitting.Get() {
+							return "请先开启圆弧拟合，再调整拟合误差。"
+						}
+						return "拟合允许的最大径向误差；值越小越精确，值越大压缩线段越多"
+					})
 				})
 			}).Style(s.NoShrink(true))
 		})
@@ -1247,8 +1267,29 @@ func drawingPreviewPanel(a *appState) {
 			ui.Checkbox(a.showTravel, "空驶").Style(checkboxLabelStyle).Disabled(a.finalPreview).Tooltip("虚线表示抬笔移动")
 			ui.Checkbox(a.showLengths, "落笔长度").Style(checkboxLabelStyle).Disabled(a.finalPreview).
 				Tooltip("按可见笔迹的实际长度分色，暂时隐藏底图。统计不含空驶与越界段，不改变输出。")
-			ui.Checkbox(a.finalPreview, "最终效果预览").Style(checkboxLabelStyle).
+			ui.Checkbox(a.showSurface, "纸面等高线").Style(checkboxLabelStyle).
+				Disabled(func() bool { return a.finalPreview.Get() || !a.levelActive() }).
+				Tooltip("显示整个绘制区的纸面接触高度，5 × 5 采样范围外按边缘坡度外推，不影响输出")
+			ui.Checkbox(a.finalPreview, "最终效果预览").Style(checkboxLabelStyle).Disabled(a.adjustingContact).
 				Tooltip("只显示勾选的笔迹，隐藏底图、选框、空驶与越界段")
+		})
+		ui.Show(func() bool {
+			return a.surface.Get().bitmap != nil
+		}, func() {
+			ui.Text("原标定底图").Style(hintStyle)
+			ui.Text(func() string {
+				if a.relativeOnly.Get() || a.centerContactZ.Get() < 0 {
+					m := a.level.Get()
+					b, _ := plotBounds(defaultPlotConfig())
+					lo, hi := m.heightRange(b)
+					center := m.height(point{plotHomeX, plotHomeY})
+					return fmt.Sprintf("原底图相对中心高差 %.3f 至 %.3f mm", lo-center, hi-center)
+				}
+				return a.surface.Get().legend
+			}).Style(hintStyle)
+			ui.Show(func() bool { return a.centerContactZ.Get() >= 0 }, func() {
+				ui.Text(func() string { return fmt.Sprintf("当前中心接触 Z %.3f mm", a.centerContactZ.Get()) }).Style(hintStyle)
+			})
 		})
 		ui.Show(func() bool {
 			return a.showClasses.Get() && !a.finalPreview.Get() && a.hatchingEnabled() && a.pressureCount.Get() > 1
@@ -1420,14 +1461,15 @@ func drawPlotPreviewContent(a *appState, p *ui.Painter, r ui.Rect) {
 	}
 	src := a.image.Peek()
 	scanning := a.scanning != nil && a.scanning.Peek()
-	if scanning {
+	showArtwork := !scanning || a.adjustingContact()
+	if !showArtwork {
 		src = nil
 		imageScale = 0
 	}
 	box, selected := imagePreviewRect(src, rot, imageX, imageY, imageScale, bed)
 	underlayBox := box
-	hidden := !scanning && a.allHidden()
-	if !scanning && (len(a.layers) > 1 || isRectangle(src) || len(a.layers) == 1 && a.border.Peek().enabled) {
+	hidden := showArtwork && a.allHidden()
+	if showArtwork && (len(a.layers) > 1 || isRectangle(src) || len(a.layers) == 1 && a.border.Peek().enabled) {
 		l := a.activeLayer()
 		l.x, l.y = imageX-offset.x, imageY-offset.y
 		if d := a.imageDrag; d.mode == imageDragScale {
@@ -1443,7 +1485,7 @@ func drawPlotPreviewContent(a *appState, p *ui.Painter, r ui.Rect) {
 		underlayBox = a.underlayFrame.box(bed, offset)
 		imageScale = 0 // Composite paths already use machine coordinates.
 	}
-	preview := a.preview.Peek()
+	preview := a.displayPreview()
 	finalOnly := a.finalPreview != nil && a.finalPreview.Peek()
 	var lengths *lengthGroups
 	if a.lengths != nil {
@@ -1509,7 +1551,7 @@ func drawPlotPreviewContent(a *appState, p *ui.Painter, r ui.Rect) {
 				}
 				p.Border(safe, s.Hex("#6a9688"), 1, 0)
 			}
-			if selected {
+			if selected && !scanning {
 				a.drawSelection(p, box, bed, offset)
 				if d := a.imageDrag; d.mode == correctionDrag {
 					p.Border(ui.Rect{X: min(d.start.X, d.end.X), Y: min(d.start.Y, d.end.Y), W: max(d.start.X, d.end.X) - min(d.start.X, d.end.X), H: max(d.start.Y, d.end.Y) - min(d.start.Y, d.end.Y)}, s.Hex("#ad4932"), 2, 0)
@@ -1638,6 +1680,13 @@ func drawPlotPreviewContent(a *appState, p *ui.Painter, r ui.Rect) {
 		}
 	})
 
+	showSurface := a.surface != nil && a.surface.Get().bitmap != nil
+	if showSurface {
+		b, _ := plotBounds(cfg)
+		first, last := point{b.minX, b.maxY}, point{b.maxX, b.minY}
+		top := previewPoint(first, bed.x, bed.y, bed.scale, bed.size)
+		p.Image(a.surface.Get().bitmap, ui.Rect{X: top[0], Y: top[1], W: float32(last.x-first.x) * bed.scale, H: float32(first.y-last.y) * bed.scale}, ui.FillBox)
+	}
 	if scanning {
 		if !finalOnly {
 			a.drawScanFrame(p, bed)
@@ -1647,7 +1696,7 @@ func drawPlotPreviewContent(a *appState, p *ui.Painter, r ui.Rect) {
 		p.Border(r, s.Hex("#267cad"), 2.5, 8)
 		dropTip := p.ShapeText("松开鼠标导入图片", s.FontSize(16), 0)
 		p.Text(dropTip, r.X+(r.W-dropTip.Width)/2, r.Y+r.H/2-10, s.Hex("#173143"))
-	} else if hidden || len(preview.Paths) == 0 && (a.image.Peek() == nil || preview.OutSegments > 0) {
+	} else if !showSurface && (hidden || len(preview.Paths) == 0 && (a.image.Peek() == nil || preview.OutSegments > 0)) {
 		msg := "点击「导入图片」或拖放图片到这里"
 		if hidden {
 			msg = "所有图层已隐藏"
@@ -2005,187 +2054,215 @@ func devicePanel(a *appState) {
 	noXY := func() bool { return noPosition() || !a.xyClear.Get() }
 	ui.Column().Style(panelStyle, s.Width(320), s.Height(s.Fill), s.MinHeight(0), s.Overflow(s.Scroll)).Children(func() {
 		ui.Text("绘图仪").Style(panelTitleStyle)
-		ui.Text("连接 Bambu Lab A1").Style(s.FontWeight(s.Semibold))
-		ui.Text("请在可信局域网内连接，开启打印机的「仅局域网模式」和「开发者模式」。").Style(hintStyle)
-		field := func(label, placeholder string, value *ui.Signal[string], password bool) {
-			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-				ui.Text(label).Style(s.FontSize(13), s.Width(62))
-				ui.TextInput(value).Password(password).Placeholder(placeholder).Label(label).Disabled(func() bool { return a.connected.Get() || a.busy.Get() }).Style(s.Grow(1), s.MinWidth(0))
-			})
-		}
-		field("打印机 IP", "192.168.1.20", a.host, false)
-		field("序列号", "设备序列号", a.serial, false)
-		field("访问码", "LAN Access Code", a.accessCode, true)
-
-		ui.Row().Style(s.Gap(8)).Children(func() {
-			ui.Button(func() string {
-				if a.connected.Get() {
-					return "断开"
-				}
-				return "连接"
-			}).Disabled(func() bool { return a.busy.Get() || a.sdActive.Get() }).OnClick(a.connectDevice)
-			ui.Text(func() string {
-				if a.connected.Get() {
-					return "已连接 · " + a.deviceState.Get()
-				}
-				return "未连接"
-			}).Style(s.FontSize(12), s.TextColor(func() s.Color {
-				if a.connected.Get() {
-					return s.Palette.Success
-				}
-				return s.Palette.TextMuted
-			}))
-		})
-		ui.Show(a.uncertain, func() {
-			ui.Text("状态未知，禁止移动。请在机身确认任务已结束、打印头停稳且无告警。").Style(s.FontSize(13), s.TextColor(s.Palette.Danger))
-		})
-		ui.Show(func() bool {
-			if !a.connected.Get() || !a.sdActive.Get() || a.uncertain.Get() {
-				return a.connected.Get()
-			}
-			state := a.deviceState.Get()
-			return state == "FINISH" || state == "IDLE" || state == "FAILED"
-		}, func() {
-			ui.Button(func() string {
-				if a.uncertain.Get() || a.sdActive.Get() {
-					return "已在机身确认停稳，复核状态"
-				}
-				return "刷新设备状态"
-			}).Disabled(func() bool { return a.busy.Get() || a.needsStopConfirmation.Get() }).OnClick(a.refreshDevice)
-		})
-		ui.Show(a.needsStopConfirmation, func() {
-			ui.Text("上次任务显示 FAILED，未报告原因。仅在手动中断、打印头已停稳且机身无告警时确认。").Style(hintStyle)
-			ui.Button("确认已手动停止（不移动）").Disabled(func() bool { return a.busy.Get() || a.sdActive.Get() }).OnClick(func() {
-				if a.printer.confirmManualStop() {
-					a.needsStopConfirmation.Set(false)
-					a.errorText.Set("")
-					a.status.Set("已确认手动停止，操作前将重新检查打印机状态")
-				}
-			})
-		})
-		ui.Show(func() bool { return a.deviceError.Get() != "" }, func() {
-			ui.Text(a.deviceError).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
-		})
-		ui.Box().Style(s.Height(1), s.Background(s.Palette.Border))
+		connectionControls(a)
 		ui.Text("归零与笔尖校准").Style(panelTitleStyle)
-		ui.Checkbox(a.clearBed, "已取下画笔且热床无障碍物").Style(checkboxLabelStyle).Disabled(func() bool {
-			return locked() || a.homed.Get() || a.awaitingHome.Get()
-		})
-		ui.Button("归零并移至中心").Disabled(func() bool {
-			return locked() || !a.clearBed.Get() || a.surfaceReady.Get() || a.homed.Get() || a.awaitingHome.Get()
-		}).OnClick(func() { a.homePrinter() })
-		ui.Text(func() string {
-			if a.awaitingHome.Get() {
-				return "请核对打印头已停稳并位于 X/Y 128、Z 90，再确认。"
-			}
-			return "若打印机已归零并停在 X/Y 128、Z 90，可直接确认；不会发送移动指令。"
-		}).Style(hintStyle)
-		ui.Button(func() string {
-			if a.awaitingHome.Get() {
-				return "确认已归零就位"
-			}
-			return "确认已归零（不移动）"
-		}).Disabled(func() bool { return locked() || a.homed.Get() }).OnClick(a.confirmHome)
-		ui.Checkbox(a.surfaceReady, "画纸已固定且画笔已安装").Style(checkboxLabelStyle).Disabled(noPosition)
-		ui.Text(func() string {
-			if !a.homed.Get() {
-				return "当前坐标未确认"
-			}
-			return fmt.Sprintf("当前坐标 (估算) · X %.2f  Y %.2f  Z %.2f mm", a.machineX.Get(), a.machineY.Get(), a.machineZ.Get())
-		}).Style(s.FontSize(12), s.FontWeight(s.Medium))
-		ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-			ui.Text("Z 点动步长 mm").Style(s.FontSize(13))
-			ui.Select(a.jogStep, []string{"10", "1", "0.1", "0.05"}).Label("Z 点动步长 mm").Style(s.Grow(1))
-		})
-		ui.Row().Style(s.Gap(6)).Children(func() {
-			ui.Button("Z− 靠近纸面").Disabled(noSurface).OnClick(func() { a.jog("Z", -parseStep(a.jogStep.Peek())) })
-			ui.Button("Z+ 远离纸面").Disabled(noSurface).OnClick(func() { a.jog("Z", parseStep(a.jogStep.Peek())) })
-		})
-		ui.Checkbox(a.xyClear, "允许 XY 水平点动（确认笔尖和周围净空）").Style(checkboxLabelStyle).Disabled(noPosition)
-		ui.Row().Style(s.Gap(6)).Children(func() {
-			ui.Button("−X").Disabled(noXY).OnClick(func() { a.jog("X", -10) })
-			ui.Button("+X").Disabled(noXY).OnClick(func() { a.jog("X", 10) })
-			ui.Button("−Y").Disabled(noXY).OnClick(func() { a.jog("Y", -10) })
-			ui.Button("+Y").Disabled(noXY).OnClick(func() { a.jog("Y", 10) })
-		})
-		ui.Button("将当前 Z 设为落笔高度").Disabled(func() bool {
-			return noSurface() || (a.levelActive() || a.scanning.Get()) && !(a.scanning.Get() && a.calibrationMode.Get() == drawLadder)
-		}).OnClick(func() {
-			if a.scanning.Peek() {
-				a.calibrationZ.Set(a.machineZ.Peek())
-				a.status.Set(fmt.Sprintf("已设校准最低 Z = %.3f mm", a.machineZ.Peek()))
-				return
-			}
-			a.penDownZ.Set(a.machineZ.Peek())
-			a.status.Set(fmt.Sprintf("已设落笔 Z = %.3f mm", a.machineZ.Peek()))
-		})
-		ui.Button("将当前 Z 设为抬笔高度").Disabled(noSurface).OnClick(func() {
-			a.penUpZ.Set(a.machineZ.Peek())
-			a.status.Set(fmt.Sprintf("已设抬笔 Z = %.3f mm", a.machineZ.Peek()))
-		})
-		ui.Accordion(func() {
-			ui.AccordionItem("笔尖高度与运动速度", a.openMachine, func() {
-				pressureControls(a)
-				labeledNumber("抬笔 Z 高度 mm", a.penUpZ, 0, 256, .001, "修改落笔高度后自动设为最高落笔 Z 加 0.5 mm，可再手动调高", nil)
-				labeledNumber("绘制速度 mm/min", a.drawFeed, 60, maxDrawFeed, 60, "落笔描线速度，上限 5000 mm/min", nil)
-				labeledNumber("空移速度 mm/min", a.travelFeed, 60, maxTravelFeed, 60, "抬笔空移速度，上限 10000 mm/min", nil)
-				ui.Text("绘制速度控制落笔路径；空移速度控制抬笔移动。速度过高可能导致笔尖跳动或线条偏移。").Style(hintStyle)
-				ui.Text("独立 G-code 会在归零前暂停提示卸笔，归零后暂停提示装笔。").Style(hintStyle)
-			})
-		}).Style(s.NoShrink(true))
-		ui.Row().Style(s.Gap(6)).Children(func() {
-			ui.Button("试抬笔").Disabled(func() bool {
-				return noSurface() || !validPenHeights(a.trialZ(), a.penUpZ.Get(), defaultPlotConfig().BedSize)
-			}).OnClick(func() { a.jog("Z", a.penUpZ.Peek()-a.machineZ.Peek()) })
-			ui.Button("试落笔").Disabled(func() bool {
-				return noSurface() || !validPenHeights(a.trialZ(), a.penUpZ.Get(), 256) || a.trialZ() > plotHomeZ
-			}).OnClick(func() { a.jog("Z", a.trialZ()-a.machineZ.Peek()) })
-		})
-		ui.Checkbox(a.penHeightsConfirmed, "落笔和抬笔高度已确认").Style(checkboxLabelStyle).
-			Disabled(func() bool {
-				return noSurface() || a.pressureProblem() != ""
-			}).
-			Tooltip("重启后可确认已保存高度；修改数值或更换纸笔后需重新校准并确认")
-		ui.Box().Style(s.Height(1), s.Background(s.Palette.Border))
-		ui.Show(a.hatchingEnabled, func() {
-			ui.Text("绘制顺序").Style(panelTitleStyle)
-			ui.Checkbox(a.outlineFirst, "先绘制轮廓").Style(checkboxLabelStyle).
-				Tooltip("先画轮廓，再画排线；每层分别优化顺序和方向")
-			ui.Checkbox(a.byRegion, "逐块画完再换区").Style(checkboxLabelStyle).
-				Tooltip("同一区域的排线连续完成后再换区，不改变笔迹")
-		})
-		ui.Text("开始绘制").Style(panelTitleStyle)
-		ui.Text("走边框仅检查位置，Z 为抬笔高度加 10 mm。").Style(hintStyle)
-		ui.Button(func() string {
-			if a.outlineActive.Get() {
-				return "停止边框巡检"
-			}
-			return "抬笔走边框对位"
-		}).Tooltip("抬笔沿外框循环对位。点击停止或拖动图像后，走完当前边再停。").Disabled(func() bool {
-			if a.outlineActive.Get() {
-				return false
-			}
-			return a.outlineUnavailableReason() != ""
-		}).OnClick(func() {
-			if a.outlineActive.Peek() {
-				a.requestOutlineStop("手动停止")
-			} else {
-				a.startOutline()
-			}
-		})
-		ui.Show(func() bool {
-			return !a.busy.Get() && a.drawingUnavailableReason() == "" && a.outlineUnavailableReason() != ""
-		}, func() {
-			ui.Text(a.outlineUnavailableReason).Style(hintStyle)
-		})
-		ui.Text(a.drawingStatus).Style(s.FontSize(13), s.FontWeight(s.Medium))
-		ui.PrimaryButton("上传 SD 卡并绘制").Disabled(func() bool {
-			return a.drawingUnavailableReason() != ""
-		}).OnClick(func() { a.uploadAndStart() })
-		ui.Button("直接绘制（实验）").Tooltip("每包预计运动不超过 5 秒，M400 回执不保证机器已停稳。").Disabled(func() bool {
-			return a.drawingUnavailableReason() != ""
-		}).OnClick(func() { a.startDirect() })
+		homeControls(a, locked, noPosition)
+		zJogControls(a, noSurface)
+		deviceMotionControls(a, noPosition, noSurface, noXY)
+		confirmHeightControls(a, noSurface)
+		drawingControls(a)
 	})
+}
+
+func connectionControls(a *appState) {
+	ui.Text("连接 Bambu Lab A1").Style(s.FontWeight(s.Semibold))
+	ui.Text("请在可信局域网内连接，开启打印机的「仅局域网模式」和「开发者模式」。").Style(hintStyle)
+	field := func(label, placeholder string, value *ui.Signal[string], password bool) {
+		ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+			ui.Text(label).Style(s.FontSize(13), s.Width(62))
+			ui.TextInput(value).Password(password).Placeholder(placeholder).Label(label).Disabled(func() bool { return a.connected.Get() || a.busy.Get() }).Style(s.Grow(1), s.MinWidth(0))
+		})
+	}
+	field("打印机 IP", "192.168.1.20", a.host, false)
+	field("序列号", "设备序列号", a.serial, false)
+	field("访问码", "LAN Access Code", a.accessCode, true)
+
+	ui.Row().Style(s.Gap(8)).Children(func() {
+		ui.Button(func() string {
+			if a.connected.Get() {
+				return "断开"
+			}
+			return "连接"
+		}).Disabled(func() bool { return a.busy.Get() || a.sdActive.Get() }).OnClick(a.connectDevice)
+		ui.Text(func() string {
+			if a.connected.Get() {
+				return "已连接 · " + a.deviceState.Get()
+			}
+			return "未连接"
+		}).Style(s.FontSize(12), s.TextColor(func() s.Color {
+			if a.connected.Get() {
+				return s.Palette.Success
+			}
+			return s.Palette.TextMuted
+		}))
+	})
+	ui.Show(a.uncertain, func() {
+		ui.Text("状态未知，禁止移动。请在机身确认任务已结束、打印头停稳且无告警。").Style(s.FontSize(13), s.TextColor(s.Palette.Danger))
+	})
+	ui.Show(func() bool {
+		if !a.connected.Get() || !a.sdActive.Get() || a.uncertain.Get() {
+			return a.connected.Get()
+		}
+		state := a.deviceState.Get()
+		return state == "FINISH" || state == "IDLE" || state == "FAILED"
+	}, func() {
+		ui.Button(func() string {
+			if a.uncertain.Get() || a.sdActive.Get() {
+				return "已在机身确认停稳，复核状态"
+			}
+			return "刷新设备状态"
+		}).Disabled(func() bool { return a.busy.Get() || a.needsStopConfirmation.Get() }).OnClick(a.refreshDevice)
+	})
+	ui.Show(a.needsStopConfirmation, func() {
+		ui.Text("上次任务显示 FAILED，未报告原因。仅在手动中断、打印头已停稳且机身无告警时确认。").Style(hintStyle)
+		ui.Button("确认已手动停止（不移动）").Disabled(func() bool { return a.busy.Get() || a.sdActive.Get() }).OnClick(func() {
+			if a.printer.confirmManualStop() {
+				a.needsStopConfirmation.Set(false)
+				a.errorText.Set("")
+				a.status.Set("已确认手动停止，操作前将重新检查打印机状态")
+			}
+		})
+	})
+	ui.Show(func() bool { return a.deviceError.Get() != "" }, func() {
+		ui.Text(a.deviceError).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
+	})
+	ui.Box().Style(s.Height(1), s.Background(s.Palette.Border))
+}
+
+func homeControls(a *appState, locked, noPosition func() bool) {
+	ui.Checkbox(a.clearBed, "已取下画笔且热床无障碍物").Style(checkboxLabelStyle).Disabled(func() bool {
+		return locked() || a.homed.Get() || a.awaitingHome.Get()
+	})
+	ui.Button("归零并移至中心").Disabled(func() bool {
+		return locked() || !a.clearBed.Get() || a.surfaceReady.Get() || a.homed.Get() || a.awaitingHome.Get()
+	}).OnClick(func() { a.homePrinter() })
+	ui.Text(func() string {
+		if a.awaitingHome.Get() {
+			return "请核对打印头已停稳并位于 X/Y 128、Z 90，再确认。"
+		}
+		return "若打印机已归零并停在 X/Y 128、Z 90，可直接确认；不会发送移动指令。"
+	}).Style(hintStyle)
+	ui.Button(func() string {
+		if a.awaitingHome.Get() {
+			return "确认已归零就位"
+		}
+		return "确认已归零（不移动）"
+	}).Disabled(func() bool { return locked() || a.homed.Get() }).OnClick(a.confirmHome)
+	ui.Checkbox(a.surfaceReady, "画纸已固定且画笔已安装").Style(checkboxLabelStyle).Disabled(noPosition)
+}
+
+func zJogControls(a *appState, noSurface func() bool) {
+	ui.Text(func() string {
+		if !a.homed.Get() {
+			return "当前坐标未确认"
+		}
+		if a.scanning.Get() && a.calibrationMode.Get() == adjustContact {
+			return fmt.Sprintf("预计坐标 · X %.3f  Y %.3f  Z %.3f mm", a.machineX.Get(), a.machineY.Get(), a.machineZ.Get())
+		}
+		return fmt.Sprintf("当前坐标 (估算) · X %.2f  Y %.2f  Z %.2f mm", a.machineX.Get(), a.machineY.Get(), a.machineZ.Get())
+	}).Style(s.FontSize(12), s.FontWeight(s.Medium))
+	ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+		ui.Text("Z 点动步长 mm").Style(s.FontSize(13))
+		ui.Select(a.jogStep, []string{"10", "1", "0.1", "0.05"}).Label("Z 点动步长 mm").Style(s.Grow(1))
+	})
+	ui.Row().Style(s.Gap(6)).Children(func() {
+		ui.Button("Z− 靠近纸面").Disabled(noSurface).OnClick(func() { a.jog("Z", -parseStep(a.jogStep.Peek())) })
+		ui.Button("Z+ 远离纸面").Disabled(noSurface).OnClick(func() { a.jog("Z", parseStep(a.jogStep.Peek())) })
+	})
+}
+
+func deviceMotionControls(a *appState, noPosition, noSurface, noXY func() bool) {
+	ui.Checkbox(a.xyClear, "允许 XY 水平点动（确认笔尖和周围净空）").Style(checkboxLabelStyle).Disabled(noPosition)
+	ui.Row().Style(s.Gap(6)).Children(func() {
+		ui.Button("−X").Disabled(noXY).OnClick(func() { a.jog("X", -10) })
+		ui.Button("+X").Disabled(noXY).OnClick(func() { a.jog("X", 10) })
+		ui.Button("−Y").Disabled(noXY).OnClick(func() { a.jog("Y", -10) })
+		ui.Button("+Y").Disabled(noXY).OnClick(func() { a.jog("Y", 10) })
+	})
+	ui.Button("将当前 Z 设为落笔高度").Disabled(func() bool {
+		return noSurface() || a.calibrationBlocker() != "" || (a.levelActive() || a.scanning.Get()) && !(a.scanning.Get() && a.calibrationMode.Get() == drawLadder)
+	}).OnClick(func() {
+		if a.scanning.Peek() {
+			a.calibrationZ.Set(a.machineZ.Peek())
+			a.status.Set(fmt.Sprintf("已设校准最低 Z = %.3f mm", a.machineZ.Peek()))
+			return
+		}
+		a.penDownZ.Set(a.machineZ.Peek())
+		a.status.Set(fmt.Sprintf("已设落笔 Z = %.3f mm", a.machineZ.Peek()))
+	})
+	ui.Button("将当前 Z 设为抬笔高度").Disabled(noSurface).OnClick(func() {
+		a.penUpZ.Set(a.machineZ.Peek())
+		a.status.Set(fmt.Sprintf("已设抬笔 Z = %.3f mm", a.machineZ.Peek()))
+	})
+	ui.Accordion(func() {
+		ui.AccordionItem("笔尖高度与运动速度", a.openMachine, func() {
+			pressureControls(a)
+			labeledNumber("抬笔 Z 高度 mm", a.penUpZ, 0, 256, .001, "修改落笔高度后自动设为最高落笔 Z 加 0.5 mm，可再手动调高", nil)
+			labeledNumber("绘制速度 mm/min", a.drawFeed, 60, maxDrawFeed, 60, "落笔描线速度，上限 5000 mm/min", nil)
+			labeledNumber("空移速度 mm/min", a.travelFeed, 60, maxTravelFeed, 60, "抬笔空移速度，上限 10000 mm/min", nil)
+			ui.Text("绘制速度控制落笔路径；空移速度控制抬笔移动。速度过高可能导致笔尖跳动或线条偏移。").Style(hintStyle)
+			ui.Text("独立 G-code 会在归零前暂停提示卸笔，归零后暂停提示装笔。").Style(hintStyle)
+		})
+	}).Style(s.NoShrink(true))
+	ui.Row().Style(s.Gap(6)).Children(func() {
+		ui.Button("试抬笔").Disabled(func() bool {
+			return noSurface() || !validPenHeights(a.trialZ(), a.penUpZ.Get(), defaultPlotConfig().BedSize)
+		}).OnClick(func() { a.jog("Z", a.penUpZ.Peek()-a.machineZ.Peek()) })
+		ui.Button("试落笔").Disabled(func() bool {
+			return noSurface() || !validPenHeights(a.trialZ(), a.penUpZ.Get(), 256) || a.trialZ() > plotHomeZ
+		}).OnClick(func() { a.jog("Z", a.trialZ()-a.machineZ.Peek()) })
+	})
+}
+
+func confirmHeightControls(a *appState, noSurface func() bool) {
+	estimatedContactWarning(a)
+	ui.Checkbox(a.penHeightsConfirmed, "落笔和抬笔高度已确认").Style(checkboxLabelStyle).
+		Disabled(func() bool {
+			return noSurface() || a.pressureProblem() != ""
+		}).
+		Tooltip("重启后可确认已保存高度；修改数值或更换纸笔后需重新校准并确认")
+}
+
+func drawingControls(a *appState) {
+	ui.Box().Style(s.Height(1), s.Background(s.Palette.Border))
+	ui.Show(a.hatchingEnabled, func() {
+		ui.Text("绘制顺序").Style(panelTitleStyle)
+		ui.Checkbox(a.outlineFirst, "先绘制轮廓").Style(checkboxLabelStyle).
+			Tooltip("先画轮廓，再画排线；每层分别优化顺序和方向")
+		ui.Checkbox(a.byRegion, "逐块画完再换区").Style(checkboxLabelStyle).
+			Tooltip("同一区域的排线连续完成后再换区，不改变笔迹")
+	})
+	ui.Text("开始绘制").Style(panelTitleStyle)
+	ui.Text("走边框仅检查位置，Z 为抬笔高度加 10 mm。").Style(hintStyle)
+	ui.Button(func() string {
+		if a.outlineActive.Get() {
+			return "停止边框巡检"
+		}
+		return "抬笔走边框对位"
+	}).Tooltip("抬笔沿外框循环对位。点击停止或拖动图像后，走完当前边再停。").Disabled(func() bool {
+		if a.outlineActive.Get() {
+			return false
+		}
+		return a.outlineUnavailableReason() != ""
+	}).OnClick(func() {
+		if a.outlineActive.Peek() {
+			a.requestOutlineStop("手动停止")
+		} else {
+			a.startOutline()
+		}
+	})
+	ui.Show(func() bool {
+		return !a.busy.Get() && a.drawingUnavailableReason() == "" && a.outlineUnavailableReason() != ""
+	}, func() {
+		ui.Text(a.outlineUnavailableReason).Style(hintStyle)
+	})
+	ui.Text(a.drawingStatus).Style(s.FontSize(13), s.FontWeight(s.Medium))
+	ui.PrimaryButton("上传 SD 卡并绘制").Disabled(func() bool {
+		return a.drawingUnavailableReason() != ""
+	}).OnClick(func() { a.uploadAndStart() })
+	ui.Button("直接绘制（实验）").Tooltip("每包预计运动不超过 5 秒，M400 回执不保证机器已停稳。").Disabled(func() bool {
+		return a.drawingUnavailableReason() != ""
+	}).OnClick(func() { a.startDirect() })
 }
 
 func previewReadyStatus(preview plotPreview, arcFitting bool) string {
@@ -2212,7 +2289,7 @@ func footer(a *appState) {
 		})
 	}
 	device := alerts(a.errorText, a.deviceError)
-	editor := alerts(a.editorError, a.exportError, a.previewError)
+	editor := alerts(a.calibrationLoadError, a.editorError, a.exportError, a.previewError)
 	message := ui.NewMemo(func() string {
 		if device.Get() == "" {
 			return editor.Get()
@@ -2518,9 +2595,17 @@ func (a *appState) jog(axis string, delta float64) {
 		}
 		target = math.Round(target*1000) / 1000
 		minZ := math.Round(a.trialZ()*1000) / 1000
-		if a.scanning.Peek() && a.calibrationMode.Peek() == drawLadder && a.contacts.Peek().Count < 5 && contactCorner(a.levelFrame(), a.contacts.Peek().Count) == (point{x, y}) && delta >= -.1 {
-			// Fine approach precedes establishing the ladder's lower limit.
-			minZ = 0
+		if a.atContactStart() && !a.calibrationLocked() {
+			if delta >= -.1 {
+				// Fine approach at the selected corner may precede a known baseline.
+				minZ = 0
+			} else if !finite(minZ) {
+				minZ = commandZ(a.penUpZ.Peek())
+			}
+		}
+		if !finite(minZ) {
+			a.errorText.Set(a.calibrationBlocker())
+			return
 		}
 		if target < 0 || target > 256 || target < minZ {
 			a.errorText.Set("Z 目标超出安全范围")
@@ -2550,7 +2635,7 @@ func (a *appState) jog(axis string, delta float64) {
 	if axis != "Z" {
 		feed = 3000
 	}
-	a.contactZ.Set(-1)
+	a.invalidateContact()
 	a.runAsync("点动移动中…", func(ctx context.Context) error {
 		if err := a.printer.startFreshMotion(ctx); err != nil {
 			return err
@@ -2697,6 +2782,9 @@ func (a *appState) jobName() string {
 }
 
 func (a *appState) currentJob() (plotJob, error) {
+	if msg := a.calibrationBlocker(); msg != "" {
+		return plotJob{}, errors.New(msg)
+	}
 	if a.allHidden() && !a.scanning.Peek() {
 		return plotJob{}, ErrNoPaths
 	}

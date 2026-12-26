@@ -73,13 +73,47 @@ func TestCalibrationDepthLimits(t *testing.T) {
 	for i := range m.Counts {
 		m.Counts[i] = 2
 	}
+	center := m.contact(point{plotHomeX, plotHomeY})
 	for _, d := range []depthSelection{{}, {Count: 5}, {Count: 1, Ticks: [4]int{-1}}, {Count: 2, Ticks: [4]int{1, 1}}, {Count: 1, Ticks: [4]int{6}}} {
-		if _, err := d.heights(m); err == nil {
+		if _, err := d.heights(m, center); err == nil {
 			t.Fatalf("unsafe or invalid depths: %+v", d)
 		}
 	}
-	z, err := (depthSelection{Count: 2, Ticks: [4]int{5, 0}}).heights(m)
+	z, err := (depthSelection{Count: 2, Ticks: [4]int{5, 0}}).heights(m, center)
 	if err != nil || z[0] != 0 || z[1] != .025 {
 		t.Fatalf("first continuous mark: %v %v", z, err)
+	}
+}
+
+func TestCalibrationAdjustedLimits(t *testing.T) {
+	m := contactTestMap()
+	d := depthSelection{Count: 4, Ticks: [4]int{20, 15, 10, 5}}
+	// Edge samples at X=32,224 differ from center by 0.100 mm.
+	// Extrapolating to X=5,251 increases that difference to 0.128125.
+	const low, high = .1 + .128125, 90 + .025 - .128125
+	for _, base := range []float64{low, high, 1.350375} {
+		z, err := d.adjustedHeights(m, base)
+		if err != nil {
+			t.Fatalf("rejected safe base %g: %v", base, err)
+		}
+		for i, depth := range []float64{.1, .075, .05, .025} {
+			if math.Abs(z[i]-(base-depth)) > 1e-12 {
+				t.Fatalf("base %g, pressure %d: %g", base, i, z[i])
+			}
+		}
+	}
+	for _, base := range []float64{low - 1e-6, high + 1e-6} {
+		if _, err := d.heights(m, base); err != nil {
+			t.Fatalf("base %g safe at center: %v", base, err)
+		}
+		if _, err := d.adjustedHeights(m, base); err == nil || err.Error() != "调平后落笔 Z 超出 0–90 mm，请调整中心接触 Z 或笔压" {
+			t.Fatalf("unsafe extrapolation at base %g: %v", base, err)
+		}
+	}
+	single := depthSelection{Count: 1, Ticks: [4]int{20}}
+	for _, base := range []float64{math.NaN(), math.Inf(-1), math.Inf(1), -.01, .099, 90.001} {
+		if _, err := single.heights(m, base); err == nil {
+			t.Fatalf("accepted invalid center contact %g", base)
+		}
 	}
 }
