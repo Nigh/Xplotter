@@ -370,15 +370,11 @@ func (a *appState) drawMovingParts(p *ui.Painter, bed previewBedLayout, offset p
 			continue
 		}
 		part := parts[index]
-		var bmp *ui.Bitmap
-		if a.showClasses.Peek() {
-			bmp = part.trace.classes
-		}
-		if bmp == nil && a.showUnderlay.Peek() {
-			bmp = part.trace.underlay
-		}
-		if bmp != nil {
-			p.Image(bmp, group.frame.box(bed, offset), ui.FillBox)
+		box := group.frame.box(bed, offset)
+		if a.showClasses.Peek() && part.trace.classes != nil {
+			p.Image(part.trace.classes, box, ui.FillBox)
+		} else if a.showUnderlay.Peek() && part.trace.underlay != nil {
+			drawUnderlay(p, part.trace.underlay, box, false)
 		}
 		sub := v.componentPreview(index)
 		moved := bed

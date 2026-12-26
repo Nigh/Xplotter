@@ -1009,6 +1009,9 @@ func TestManualStopConfirmationPanel(t *testing.T) {
 }
 
 func TestPreviewVisibilityControlsRender(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("APPDATA", dir)
+	t.Setenv("XDG_CONFIG_HOME", dir)
 	var state *appState
 	tt := ui.NewTester(func() {
 		state = newAppState(ui.Current())
@@ -1019,9 +1022,104 @@ func TestPreviewVisibilityControlsRender(t *testing.T) {
 		state.closeLife()
 	})
 	tt.Frame()
-	for _, label := range []string{"底图对照", "轮廓", "排线", "空驶", "最终效果预览"} {
+	for _, label := range []string{"底图对照", "分类底图", "轮廓", "排线", "空驶", "落笔长度", "纸面等高线", "最终效果预览"} {
 		if _, ok := tt.AccessByRole(ui.RoleCheckBox, label); !ok {
 			t.Errorf("preview checkbox %q missing", label)
+		}
+	}
+}
+
+func TestNativeViewLayerWorkspace(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("APPDATA", dir)
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	var a *appState
+	tt := ui.NewTester(func() {
+		a = newAppState(ui.Current())
+		a.printer = newPrinterClient(nil)
+		editorWorkspace(a)
+		watchPreviewRepaint(a)
+		watchPreviewCalculation(a)
+	}, 1420, 900)
+	defer tt.Close()
+	defer a.closeLife()
+	name := "超长中文文件名测试花卉彩色线稿绘图仪画布分层检查第一版修订版本最终稿.png"
+	for i, label := range []string{"天空.png", "树影.png", name} {
+		a.finishImport(0, label, previewGradient(96, 80), nil)
+		a.imageScale.Set(72)
+		a.imageX.Set(25 + float64(i)*60)
+		a.imageY.Set(50 + float64(i)*50)
+	}
+	waitPreviewFrame(t, tt, func() bool { return !a.previewBusy.Peek() })
+	bounds := func(label string) ui.Rect {
+		t.Helper()
+		n, ok := tt.AccessNamed(label)
+		if !ok || n.Bounds.Empty() {
+			t.Fatalf("missing %s: %+v", label, n)
+		}
+		return n.Bounds
+	}
+	for _, size := range [][2]float32{{1420, 900}, {1120, 720}} {
+		tt.Resize(size[0], size[1])
+		tt.SetScale(1.25)
+		for _, dark := range []bool{false, true} {
+			tt.SetDark(dark)
+			for _, device := range []bool{true, false} {
+				a.showDevice.Set(device)
+				tt.Frame()
+				tt.Scroll(ui.Point{X: 30, Y: 110}, 0, -2500)
+				file, ok := tt.AccessByRole(ui.RoleButton, name)
+				if !ok || file.Bounds.Empty() || file.Bounds.W > 240 || file.Bounds.H > 36 {
+					t.Fatal("file row", file)
+				}
+				if file.Bounds.X+file.Bounds.W > bounds("隐藏").X || bounds("选择图层 "+name).Center().X >= file.Bounds.X {
+					t.Fatal("overlapping layer controls")
+				}
+				if err := tt.Focus("删除选中"); err != nil || !tt.Focused("删除选中") {
+					t.Fatal("focus", err)
+				}
+				before := a.canvas.Bounds()
+				if before.W < 280 || before.H < 180 {
+					t.Fatal("canvas clipped", before)
+				}
+				for _, label := range []string{"底图对照", "分类底图", "轮廓", "排线", "空驶", "落笔长度", "纸面等高线", "最终效果预览"} {
+					r := bounds(label)
+					if r.X < before.X-1 || r.X+r.W > before.X+before.W+1 || r.Y+r.H > before.Y {
+						t.Fatal("toolbar overflow", label, r, before)
+					}
+				}
+				tt.Scroll(ui.Point{X: 60, Y: 400}, 0, 360)
+				prev := bounds("锁定彩色预览")
+				for _, label := range []string{"亮度", "对比度", "Gamma（中间调）", "保边降噪", "细节锐化"} {
+					slider, ok := tt.AccessByRole(ui.RoleSlider, label)
+					if !ok || slider.Bounds.Empty() || slider.Bounds.Y < prev.Y+prev.H {
+						t.Fatal("slider layout", label, slider.Bounds, prev)
+					}
+					prev = slider.Bounds
+				}
+				if err := tt.Click("锁定彩色预览"); err != nil {
+					t.Fatal(err)
+				}
+				if before != a.canvas.Bounds() || !a.colorPreviewActive() {
+					t.Fatal("canvas moved", before, a.canvas.Bounds())
+				}
+				if err := tt.Click("返回路径"); err != nil {
+					t.Fatal(err)
+				}
+				tt.Scroll(ui.Point{X: 60, Y: 400}, 0, 3000)
+				if last, ok := tt.AccessByRole(ui.RoleSlider, "圆弧拟合误差 mm"); !ok || last.Bounds.Empty() {
+					t.Fatal("settings end unreachable")
+				}
+				a.directActive.Set(true)
+				a.editorError.Set("导入失败")
+				tt.Frame()
+				bounds("停止")
+				bounds("展开错误")
+				bounds("导入失败")
+				a.directActive.Set(false)
+				a.editorError.Set("")
+				tt.Frame()
+			}
 		}
 	}
 }

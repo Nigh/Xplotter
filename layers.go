@@ -1,6 +1,9 @@
 package main
 
 import (
+	"fmt"
+	"slices"
+
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -63,30 +66,48 @@ func (a *appState) toggleHidden(i int) {
 	a.layersChanged()
 }
 
-func (a *appState) moveLayers(step int) {
-	if a.layersLocked() {
+func (a *appState) reorderLayers(from, to int) {
+	n := len(a.layers)
+	if a.layersLocked() || from < 0 || from >= n || to < 0 || to > n {
+		return
+	}
+	primary := a.selected.Peek()
+	group := a.selection[n-1-from]
+	if !group {
+		primary = n - 1 - from
+	}
+	order := make([]int, n)
+	var rows []int
+	for r := range order {
+		i := n - 1 - r
+		order[r] = i
+		if r == from || group && a.selection[i] {
+			rows = append(rows, r)
+		}
+	}
+	moved := ui.MoveItems(order, rows, to)
+	if slices.Equal(order, moved) {
 		return
 	}
 	a.finishImageDrag(false)
 	a.saveLayer()
-	primary := a.selected.Peek()
-	start := 1
-	if step > 0 {
-		start = len(a.layers) - 2
-	}
-	for i := start; i >= 0 && i < len(a.layers); i -= step {
-		j := i + step
-		if !a.selection[i] || a.selection[j] {
-			continue
+	layers := make([]artworkLayer, n)
+	selected := make(map[int]bool, len(rows))
+	var nextPrimary int
+	for r, old := range moved {
+		i := n - 1 - r
+		layers[i] = a.layers[old]
+		if old == primary {
+			nextPrimary = i
 		}
-		a.layers[i], a.layers[j] = a.layers[j], a.layers[i]
-		delete(a.selection, i)
-		a.selection[j] = true
-		if primary == i {
-			primary = j
+		if group && a.selection[old] || old == primary {
+			selected[i] = true
 		}
 	}
-	a.activateLayer(primary)
+	a.layers, a.selection = layers, selected
+	a.clipApproved.Set(false)
+	a.outputReady = false
+	a.activateLayer(nextPrimary)
 }
 
 func (a *appState) canAlign() bool {
@@ -123,9 +144,9 @@ func (a *appState) alignLayers(axis int) {
 		}
 		r := l.outer()
 		if axis < 3 {
-			l.x = frame.x + (frame.w-r.w)*fraction + (l.x-r.x)
+			l.x = frame.x + (frame.w-r.w)*fraction + (l.x - r.x)
 		} else {
-			l.y = frame.y + (frame.h-r.h)*fraction + (l.y-r.y)
+			l.y = frame.y + (frame.h-r.h)*fraction + (l.y - r.y)
 		}
 	}
 	a.activateLayer(a.selected.Peek())
@@ -157,41 +178,92 @@ func (a *appState) displayLayer(i int) artworkLayer {
 	return l
 }
 
+type layerRow struct {
+	index                     int
+	name                      string
+	selected, primary, hidden bool
+}
+
 func layerControls(a *appState) {
-	ui.Column().Style(s.MaxHeight(138), s.Gap(3), s.Overflow(s.Scroll)).Children(func() {
-		ui.DynamicOn(a.layerRevision.Get, func(int) {
-			for i := len(a.layers) - 1; i >= 0; i-- {
-				ui.Row().Style(s.Gap(4), s.NoShrink(true)).Children(func() {
-					label := "加入"
-					if a.selection[i] {
-						label = "已选"
+	count := func() int { a.layerRevision.Get(); return len(a.layers) }
+	multiple := func() bool { a.layerRevision.Get(); return len(a.selection) > 1 }
+	ui.Show(func() bool { return count() > 0 }, func() {
+		ui.Column().Style(s.Gap(4), s.NoShrink(true)).Children(func() {
+			ui.Row().Style(s.Align(s.Center)).Children(func() {
+				ui.Text(func() string { return fmt.Sprintf("图层 %d · 已选 %d", count(), len(a.selection)) }).Style(panelTitleStyle, s.Grow(1))
+				ui.Button("删除选中").Style(s.TextColor(s.Palette.Danger), s.Background(s.Palette.Background)).Tooltip("删除所有选中图层，包括已隐藏的图层").Disabled(a.layersLocked).OnClick(a.deleteLayer)
+			})
+			rows := func() []layerRow {
+				n := count()
+				items := make([]layerRow, n)
+				for i, l := range a.layers {
+					items[n-1-i] = layerRow{i, l.name, a.selection[i], i == a.selected.Peek(), l.hidden}
+				}
+				return items
+			}
+			var revision int
+			list := ui.List(rows, func(l layerRow) int { return l.index }, func(l layerRow, row ui.ListRow) {
+				row.Element().OnDragging(func(start bool) {
+					if start {
+						revision = a.layerRevision.Peek()
 					}
-					if i == a.selected.Peek() {
-						label = "主选"
-					}
-					ui.Button(label).Disabled(a.layersLocked).OnClick(func() { a.toggleLayer(i) })
-					ui.Button(a.layers[i].name).Style(s.Grow(1), s.MinWidth(0), s.MaxLines(1), s.Ellipsis("…")).Disabled(a.layersLocked).OnClick(func() { a.selectLayer(i) })
-					action := "隐藏"
-					if a.layers[i].hidden {
-						action = "显示"
-					}
-					ui.Button(action).Disabled(a.layersLocked).OnClick(func() { a.toggleHidden(i) })
 				})
-			}
+				line := ui.Row().Style(s.Width(s.Fill), s.Height(34), s.Margin(1, 0), s.Align(s.Center), s.Gap(4), s.Padding(0, 4))
+				if l.selected {
+					line.Style(s.Background(s.Palette.SurfacePressed))
+				}
+				line.Children(func() {
+					ui.Show(func() bool { return count() > 1 }, func() {
+						ui.Box().Style(s.Width(24), s.Height(32)).Draw(func(p *ui.Painter, r ui.Rect) {
+							for i := range 6 {
+								p.Fill(ui.Rect{X: r.X + 7 + float32(i%2)*7, Y: r.Y + 8 + float32(i/2)*6, W: 3, H: 3}, s.Palette.TextMuted, 1.5)
+							}
+						})
+					})
+					ui.Checkbox(ui.NewSignal(l.selected), "").Style(editorCheckStyle).Label("选择图层 " + l.name).
+						Disabled(func() bool { return a.layersLocked() || l.selected && !multiple() }).
+						OnChange(func() { a.toggleLayer(l.index) })
+					ui.Button("").Label(l.name).Style(s.Grow(1), s.MinWidth(0), s.Padding(4, 6)).
+						Tooltip(l.name).Disabled(a.layersLocked).OnClick(func() { a.selectLayer(l.index) }).Children(func() {
+						ui.Text(l.name).Style(s.MinWidth(0), s.FontSize(13), s.MaxLines(1), s.Ellipsis("…"))
+					})
+					if l.primary {
+						ui.Box().Style(s.Width(3), s.Height(18), s.Background(s.LightDark(s.Palette.Accent, s.Palette.AccentHover)))
+						ui.Text("主选").Style(checkboxLabelStyle, s.FontWeight(s.Semibold))
+					}
+					action, hint := "隐藏", "：当前参与输出，隐藏后不输出"
+					if l.hidden {
+						ui.Text("已隐藏").Style(checkboxLabelStyle)
+						action, hint = "显示", "：当前不输出，显示后参与输出"
+					}
+					ui.Button(action).Style(checkboxLabelStyle, s.Padding(4, 6)).Tooltip(l.name + hint).Disabled(a.layersLocked).OnClick(func() { a.toggleHidden(l.index) })
+				})
+			}).RowHeight(36).Style(s.Gap(0), s.Dynamic(func() s.Attr { return s.Height(min(count(), 5) * 36) })).
+				RowLabel(func(l layerRow) string { return l.name }).Reorder(func(rows []int, to int) {
+				if revision == a.layerRevision.Peek() && !a.layersLocked() {
+					a.reorderLayers(rows[0], to)
+				}
+			})
+			ui.Watch(count, func(n, prev int) {
+				if n > prev {
+					list.ScrollTo(0, s.Start)
+				}
+			})
+			ui.Show(func() bool { return count() > 1 }, func() {
+				ui.Text("拖动图层排序 · 隐藏层不输出").Style(hintStyle)
+			})
+			ui.Show(multiple, func() {
+				for _, axes := range [][3]int{{0, 1, 2}, {5, 4, 3}} {
+					ui.Row().Style(s.Gap(4)).Children(func() {
+						for _, axis := range axes {
+							ui.Button(alignLabels[axis]).Style(s.Grow(1)).Tooltip("按所选可见图层的外框对齐").
+								Disabled(func() bool { return !a.canAlign() }).OnClick(func() { a.alignLayers(axis) })
+						}
+					})
+				}
+			})
 		})
 	})
-	ui.Row().Style(s.Gap(6)).Children(func() {
-		ui.Button("上移").Disabled(a.layersLocked).OnClick(func() { a.moveLayers(1) })
-		ui.Button("下移").Disabled(a.layersLocked).OnClick(func() { a.moveLayers(-1) })
-		ui.Button("删除选中").Disabled(a.layersLocked).OnClick(a.deleteLayer)
-	})
-	for row := range 2 {
-		ui.Row().Style(s.Gap(6)).Children(func() {
-			for i := row * 3; i < row*3+3; i++ {
-				ui.Button(alignLabels[i]).Disabled(func() bool { return !a.canAlign() }).OnClick(func() { a.alignLayers(i) })
-			}
-		})
-	}
 }
 
 func (a *appState) drawSelection(p *ui.Painter, box ui.Rect, bed previewBedLayout, offset point) {

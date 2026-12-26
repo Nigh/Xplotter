@@ -16,17 +16,26 @@ import (
 )
 
 type previewFlow struct {
-	thumbnails    map[image.Image]*previewThumbnail
-	showLengths   *ui.Signal[bool]
-	showSurface   *ui.Signal[bool]
-	surface       *ui.Memo[surfacePreview]
-	lengths       *ui.Memo[*lengthGroups]
-	importVersion uint64
-	playing       *ui.Signal[bool]
-	playEnd       *ui.Signal[int] // Exclusive output path index; zero shows the entire job.
+	preprocessPinned *ui.Signal[bool]
+	lastColorParts   []plotComponent
+	thumbnails       map[image.Image]*previewThumbnail
+	showLengths      *ui.Signal[bool]
+	showSurface      *ui.Signal[bool]
+	surface          *ui.Memo[surfacePreview]
+	lengths          *ui.Memo[*lengthGroups]
+	importVersion    uint64
+	playing          *ui.Signal[bool]
+	playEnd          *ui.Signal[int] // Exclusive output path index; zero shows the entire job.
 }
 
 func (a *appState) initPreviewFlow() {
+	a.preprocessPinned = ui.NewSignal(false)
+	ui.WatchFunc(a.canPreviewColor, func(available, _ bool) {
+		if !available && !a.updatingLayers {
+			a.preprocessPinned.Set(false)
+			a.preprocessHeld.Set(false)
+		}
+	}, nil)
 	a.showLengths = ui.NewSignal(false)
 	a.showSurface = ui.NewSignal(false)
 	a.surface = ui.NewMemo(func() surfacePreview {
@@ -43,10 +52,44 @@ func (a *appState) initPreviewFlow() {
 	a.playing = ui.NewSignal(false)
 	a.playEnd = ui.NewSignal(0)
 	a.lengths = ui.NewMemo(func() *lengthGroups {
-		if !a.showLengths.Get() || a.finalPreview.Get() || a.previewBusy.Get() || a.preprocessHeld.Get() {
+		if !a.showLengths.Get() || a.finalPreview.Get() || a.previewBusy.Get() || a.colorPreviewActive() {
 			return nil
 		}
 		return groupLengths(a.displayPreview(), a.playEnd.Get(), a.showContours.Get(), a.showHatches.Get(), a.arcFitting.Get())
+	})
+}
+
+func (a *appState) canPreviewColor() bool {
+	if a.layerRevision != nil {
+		a.layerRevision.Get()
+	}
+	if a.image == nil || a.scanning != nil && a.scanning.Get() {
+		return false
+	}
+	src := a.image.Get()
+	return src != nil && svgArtworkFromImage(src) == nil && (len(a.layers) == 0 || !a.layers[a.selected.Get()].hidden)
+}
+
+func (a *appState) colorPreviewActive() bool {
+	return a.canPreviewColor() && (a.preprocessHeld != nil && a.preprocessHeld.Get() || a.preprocessPinned != nil && a.preprocessPinned.Get())
+}
+
+func (a *appState) clearColorFrames() {
+	a.lastColorParts = nil
+	a.underlayFrame = artworkLayer{}
+	a.underlayBitmap.Set(nil)
+}
+
+// A stale tone is useful during a drag; a stale placement or stack is not.
+func sameColorLayout(x, y traceInput) bool {
+	if x.image == nil || x.image != y.image {
+		return false
+	}
+	if x.scene == nil || y.scene == nil {
+		return x.scene == y.scene && x.options.Preprocess.RotateSteps == y.options.Preprocess.RotateSteps && x.options.WidthMM == y.options.WidthMM && x.options.HeightMM == y.options.HeightMM
+	}
+	return slices.EqualFunc(x.scene.layers, y.scene.layers, func(l, r artworkLayer) bool {
+		return l.src == r.src && l.pre.RotateSteps == r.pre.RotateSteps && l.x == r.x && l.y == r.y && l.w == r.w && l.h == r.h
 	})
 }
 
@@ -192,13 +235,14 @@ func (a *appState) drawCurrentOriginals(p *ui.Painter, bed previewBedLayout, off
 		return a.drawOriginals(p, bed, offset, []artworkLayer{l})
 	}
 	ink := false
+	colorOnly := a.colorPreviewActive()
 	for i := range a.layers {
 		l := a.displayLayer(i)
-		if l.hidden {
+		if l.hidden || colorOnly && svgArtworkFromImage(l.src) != nil {
 			continue
 		}
 		ink = a.drawOriginals(p, bed, offset, []artworkLayer{l}) || ink
-		if l.border.enabled {
+		if l.border.enabled && !colorOnly {
 			p.Border(l.outer().box(bed, offset), s.Hex("#173143"), 1.5, 0)
 			ink = true
 		}
@@ -206,7 +250,14 @@ func (a *appState) drawCurrentOriginals(p *ui.Painter, bed previewBedLayout, off
 	return ink
 }
 
-func (a *appState) drawPreviewBitmaps(p *ui.Painter, bed previewBedLayout, offset point, box ui.Rect, classes, underlay bool) bool {
+func drawUnderlay(p *ui.Painter, bmp *ui.Bitmap, box ui.Rect, colorOnly bool) {
+	p.Image(bmp, box, ui.FillBox)
+	if !colorOnly {
+		p.Fill(box, s.RGBA(255, 255, 255, 115.0/255), 0)
+	}
+}
+
+func (a *appState) drawPreviewBitmaps(p *ui.Painter, bed previewBedLayout, offset point, box ui.Rect, classes, underlay, colorOnly bool) bool {
 	if !classes && !underlay {
 		return false
 	}
@@ -214,41 +265,37 @@ func (a *appState) drawPreviewBitmaps(p *ui.Painter, bed previewBedLayout, offse
 	if a.adjustingContact() {
 		parts = a.editingParts
 	}
-	var bmp *ui.Bitmap
-	if parts == nil && a.traceResult != nil {
+	single := false
+	if (colorOnly || parts == nil) && a.traceResult != nil {
 		result := a.traceResult.Peek()
-		// The single-image shortcut traces at (0,0). Its editor placement
-		// (including an active resize) lives in box, not the component frame.
-		if result.frame.w > 0 {
-			parts = result.parts
+		parts = result.parts
+		single = result.frame.w == 0
+		if colorOnly && len(parts) == 0 {
+			if bmp := a.underlayBitmap.Peek(); bmp != nil {
+				if a.underlayFrame.w > 0 {
+					box = a.underlayFrame.box(bed, offset)
+				}
+				drawUnderlay(p, bmp, box, true)
+				return true
+			}
+			parts = a.lastColorParts
+			single = a.traceSource.scene == nil
 		}
-		if classes {
-			bmp = result.classes
-		}
-	}
-	if parts == nil {
-		if bmp == nil && underlay && a.underlayBitmap != nil {
-			bmp = a.underlayBitmap.Peek()
-		}
-		if bmp != nil {
-			p.Image(bmp, box, ui.FillBox)
-		}
-		return bmp != nil
 	}
 	drawn := false
-	for i := range parts {
-		part := &parts[i]
-		bmp = nil
-		if classes {
-			bmp = part.trace.classes
+	for _, part := range parts {
+		dst := box
+		if !single {
+			dst = part.frame.box(bed, offset)
 		}
-		if bmp == nil && underlay {
-			bmp = part.trace.underlay
+		if classes && part.trace.classes != nil {
+			p.Image(part.trace.classes, dst, ui.FillBox)
+		} else if underlay && part.trace.underlay != nil {
+			drawUnderlay(p, part.trace.underlay, dst, colorOnly)
+		} else {
+			continue
 		}
-		if bmp != nil {
-			p.Image(bmp, part.frame.box(bed, offset), ui.FillBox)
-			drawn = true
-		}
+		drawn = true
 	}
 	return drawn
 }
@@ -284,7 +331,7 @@ func (a *appState) publishImport(version uint64, path string, img image.Image, t
 	}
 	a.resetPreviewZoom()
 	a.clipApproved.Set(false)
-	a.underlayBitmap.Set(nil)
+	a.clearColorFrames()
 	bounds := img.Bounds()
 	dw, dh := rotatedDimensions(bounds.Dx(), bounds.Dy(), a.rotateSteps.Peek())
 	placement := fitImageToPaper(dw, dh, a.plotConfig())
@@ -382,11 +429,18 @@ func previewControls(a *appState) {
 		}
 	})
 	info := func() string {
-		if a.previewBusy.Get() {
-			return "正在计算最终路径… 当前预览不用于输出"
-		}
 		if msg := a.previewError.Get(); msg != "" {
 			return msg
+		}
+		if a.colorPreviewActive() {
+			msg := "彩色预览 · 仅显示前处理结果"
+			if a.previewBusy.Get() {
+				msg += " · 路径计算中"
+			}
+			return msg
+		}
+		if a.previewBusy.Get() {
+			return "正在计算最终路径… 当前预览不用于输出"
 		}
 		if a.scanning.Get() {
 			if a.calibrationMode.Get() == adjustContact {
@@ -418,12 +472,12 @@ func previewControls(a *appState) {
 	}
 	ui.Row().Style(s.Height(22), s.NoShrink(true), s.Align(s.Center), s.Gap(8)).Children(func() {
 		ui.Text(info).Style(s.FontSize(13), s.MinWidth(0), s.Grow(1), s.MaxLines(1), s.Ellipsis("…"), s.TextColor(func() s.Color {
-			if !a.previewBusy.Get() && (a.previewError.Get() != "" || a.preview.Get().OutSegments > 0) {
+			if a.previewError.Get() != "" || !a.colorPreviewActive() && !a.previewBusy.Get() && a.preview.Get().OutSegments > 0 {
 				return s.Palette.Danger
 			}
 			return s.Palette.Text
 		})).Tooltip(info)
-		ui.Show(func() bool { return !a.previewBusy.Get() && len(a.preview.Get().Paths) > 0 }, func() {
+		ui.Show(func() bool { return !a.colorPreviewActive() && !a.previewBusy.Get() && len(a.preview.Get().Paths) > 0 }, func() {
 			ui.Text(func() string {
 				v := a.preview.Get()
 				var arcs [][]fittedArc
@@ -443,54 +497,60 @@ func previewControls(a *appState) {
 		})
 	})
 	ui.Row().Style(s.Height(36), s.NoShrink(true), s.Align(s.Center), s.Gap(6)).Children(func() {
-		legend := func() bool { return a.showLengths.Get() && !a.finalPreview.Get() }
-		ui.Show(func() bool { return !legend() }, func() {
-			ui.Text("Ctrl + 滚轮缩放 · Ctrl + 拖动平移").Style(hintStyle, s.Grow(1), s.MinWidth(0), s.MaxLines(1), s.Ellipsis("…"))
+		ui.Show(a.colorPreviewActive, func() {
+			ui.Text("拖动平移 · Ctrl + 滚轮缩放").Style(hintStyle, s.Grow(1), s.MinWidth(0), s.MaxLines(1), s.Ellipsis("…"))
+			ui.Show(a.preprocessPinned, func() { ui.Button("返回路径").OnClick(func() { a.preprocessPinned.Set(false) }) })
 		})
-		ui.Show(legend, func() {
-			for i, band := range lengthBands {
-				ui.Row().Style(s.Align(s.Center), s.Gap(5), s.Grow(1), s.MinWidth(0)).Children(func() {
-					ui.Box().Style(s.Width(14), s.Height(6), s.Radius(3), s.NoShrink(true), s.Background(band.color))
-					ui.Text(func() string {
-						g := a.lengths.Get()
-						if g == nil {
-							return band.label
-						}
-						return fmt.Sprintf("%s · %d 笔", band.label, len(g[i].paths))
-					}).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(band.color), s.MaxLines(1), s.Ellipsis("…")).Tooltip(band.label)
-				})
-			}
-		})
-		regions := func() bool { return !a.previewBusy.Get() && len(a.preview.Get().RegionIDs) > 0 }
-		ui.Show(func() bool { return !regions() && !legend() }, func() {
-			ui.Text("图层和预演不影响输出").Style(hintStyle)
-		})
-		ui.Show(regions, func() {
-			ui.Button(func() string {
-				if a.playing.Get() {
-					return "暂停预演"
-				}
-				return "区域播放"
-			}).OnClick(func() {
-				a.playing.Set(!a.playing.Peek())
-				if a.playing.Peek() {
-					a.advancePlayback()
+		ui.Show(func() bool { return !a.colorPreviewActive() }, func() {
+			legend := func() bool { return a.showLengths.Get() && !a.finalPreview.Get() }
+			ui.Show(func() bool { return !legend() }, func() {
+				ui.Text("Ctrl + 滚轮缩放 · Ctrl + 拖动平移").Style(hintStyle, s.Grow(1), s.MinWidth(0), s.MaxLines(1), s.Ellipsis("…"))
+			})
+			ui.Show(legend, func() {
+				for i, band := range lengthBands {
+					ui.Row().Style(s.Align(s.Center), s.Gap(5), s.Grow(1), s.MinWidth(0)).Children(func() {
+						ui.Box().Style(s.Width(14), s.Height(6), s.Radius(3), s.NoShrink(true), s.Background(band.color))
+						ui.Text(func() string {
+							g := a.lengths.Get()
+							if g == nil {
+								return band.label
+							}
+							return fmt.Sprintf("%s · %d 笔", band.label, len(g[i].paths))
+						}).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(band.color), s.MaxLines(1), s.Ellipsis("…")).Tooltip(band.label)
+					})
 				}
 			})
-			ui.Button("下一块").Disabled(a.playing).OnClick(a.advancePlayback)
-			ui.Button("看全部").Disabled(func() bool { return a.playEnd.Get() == 0 }).OnClick(a.resetPlayback)
-			ui.Text(func() string {
-				end := a.playEnd.Get()
-				ids := a.preview.Get().RegionIDs
-				if end == 0 || end > len(ids) {
-					return "按输出顺序"
-				}
-				label := "轮廓"
-				if ids[end-1] != 0 {
-					label = fmt.Sprintf("区域 %d", ids[end-1])
-				}
-				return fmt.Sprintf("%s · %d/%d 笔", label, end, len(ids))
-			}).Style(hintStyle, s.MinWidth(0), s.MaxLines(1), s.Ellipsis("…"))
+			regions := func() bool { return !a.previewBusy.Get() && len(a.preview.Get().RegionIDs) > 0 }
+			ui.Show(func() bool { return !regions() && !legend() }, func() {
+				ui.Text("预览开关不影响输出").Style(hintStyle)
+			})
+			ui.Show(regions, func() {
+				ui.Button(func() string {
+					if a.playing.Get() {
+						return "暂停预演"
+					}
+					return "区域播放"
+				}).OnClick(func() {
+					a.playing.Set(!a.playing.Peek())
+					if a.playing.Peek() {
+						a.advancePlayback()
+					}
+				})
+				ui.Button("下一块").Disabled(a.playing).OnClick(a.advancePlayback)
+				ui.Button("看全部").Disabled(func() bool { return a.playEnd.Get() == 0 }).OnClick(a.resetPlayback)
+				ui.Text(func() string {
+					end := a.playEnd.Get()
+					ids := a.preview.Get().RegionIDs
+					if end == 0 || end > len(ids) {
+						return "按输出顺序"
+					}
+					label := "轮廓"
+					if ids[end-1] != 0 {
+						label = fmt.Sprintf("区域 %d", ids[end-1])
+					}
+					return fmt.Sprintf("%s · %d/%d 笔", label, end, len(ids))
+				}).Style(hintStyle, s.MinWidth(0), s.MaxLines(1), s.Ellipsis("…"))
+			})
 		})
 	})
 }

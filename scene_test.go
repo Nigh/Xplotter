@@ -198,6 +198,14 @@ func TestCanvasCompositesAfterIndependentProcessing(t *testing.T) {
 	if r, _, _, _ := raster.At(99, 0).RGBA(); r != 65535 {
 		t.Fatalf("opaque upper layer not inverted: %d", r)
 	}
+	scene.layers[1] = artworkLayer{src: bottom, x: 10, w: 10, h: 10, pre: preprocessOptions{Brightness: 20, ProtectBW: true}}
+	raster, _, err = scene.compose(t.Context(), traceTestOptions(modeAnimeLineHatch), 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raster.At(10, 5) != (color.RGBA{51, 51, 51, 255}) || raster.At(90, 5) != (color.RGBA{A: 255}) {
+		t.Fatal("shared source lost layer protection")
+	}
 }
 
 func TestAdaptiveShapeOutputAndClassification(t *testing.T) {
@@ -401,6 +409,7 @@ func TestCanvasSelectionRectangleAndScan(t *testing.T) {
 	}, 1440, 960)
 	defer tt.Close()
 	defer a.closeLife()
+	a.protectBW.Set(false)
 	a.finishImport(0, "first.png", image.NewGray(image.Rect(0, 0, 8, 8)), nil)
 	a.brightness.Set(30)
 	a.imageScale.Set(12)
@@ -411,14 +420,20 @@ func TestCanvasSelectionRectangleAndScan(t *testing.T) {
 	if err := tt.Click("first.png"); err != nil {
 		t.Fatal(err)
 	}
-	if a.brightness.Peek() != 30 || a.imageScale.Peek() != 12 {
+	if a.protectBW.Peek() || a.brightness.Peek() != 30 || a.imageScale.Peek() != 12 {
 		t.Fatal("first layer settings lost")
 	}
 	if err := tt.Click("second.png"); err != nil {
 		t.Fatal(err)
 	}
-	if a.brightness.Peek() != -20 {
+	if !a.protectBW.Peek() || a.brightness.Peek() != -20 {
 		t.Fatal("second layer settings lost")
+	}
+	a.protectBW.Set(false)
+	a.rotateSteps.Set(1)
+	a.resetPreprocess()
+	if !a.protectBW.Peek() || a.rotateSteps.Peek() != 1 {
+		t.Fatal("reset protection or rotation")
 	}
 	if err := tt.Click("添加矩形"); err != nil {
 		t.Fatal(err)

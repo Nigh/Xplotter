@@ -40,6 +40,7 @@ type appSettings struct {
 	Denoise              float64         `json:"denoise"`
 	Sharpen              float64         `json:"sharpen"`
 	Invert               bool            `json:"invert"`
+	ProtectBW            bool            `json:"protect_bw"`
 	Hatch                bool            `json:"hatch"`
 	CrossHatch           bool            `json:"cross_hatch"`
 	HatchSpacing         float64         `json:"hatch_spacing"`
@@ -67,7 +68,7 @@ func defaultAppSettings() appSettings {
 		Mode: traceModeOptions[0].Label, Contrast: pre.Contrast, Gamma: pre.Gamma,
 		StrokeStyle: strokeStyles[0], RegionAngle: regionAngles[0],
 		ContourPasses: 1,
-		Denoise:       pre.Denoise, Sharpen: pre.Sharpen, RotateSteps: pre.RotateSteps,
+		Denoise:       pre.Denoise, Sharpen: pre.Sharpen, RotateSteps: pre.RotateSteps, ProtectBW: pre.ProtectBW,
 		VectorTolerance: .08, PenWidth: .35, MinStroke: defaultMinStrokeMM,
 		HatchSpacing: .8, HatchMaxSpacing: 3.2, HatchAngle: 45, HatchInsetMultiplier: defaultHatchInsetMultiplier,
 		EdgeThreshold: 80, WhiteThreshold: 242,
@@ -119,7 +120,7 @@ func (a *appState) settingsSnapshot() appSettings {
 		StrokeStyle: a.strokeStyle.Get(), RegionAngle: a.regionAngle.Get(), ProtectText: a.protectText.Get(), ByRegion: a.byRegion.Get(),
 		ContourPasses: int(a.contourPasses.Get()),
 		Brightness:    a.brightness.Get(), Contrast: a.contrast.Get(), Gamma: a.gamma.Get(),
-		Denoise: a.denoise.Get(), Sharpen: a.sharpen.Get(), Invert: a.invert.Get(),
+		Denoise: a.denoise.Get(), Sharpen: a.sharpen.Get(), Invert: a.invert.Get(), ProtectBW: a.protectBW.Get(),
 		Hatch: a.hatch.Get(), CrossHatch: a.crossHatch.Get(),
 		HatchSpacing: a.hatchSpacing.Get(), HatchMaxSpacing: a.hatchMaxSpacing.Get(), HatchAngle: a.hatchAngle.Get(),
 		HatchInsetMultiplier: a.hatchInsetMultiplier.Get(),
@@ -175,6 +176,7 @@ func readAppSettingsFile(path string) (appSettings, error) {
 		return settings, fmt.Errorf("read app settings: %w", err)
 	}
 	settings.HatchMaxSpacing = 0
+	settings.ProtectBW = false // Preserve the tone curve of profiles saved before protection.
 	if err := json.Unmarshal(data, &settings); err != nil {
 		return defaultAppSettings(), fmt.Errorf("decode app settings: %w", err)
 	}
