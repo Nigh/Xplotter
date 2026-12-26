@@ -303,6 +303,86 @@ func TestAdaptiveShapeOutputAndClassification(t *testing.T) {
 	}
 }
 
+func TestContactReadOnlyArtwork(t *testing.T) {
+	a, tt, _, settle := previewEditor(t)
+	a.level.Set(contactTestMap())
+	a.centerContactZ.Set(1.2)
+	a.placementXY.Set(point{138, 133})
+	a.finishImport(0, "ink.png", image.NewGray(image.Rect(0, 0, 32, 32)), nil)
+	a.brightness.Set(40)
+	a.imageX.Set(40)
+	a.imageY.Set(60)
+	a.imageScale.Set(40)
+	a.showTravel.Set(false)
+	a.showContours.Set(false)
+	a.showHatches.Set(false)
+	settle()
+	at := func(q point) ui.Point {
+		bed := a.previewBed(a.canvas.Bounds(), 256)
+		pos := previewPoint(q, bed.x, bed.y, bed.scale, bed.size)
+		return ui.Point{X: pos[0], Y: pos[1]}
+	}
+	pixel := func(q point) color.RGBA {
+		p := at(q)
+		return tt.Image().RGBAAt(int(p.X), int(p.Y))
+	}
+	inside := point{70, 85}
+	processed := pixel(inside)
+	if processed.R == 0 || processed.R > 200 {
+		t.Fatalf("expected processed underlay, got %v", processed)
+	}
+	a.editorTab.Set(1)
+	settle()
+	a.calibrationMode.Set(adjustContact)
+	settle()
+	if got := pixel(inside); got != processed {
+		t.Fatalf("processed underlay changed in paper adjustment: %v vs %v", got, processed)
+	}
+	a.editorTab.Set(0)
+	settle()
+	a.addRectangle()
+	a.imageX.Set(100)
+	a.imageY.Set(50)
+	a.rectWidth.Set(60)
+	a.rectHeight.Set(40)
+	a.showContours.Set(true)
+	a.showHatches.Set(true)
+	a.showUnderlay.Set(false)
+	settle()
+	layer := a.activeLayer()
+	a.editorTab.Set(1)
+	settle()
+	if len(a.preview.Get().Paths) != 0 || a.exportUnavailableReason() == "" || a.outlineBounds.Get() != ([5]point{}) {
+		t.Fatal("read-only artwork became a job")
+	}
+	edge := point{140, 95}
+	if c := pixel(edge); c.R > 170 || c.G > 180 {
+		t.Fatalf("missing rectangle at placed coordinates: %v", c)
+	}
+	for _, q := range []point{inside, {140, 75}, {170, 55}} {
+		tt.Drag(at(q), at(point{210, 180}))
+		settle()
+		if a.activeLayer() != layer || a.selected.Get() != 1 || a.imageDrag.mode != imageDragNone {
+			t.Fatal("probe gesture edited or selected artwork")
+		}
+	}
+	tt.ClickAt(at(point{215, 180}))
+	settle()
+	if a.probePoint() != (point{215, 180}) || pixel(edge).R > 170 || a.activeLayer() != layer {
+		t.Fatal("selecting blank paper moved the artwork")
+	}
+	a.calibrationMode.Set(drawLadder)
+	settle()
+	if pixel(edge).R < 220 {
+		t.Fatal("artwork leaked into raw calibration pattern")
+	}
+	a.editorTab.Set(0)
+	settle()
+	if a.activeLayer() != layer || len(a.preview.Get().Paths) == 0 {
+		t.Fatal("lost artwork on return to editor")
+	}
+}
+
 func TestCanvasSelectionRectangleAndScan(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("APPDATA", dir)

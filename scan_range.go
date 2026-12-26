@@ -90,6 +90,12 @@ func (m *levelMap) peakCorrection() float64 {
 		return 0
 	}
 	bounds, _ := plotBounds(defaultPlotConfig())
+	_, peak := m.heightRange(bounds)
+	return peak - m.height(point{plotHomeX, plotHomeY})
+}
+
+// Each interpolated or extrapolated cell reaches its extrema at its corners.
+func (m *levelMap) heightRange(bounds rect) (float64, float64) {
 	var xs, ys [7]float64
 	xs[0], xs[6] = bounds.minX, bounds.maxX
 	ys[0], ys[6] = bounds.maxY, bounds.minY
@@ -97,14 +103,14 @@ func (m *levelMap) peakCorrection() float64 {
 		xs[i+1] = m.sample(i).x
 		ys[i+1] = m.sample(i * 5).y
 	}
-	center := m.height(point{plotHomeX, plotHomeY})
-	peak := center
+	lo, hi := math.Inf(1), math.Inf(-1)
 	for _, x := range xs {
 		for _, y := range ys {
-			peak = max(peak, m.height(point{x, y}))
+			z := m.height(point{x, y})
+			lo, hi = min(lo, z), max(hi, z)
 		}
 	}
-	return peak - center
+	return lo, hi
 }
 
 func liftAbove(z float64) float64 { return math.Ceil((z+.5)*1000-1e-8) / 1000 }

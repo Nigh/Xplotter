@@ -303,28 +303,64 @@ func (job *plotJob) levelHome() float64 {
 	return job.Level.height(point{plotHomeX, plotHomeY})
 }
 
-// Preflight, output and timing must visit the same points, including the
-// initial pen drop and samples between the original polyline vertices.
-func (job *plotJob) leveledPath(index int, home float64) iter.Seq2[point, float64] {
-	const maxStepMM = 2.0
+type levelMove struct {
+	point
+	z, sweep, radius float64
+	offset           point
+}
+
+// Preflight, output and timing share the same compensated endpoints.
+func (job *plotJob) leveledPath(index int, home float64) iter.Seq[levelMove] {
+	const maxArcMM = 30.0
 	base := job.downZ(index)
 	poly := job.Paths[index]
-	return func(yield func(point, float64) bool) {
-		prev := poly[0]
-		for _, p := range poly {
-			dx, dy := p.x-prev.x, p.y-prev.y
-			steps := int(math.Ceil(math.Hypot(dx, dy) / maxStepMM))
+	var arcs []fittedArc
+	if job.ArcFitting && index < len(job.ArcPaths) {
+		arcs = job.ArcPaths[index]
+	}
+	return func(yield func(levelMove) bool) {
+		height := func(p point) float64 { return base + (job.Level.height(p) - home) }
+		if !yield(levelMove{point: poly[0], z: height(poly[0])}) {
+			return
+		}
+		next := 0
+		for i := 0; i+1 < len(poly); {
+			start := poly[i]
+			if next < len(arcs) && arcs[next].start == i {
+				arc := arcs[next]
+				next++
+				steps := int(math.Ceil(arc.radius * math.Abs(arc.sweep) / maxArcMM))
+				sweep := arc.sweep / float64(steps)
+				angle := math.Atan2(start.y-arc.center.y, start.x-arc.center.x)
+				for k := 1; k <= steps; k++ {
+					p := poly[arc.end]
+					if k < steps {
+						s, c := math.Sincos(angle + float64(k)*sweep)
+						p = point{arc.center.x + arc.radius*c, arc.center.y + arc.radius*s}
+					}
+					offset := point{arc.center.x - start.x, arc.center.y - start.y}
+					if !yield(levelMove{p, height(p), sweep, arc.radius, offset}) {
+						return
+					}
+					start = p
+				}
+				i = arc.end
+				continue
+			}
+			i++
+			end := poly[i]
+			dx, dy := end.x-start.x, end.y-start.y
+			steps := int(math.Ceil(math.Hypot(dx, dy) / 2))
 			for k := 1; k < steps; k++ {
 				t := float64(k) / float64(steps)
-				q := point{prev.x + t*dx, prev.y + t*dy}
-				if !yield(q, base+(job.Level.height(q)-home)) {
+				p := point{start.x + t*dx, start.y + t*dy}
+				if !yield(levelMove{point: p, z: height(p)}) {
 					return
 				}
 			}
-			if !yield(p, base+(job.Level.height(p)-home)) {
+			if !yield(levelMove{point: end, z: height(end)}) {
 				return
 			}
-			prev = p
 		}
 	}
 }
@@ -353,7 +389,8 @@ func validateJob(job plotJob) error {
 			}
 		}
 		if job.Level != nil {
-			for p, z := range job.leveledPath(i, home) {
+			for p := range job.leveledPath(i, home) {
+				z := p.z
 				if !validPenHeights(z, job.Config.PenUpZ, job.Config.BedSize) || z > plotHomeZ {
 					return fmt.Errorf("调平后 X%.3f Y%.3f 处落笔 Z%.3f 超出安全范围（0 至 90 mm，且低于抬笔 Z 至少 0.5 mm）", p.x, p.y, z)
 				}
@@ -374,7 +411,7 @@ const (
 )
 
 func arcPathsForJob(job plotJob) ([][]fittedArc, error) {
-	if !job.ArcFitting || job.Level != nil {
+	if !job.ArcFitting {
 		return nil, nil
 	}
 	if len(job.ArcPaths) == len(job.Paths) {
@@ -576,6 +613,11 @@ func angleOnArc(angle, startAngle, sweep float64) bool {
 }
 
 func writeGCode(w io.Writer, job plotJob, standalone bool) error {
+	arcs, err := arcPathsForJob(job)
+	if err != nil {
+		return err
+	}
+	job.ArcPaths = arcs
 	if err := validateJob(job); err != nil {
 		return err
 	}
@@ -595,10 +637,6 @@ func writeGCode(w io.Writer, job plotJob, standalone bool) error {
 			return err
 		}
 	}
-	arcPaths, err := arcPathsForJob(job)
-	if err != nil {
-		return err
-	}
 	home := job.levelHome()
 	for i, poly := range job.Paths {
 		travelZ := c.PenUpZ
@@ -609,11 +647,7 @@ func writeGCode(w io.Writer, job plotJob, standalone bool) error {
 		if _, err := fmt.Fprintf(w, "G0 Z%.3f F%.0f\nG0 X%.3f Y%.3f F%.0f\n", travelZ, c.ZFeed, first.x, first.y, c.TravelFeed); err != nil {
 			return err
 		}
-		var arcs []fittedArc
-		if arcPaths != nil {
-			arcs = arcPaths[i]
-		}
-		if err := job.writeStroke(w, i, home, arcs); err != nil {
+		if err := job.writeStroke(w, i, home); err != nil {
 			return err
 		}
 		if _, err := fmt.Fprintf(w, "G0 Z%.3f F%.0f\n", c.PenUpZ, c.ZFeed); err != nil {
@@ -627,15 +661,22 @@ func writeGCode(w io.Writer, job plotJob, standalone bool) error {
 	return nil
 }
 
-func (job *plotJob) writeStroke(w io.Writer, index int, home float64, arcs []fittedArc) error {
+func (job *plotJob) writeStroke(w io.Writer, index int, home float64) error {
 	c := &job.Config
 	if job.Level != nil {
 		first := true
-		for p, z := range job.leveledPath(index, home) {
+		for p := range job.leveledPath(index, home) {
+			z := p.z
 			var err error
 			if first {
 				_, err = fmt.Fprintf(w, "G1 Z%.3f F%.0f\n", z, c.ZFeed)
 				first = false
+			} else if p.sweep != 0 {
+				cmd := "G3"
+				if p.sweep < 0 {
+					cmd = "G2"
+				}
+				_, err = fmt.Fprintf(w, "%s X%.3f Y%.3f Z%.3f I%.3f J%.3f F%.0f\n", cmd, p.x, p.y, z, p.offset.x, p.offset.y, c.DrawFeed)
 			} else {
 				_, err = fmt.Fprintf(w, "G1 X%.3f Y%.3f Z%.3f F%.0f\n", p.x, p.y, z, c.DrawFeed)
 			}
@@ -649,6 +690,10 @@ func (job *plotJob) writeStroke(w io.Writer, index int, home float64, arcs []fit
 		return err
 	}
 	poly := job.Paths[index]
+	var arcs []fittedArc
+	if job.ArcPaths != nil {
+		arcs = job.ArcPaths[index]
+	}
 	for i := 0; i+1 < len(poly); {
 		if len(arcs) > 0 && arcs[0].start == i {
 			arc := arcs[0]
@@ -880,6 +925,7 @@ func estimateSeconds(job plotJob) int {
 	if err != nil {
 		return 0
 	}
+	job.ArcPaths = arcPaths
 	// Only the initial approach uses the higher of current and pen-up Z.
 	seconds := math.Abs(job.Config.CurrentZ-job.Config.PenUpZ) / job.Config.ZFeed * 60
 	previous := point{job.Config.CurrentX, job.Config.CurrentY}
@@ -892,15 +938,19 @@ func estimateSeconds(job plotJob) int {
 			first := true
 			var prev point
 			var prevZ float64
-			for p, z := range job.leveledPath(pathIndex, home) {
+			for p := range job.leveledPath(pathIndex, home) {
+				z := p.z
 				if first {
 					seconds += (job.Config.PenUpZ - z) / job.Config.ZFeed * 60
 					first = false
 				} else {
-					dx, dy, dz := p.x-prev.x, p.y-prev.y, z-prevZ
-					seconds += math.Sqrt(dx*dx+dy*dy+dz*dz) / job.Config.DrawFeed * 60
+					length := p.radius * math.Abs(p.sweep)
+					if p.sweep == 0 {
+						length = math.Hypot(p.x-prev.x, p.y-prev.y)
+					}
+					seconds += math.Hypot(length, z-prevZ) / job.Config.DrawFeed * 60
 				}
-				prev, prevZ = p, z
+				prev, prevZ = p.point, z
 			}
 			seconds += (job.Config.PenUpZ - prevZ) / job.Config.ZFeed * 60
 		} else {

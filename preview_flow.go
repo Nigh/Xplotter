@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"image"
+	"image/color"
 	"math"
 	"path/filepath"
 	"slices"
@@ -17,6 +18,8 @@ import (
 type previewFlow struct {
 	thumbnails    map[image.Image]*previewThumbnail
 	showLengths   *ui.Signal[bool]
+	showSurface   *ui.Signal[bool]
+	surface       *ui.Memo[surfacePreview]
 	lengths       *ui.Memo[*lengthGroups]
 	importVersion uint64
 	playing       *ui.Signal[bool]
@@ -25,14 +28,69 @@ type previewFlow struct {
 
 func (a *appState) initPreviewFlow() {
 	a.showLengths = ui.NewSignal(false)
+	a.showSurface = ui.NewSignal(false)
+	a.surface = ui.NewMemo(func() surfacePreview {
+		if !a.showSurface.Get() || a.finalPreview.Get() || !a.levelActive() {
+			return surfacePreview{}
+		}
+		return makeSurfacePreview(a.level.Get())
+	})
+	ui.Watch(a.surface.Get, func(_, _ surfacePreview) {
+		if a.canvas.Valid() {
+			a.canvas.Repaint()
+		}
+	})
 	a.playing = ui.NewSignal(false)
 	a.playEnd = ui.NewSignal(0)
 	a.lengths = ui.NewMemo(func() *lengthGroups {
 		if !a.showLengths.Get() || a.finalPreview.Get() || a.previewBusy.Get() || a.preprocessHeld.Get() {
 			return nil
 		}
-		return groupLengths(a.preview.Get(), a.playEnd.Get(), a.showContours.Get(), a.showHatches.Get(), a.arcFitting.Get())
+		return groupLengths(a.displayPreview(), a.playEnd.Get(), a.showContours.Get(), a.showHatches.Get(), a.arcFitting.Get())
 	})
+}
+
+func (a *appState) displayPreview() plotPreview {
+	if a.adjustingContact() {
+		return a.editGeometry
+	}
+	return a.preview.Get()
+}
+
+type surfacePreview struct {
+	bitmap *ui.Bitmap
+	legend string
+}
+
+func makeSurfacePreview(m levelMap) surfacePreview {
+	b, _ := plotBounds(defaultPlotConfig())
+	first, last := point{b.minX, b.maxY}, point{b.maxX, b.minY}
+	lo, hi := m.heightRange(b)
+	base := m.contact(first) - m.height(first)
+	const size = 512
+	img := image.NewNRGBA(image.Rect(0, 0, size, size))
+	legend := fmt.Sprintf("纸面接触 Z %.3f mm · 绘制区等高", base+lo)
+	if hi > lo {
+		legend = fmt.Sprintf("纸面接触 Z（含外推）· 蓝低 %.3f 至红高 %.3f mm · 等高距 %.4f mm", base+lo, base+hi, (hi-lo)/8)
+	}
+	var above [size]int
+	for y := range size {
+		left := -1
+		for x := range size {
+			band := 4
+			if hi > lo {
+				z := m.height(point{first.x + float64(x)*(last.x-first.x)/(size-1), first.y + float64(y)*(last.y-first.y)/(size-1)})
+				band = min(7, max(0, int((z-lo)*8/(hi-lo))))
+			}
+			c := color.NRGBA{uint8(30 + 30*band), uint8(85 + 30*min(band, 7-band)), uint8(240 - 30*band), 130}
+			if x > 0 && left != band || y > 0 && above[x] != band {
+				c = color.NRGBA{24, 45, 65, 210}
+			}
+			img.SetNRGBA(x, y, c)
+			left, above[x] = band, band
+		}
+	}
+	return surfacePreview{ui.NewBitmap(img), legend}
 }
 
 type previewThumbnail struct {
@@ -153,6 +211,9 @@ func (a *appState) drawPreviewBitmaps(p *ui.Painter, bed previewBedLayout, offse
 		return false
 	}
 	parts := a.outputParts
+	if a.adjustingContact() {
+		parts = a.editingParts
+	}
 	var bmp *ui.Bitmap
 	if parts == nil && a.traceResult != nil {
 		result := a.traceResult.Peek()
@@ -328,6 +389,9 @@ func previewControls(a *appState) {
 			return msg
 		}
 		if a.scanning.Get() {
+			if a.calibrationMode.Get() == adjustContact {
+				return adjustContactTitle
+			}
 			if a.calibrationMode.Get() == verifyPressure {
 				return fmt.Sprintf("验证笔压 · %.0f 档 · 已调平", a.pressureCount.Get())
 			}

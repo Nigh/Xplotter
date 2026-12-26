@@ -11,32 +11,46 @@ import (
 )
 
 type levelState struct {
-	contactZ, contactOffset    *ui.Signal[float64]
-	contacts                   *ui.Signal[contactSeries]
-	zResolution                *ui.Signal[float64]
-	calibrationZ               *ui.Signal[float64]
-	sampleIndex                *ui.Signal[int]
-	depths, appliedDepths      *ui.Signal[depthSelection]
-	entries                    *ui.Memo[levelEntries]
-	level, levelBox, lastLevel *ui.Signal[levelMap]
-	levelCounts                [25]*ui.Signal[string]
-	levelDrag                  struct {
+	contactRevision                uint64
+	probeX, probeY, probeStep      *ui.Signal[float64]
+	centerContactZ, contactDraft   *ui.Signal[float64]
+	estimatedContact, relativeOnly *ui.Signal[bool]
+	calibrationLoadError           *ui.Signal[string]
+	contactZ, contactOffset        *ui.Signal[float64]
+	contacts                       *ui.Signal[contactSeries]
+	zResolution                    *ui.Signal[float64]
+	calibrationZ                   *ui.Signal[float64]
+	sampleIndex                    *ui.Signal[int]
+	depths, appliedDepths          *ui.Signal[depthSelection]
+	entries                        *ui.Memo[levelEntries]
+	level, levelBox, lastLevel     *ui.Signal[levelMap]
+	levelCounts                    [25]*ui.Signal[string]
+	levelDrag                      struct {
 		start ui.Point
 		box   levelMap
 		x, y  int // -1: lower edge, +1: upper edge, 0: move
 	}
 }
 
-func (a *appState) initLevel(settings appSettings) {
-	m := settings.Level
+func (a *appState) initLevel(settings appSettings, saved savedCalibration) {
+	m := saved.Level
+	base := -1.0
+	if saved.CenterContactZ != nil {
+		base = *saved.CenterContactZ
+	}
+	a.centerContactZ = ui.NewSignal(base)
+	a.contactDraft = ui.NewSignal(base)
+	a.estimatedContact = ui.NewSignal(saved.Estimated)
+	a.relativeOnly = ui.NewSignal(saved.RelativeOnly)
+	a.calibrationLoadError = ui.NewSignal("")
 	a.contactZ = ui.NewSignal(-1.0)
 	a.contacts = ui.NewSignal(contactSeries{})
 	a.contactOffset = ui.NewSignal(settings.ScanOffset)
 	a.zResolution = ui.NewSignal(settings.ZResolution)
 	a.calibrationZ = ui.NewSignal(settings.PenDownZ)
 	a.sampleIndex = ui.NewSignal(12)
-	a.depths = ui.NewSignal(settings.Depths)
-	a.appliedDepths = ui.NewSignal(settings.Depths)
+	a.depths = ui.NewSignal(saved.Depths)
+	a.appliedDepths = ui.NewSignal(saved.Depths)
 	if m.W != 0 {
 		a.calibrationZ.Set(m.BaseZ)
 		a.calibrationMode.Set(readLadder)
@@ -49,8 +63,19 @@ func (a *appState) initLevel(settings appSettings) {
 	}
 	box = levelMap{X: box.X, Y: box.Y, W: box.W, H: box.H}
 	a.level = ui.NewSignal(m)
+	a.probeX, a.probeY = ui.NewSignal(plotHomeX), ui.NewSignal(plotHomeY)
+	a.probeStep = ui.NewSignal(.025)
+	ui.Watch(a.level.Get, func(_, _ levelMap) { a.invalidateContact() })
+	ui.Watch(a.homed.Get, func(_, _ bool) { a.invalidateContact() })
+	ui.Watch(a.connected.Get, func(_, _ bool) { a.invalidateContact() })
+	ui.Watch(a.probePoint, func(_, _ point) {
+		a.invalidateContact()
+		if a.canvas.Valid() {
+			a.canvas.Repaint()
+		}
+	})
 	a.levelBox = ui.NewSignal(box)
-	reset := func() { a.contactZ.Set(-1); a.contacts.Set(contactSeries{}) }
+	reset := func() { a.invalidateContact(); a.contacts.Set(contactSeries{}) }
 	ui.Watch(a.levelBox.Get, func(_, _ levelMap) { reset() })
 	ui.Watch(a.surfaceReady.Get, func(_, _ bool) { reset() })
 	ui.Watch(a.contacts.Get, func(_, _ contactSeries) {
@@ -96,16 +121,41 @@ func (a *appState) calibrationLocked() bool {
 
 func levelControls(a *appState) {
 	locked := a.calibrationLocked
+	pending := ui.NewSignal("")
+	cancel := func() { pending.Set("") }
+	ui.Watch(a.calibrationMode.Get, func(_, _ int) { cancel() })
+	confirm := func(label string, disabled func() bool, action func()) {
+		ui.Show(func() bool { return pending.Get() == label }, func() {
+			ui.Row().Style(s.Gap(6)).Children(func() {
+				ui.PrimaryButton(label).Disabled(disabled).OnClick(func() {
+					if !disabled() {
+						action()
+						cancel()
+					}
+				})
+				ui.Button("取消").OnClick(cancel)
+			})
+		})
+	}
 	ui.Row().Style(s.Gap(6)).Children(func() {
 		ui.Button("绘制图样").Disabled(func() bool { return locked() || a.calibrationMode.Get() == drawLadder }).OnClick(func() { a.calibrationMode.Set(drawLadder) })
 		ui.Button("录入与选档").Disabled(func() bool { return locked() || a.lastLevel.Get().W == 0 || a.calibrationMode.Get() == readLadder }).OnClick(func() { a.calibrationMode.Set(readLadder) })
-		ui.Button("验证笔压").Disabled(func() bool { return locked() || !a.levelActive() || a.calibrationMode.Get() == verifyPressure }).OnClick(func() { a.calibrationMode.Set(verifyPressure) })
+		ui.Button("验证笔压").Disabled(func() bool {
+			return locked() || !a.levelActive() || a.centerContactZ.Get() < 0 || a.calibrationMode.Get() == verifyPressure
+		}).OnClick(func() { a.calibrationMode.Set(verifyPressure) })
+	})
+	ui.Button("换纸调高").Disabled(func() bool {
+		return locked() || !a.level.Get().valid() || a.calibrationMode.Get() == adjustContact
+	}).OnClick(func() { a.calibrationMode.Set(adjustContact) })
+	ui.Show(func() bool { return a.calibrationMode.Get() == adjustContact }, func() {
+		contactBaseControls(a)
 	})
 	ui.Show(func() bool { return a.calibrationMode.Get() == drawLadder }, func() {
-		ui.Text("1 · 绘制 5 × 5 校准图样").Style(s.FontWeight(s.Semibold))
+		ui.Text("1 · 设置 5 × 5 校准区域").Style(s.FontWeight(s.Semibold))
 		ui.Text("拖动选框移动，拖动四角缩放。调整选框会重置试画记录。").Style(hintStyle)
 		levelFrameFields(a)
 		contactControls(a)
+		ui.Text("扫描范围与绘制").Style(s.FontWeight(s.Semibold))
 		labeledNumber("上下偏移 mm", a.contactOffset, 0, 1, .005, "在五点最低和最高 Z 两端各扩展此距离", locked)
 		labeledNumber("Z 分辨率 mm", a.zResolution, .005, .1, .005, "按设备实际可重复的最小 Z 步距设置，不是 G-code 小数位数", locked)
 		ui.Show(func() bool { return a.contacts.Get().Count == 0 }, func() {
@@ -117,12 +167,29 @@ func levelControls(a *appState) {
 		ui.Text("2 · 录入连续出墨线数").Style(s.FontWeight(s.Semibold))
 		ui.Text(func() string {
 			m := a.lastLevel.Get()
-			return fmt.Sprintf("左下角 (%.2f, %.2f) · %.2f × %.2f mm\n最低 Z %.3f mm", m.X, m.Y, m.W, m.H, m.BaseZ)
+			frame := fmt.Sprintf("左下角 (%.2f, %.2f) · %.2f × %.2f mm", m.X, m.Y, m.W, m.H)
+			if a.relativeOnly.Get() && m == a.level.Get() {
+				return frame + "\n旧底图仅记录相对高差"
+			}
+			return frame + fmt.Sprintf("\n最低 Z %.3f mm", m.BaseZ)
 		}).Style(hintStyle)
 		calibrationGrid(a)
 		ui.Text("3 · 在右侧选择 1–4 档笔压").Style(s.FontWeight(s.Semibold))
 		ui.Text(a.calibrationHint).Style(hintStyle)
-		ui.PrimaryButton("应用调平与笔压").Disabled(func() bool { return locked() || a.calibrationProblem() != "" || a.calibrationApplied() }).OnClick(a.applyCalibration)
+		cannotApply := func() bool { return locked() || a.calibrationProblem() != "" || a.calibrationApplied() }
+		const replace = "确认替换原底图"
+		ui.PrimaryButton("应用调平与笔压").Disabled(cannotApply).OnClick(func() {
+			if cannotApply() {
+				return
+			}
+			if a.calibrationLoadError.Get() != "" || a.levelActive() && a.level.Get() != a.entries.Get().data {
+				pending.Set(replace)
+				return
+			}
+			cancel()
+			a.applyCalibration()
+		})
+		confirm(replace, cannotApply, a.applyCalibration)
 	})
 	ui.Show(func() bool { return a.calibrationMode.Get() == verifyPressure }, func() {
 		ui.Text("验证已应用的笔压").Style(s.FontWeight(s.Semibold))
@@ -133,7 +200,7 @@ func levelControls(a *appState) {
 		}, "验证框左边缘", locked)
 		labeledSlider("Y", a.scanY, 0, 1, .001, func(v float64) string { return fmt.Sprintf("%.2f mm", scanFrame(b, 1, 0, v).minY) }, "验证框下边缘", locked)
 	})
-	ui.Show(a.levelActive, func() {
+	ui.Show(func() bool { return a.appliedDepths.Get().Count > 0 }, func() {
 		ui.Text(func() string {
 			d := a.appliedDepths.Get()
 			var depths []string
@@ -143,7 +210,78 @@ func levelControls(a *appState) {
 			return "已应用深度 mm · " + strings.Join(depths, " / ")
 		}).Style(hintStyle)
 	})
-	ui.Button("清除校准数据").Disabled(func() bool { return locked() || a.lastLevel.Get().W == 0 }).OnClick(a.clearCalibration)
+	const clearLabel = "确认清除底图和笔压"
+	cannotClear := func() bool {
+		return locked() || a.lastLevel.Get().W == 0 && !a.levelActive() && a.calibrationLoadError.Get() == ""
+	}
+	ui.Show(func() bool { return pending.Get() == clearLabel }, func() {
+		ui.Text("将永久清除调平底图和笔压档位。仅更换纸张无需清除。").Role(ui.RoleAlert).Style(hintStyle, s.TextColor(s.Palette.Danger))
+	}, func() {
+		ui.Button("清除校准数据").Disabled(cannotClear).OnClick(func() { pending.Set(clearLabel) })
+	})
+	confirm(clearLabel, cannotClear, a.clearCalibration)
+}
+
+func contactBaseControls(a *appState) {
+	locked := a.calibrationLocked
+	ui.Text(fmt.Sprintf("单点试画 · %d × %d mm 正方形", probeSideMM, probeSideMM)).Style(s.FontWeight(s.Semibold))
+	estimatedContactWarning(a)
+	ui.Text(func() string {
+		if a.centerContactZ.Get() < 0 {
+			return missingContact
+		}
+		return fmt.Sprintf("已应用中心接触 Z %.3f mm · 最重档 Z %.3f mm", a.centerContactZ.Get(), a.penDownZ.Get())
+	}).Style(hintStyle)
+
+	ui.Text("图像只读。点击画布空白处或输入坐标选起点，设备不会移动。").Style(hintStyle)
+	b, _ := plotBounds(defaultPlotConfig())
+	labeledNumber("试画起点 X mm", a.probeX, b.minX, b.maxX, .001, "橙点为起笔和收笔位置", locked)
+	labeledNumber("试画起点 Y mm", a.probeY, b.minY, b.maxY, .001, "靠近边缘时正方形向内展开", locked)
+	ui.Text(func() string {
+		box, err := a.probeBox()
+		if err != nil {
+			return err.Error()
+		}
+		m := a.level.Get()
+		first, last := m.sample(0), m.sample(24)
+		for _, p := range box {
+			if !pointInRect(rect{first.x, last.y, last.x, first.y}, p) {
+				return "试画框超出采样区，部分高度使用外推值"
+			}
+		}
+		return "四边按原标定底图补偿高度"
+	}).Style(hintStyle)
+	probeControls(a)
+
+	ui.Text("手动设置中心接触高度").Style(s.FontWeight(s.Semibold))
+	// NumberInput rounds its initial value. Keep the full estimate until edited.
+	entry := ui.NewSignal(commandZ(a.contactDraft.Peek()))
+	labeledNumber("中心接触 Z mm", entry, 0, plotHomeZ, .001, "输入设备中心刚好触纸的 Z，不是最重档高度或偏移量", locked)
+	ui.Watch(entry.Get, func(z, _ float64) {
+		if z != commandZ(a.contactDraft.Peek()) {
+			a.contactDraft.Set(z)
+		}
+	})
+	ui.Watch(a.contactDraft.Get, func(z, _ float64) { entry.Set(commandZ(z)) })
+	problem := func() string {
+		if a.contactDraft.Get() < 0 {
+			return "尚未确定，请输入中心接触 Z 或进行单点试画"
+		}
+		_, err := a.contactDepths().adjustedHeights(a.level.Get(), a.contactDraft.Get())
+		if err != nil {
+			return err.Error()
+		}
+		return ""
+	}
+	ui.Text(func() string {
+		if msg := problem(); msg != "" {
+			return msg
+		}
+		return fmt.Sprintf("应用后最重档 Z %.3f mm · 不移动设备", a.contactDraft.Get()-float64(a.contactDepths().Ticks[0])*depthTick)
+	}).Style(hintStyle)
+	ui.PrimaryButton("应用中心接触 Z").Disabled(func() bool { return locked() || problem() != "" }).OnClick(func() {
+		a.applyContactBase(a.contactDraft.Peek())
+	})
 }
 
 func levelFrameFields(a *appState) {

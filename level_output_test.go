@@ -84,35 +84,48 @@ func TestLevelOutputRejectsUnsafeJobsBeforeWriting(t *testing.T) {
 	}
 }
 
-func TestLevelOutputUsesOriginalArcVertices(t *testing.T) {
+func TestLevelOutputSplitsArcsByLength(t *testing.T) {
 	cfg := defaultPlotConfig()
-	cfg.PenDownZ = 1
-	poly := make([]point, 25)
-	for i := range poly {
-		a := float64(i) * math.Pi / 48
-		poly[i] = point{128 + 6*math.Cos(a), 128 + 6*math.Sin(a)}
-	}
-	job := plotJob{Config: cfg, Paths: [][]point{poly}, ArcFitting: true}
-	arcs, err := arcPathsForJob(job)
-	if err != nil || len(arcs[0]) == 0 {
-		t.Fatalf("expected fitted arc: %v, %v", arcs, err)
-	}
-	job.ArcPaths, job.Level = arcs, outputTestLevel()
-	var out strings.Builder
-	if err := writeGCode(&out, job, false); err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(out.String(), "G2 ") || strings.Contains(out.String(), "G3 ") {
-		t.Fatalf("compensated stroke used fitted arc: %s", out.String())
-	}
-	for _, p := range poly[1:] {
-		want := fmt.Sprintf("G1 X%.3f Y%.3f Z", p.x, p.y)
-		if !strings.Contains(out.String(), want) {
-			t.Fatalf("missing original vertex %q", want)
+	cfg.PenDownZ, cfg.DrawFeed = 1, 60
+	for _, tc := range []struct {
+		sweep  float64
+		cmd    string
+		pieces int
+	}{{.5, "G3", 1}, {-1.5, "G2", 1}, {1.51, "G3", 2}, {-3.1, "G2", 3}} {
+		at := func(angle float64) point {
+			return point{128 + 20*math.Cos(angle), 128 + 20*math.Sin(angle)}
 		}
-	}
-	if estimateSeconds(job) != estimateSeconds(plotJob{Config: cfg, Paths: job.Paths, Level: job.Level}) {
-		t.Fatal("arc fitting changed compensated duration")
+		poly := make([]point, 65)
+		for i := range poly {
+			poly[i] = at(tc.sweep * float64(i) / 64)
+		}
+		job := plotJob{Config: cfg, Paths: [][]point{poly}, ArcFitting: true, Level: outputTestLevel()}
+		if tc.sweep == -1.5 {
+			// Exactly 30 mm, independent of circle-fit roundoff.
+			job.ArcPaths = [][]fittedArc{{{end: 64, center: point{128, 128}, radius: 20, sweep: tc.sweep}}}
+		}
+		var out strings.Builder
+		if err := writeGCode(&out, job, false); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Count(out.String(), tc.cmd+" X") != tc.pieces {
+			t.Fatalf("sweep %v: %s", tc.sweep, out.String())
+		}
+		for k := 1; k <= tc.pieces; k++ {
+			p := at(tc.sweep * float64(k) / float64(tc.pieces))
+			want := fmt.Sprintf("%s X%.3f Y%.3f Z%.3f I", tc.cmd, p.x, p.y, 1+(job.Level.height(p)-job.levelHome()))
+			if !strings.Contains(out.String(), want) {
+				t.Fatalf("missing %q in %s", want, out.String())
+			}
+		}
+		if _, err := gcodePackets(out.String(), 800, point{128, 128}, cfg.CurrentZ, directPacketSeconds); err != nil {
+			t.Fatal(err)
+		}
+		job.ArcFitting = false
+		out.Reset()
+		if err := writeGCode(&out, job, false); err != nil || strings.Count(out.String(), "G1 X") != 64 {
+			t.Fatalf("disabled fitting lost original vertices: %v, %s", err, out.String())
+		}
 	}
 }
 

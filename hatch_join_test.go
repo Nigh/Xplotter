@@ -39,18 +39,13 @@ func TestHatchZConnection(t *testing.T) {
 				paths = hatchPaths(ctx, r, opt, nil)
 			}
 			ink := filterShortPaths(paths, opt.MinStrokeMM)
-			if rows == 2 {
-				if len(ink) != 0 {
-					t.Fatalf("joined two rows: %v", ink)
-				}
-				continue
-			}
-			legs := rows - (rows+1)%2
+			legs := max(3, rows-(rows+1)%2)
 			if len(ink) != 1 || len(ink[0]) != legs+1 {
 				t.Fatalf("rows=%d regional=%v got %v", rows, regional, ink)
 			}
 			for i, p := range ink[0] {
-				want := point{.1 + float64(i%2), opt.HeightMM - .6*float64(i/2)}
+				gap := min(.6, float64(rows-1)*.3)
+				want := point{.1 + float64(i%2), opt.HeightMM - gap*float64(i/2)}
 				if !samePoint(p, want) {
 					t.Fatalf("turn %d: %v want %v", i, p, want)
 				}
@@ -83,39 +78,70 @@ func TestHatchZConnection(t *testing.T) {
 	}
 }
 
+func TestHatchZStaggeredRows(t *testing.T) {
+	r, opt := shortHatchFixture(5)
+	// Each row shifts right by 0.1 mm. The usual diagonal spans only
+	// about 0.3 mm along the scan, but the reverse spans about 0.7 mm.
+	for y := 1; y < r.h-1; y++ {
+		left := 10 * ((y + 14) / 30)
+		for x := 1; x < r.w-1; x++ {
+			if x <= left || x > left+70 {
+				r.lum[y*r.w+x] = 255
+			}
+		}
+	}
+	ink := filterShortPaths(hatchPaths(t.Context(), r, opt, nil), opt.MinStrokeMM)
+	if len(ink) != 1 || len(ink[0]) != 6 || ink[0][0].x <= ink[0][1].x {
+		t.Fatalf("missing reversed Z chain: %v", ink)
+	}
+	for i := 1; i < 5; i += 2 {
+		a, b := ink[0][i], ink[0][i+1]
+		if b.x-a.x+1e-9 < a.y-b.y {
+			t.Fatalf("connector exceeds 45 degrees: %v", ink)
+		}
+	}
+}
+
+func TestHatchZMeanAndSpacing(t *testing.T) {
+	r, opt := shortHatchFixture(2)
+	opt.HatchSpacingMM, opt.HeightMM, opt.WidthMM, opt.MinStrokeMM = .6, .7, .7, 1.6
+	opt.Pressure = pressureTones{Count: 2, Gray: [4]int{0, 48}}
+	for i := range r.lum {
+		if i/r.w < r.h/2 {
+			r.lum[i] = 20
+			r.pix[i] = tracePixel{70, 0, 0}
+		}
+	}
+	paths, _, levels, err := regionHatches(t.Context(), r, &opt, nil, nil)
+	if err != nil || len(paths) != 1 || len(paths[0]) != 4 || len(levels) != 1 || levels[0] != opt.Pressure.level(26) {
+		t.Fatalf("similar means across pressure and color: %v %v %v", paths, levels, err)
+	}
+	if !samePoint(paths[0][0], point{.1, .65}) || !samePoint(paths[0][3], point{.6, .15}) {
+		t.Fatalf("expected centered 0.5 mm gap: %v", paths)
+	}
+}
+
 func TestHatchZBlocked(t *testing.T) {
 	ctx := context.Background()
-	for _, obstacle := range []string{"white", "color", "protected", "pressure", "island", "split", "sparse", "inset", "cross"} {
+	for _, obstacle := range []string{"white", "protected", "island", "inset", "cross"} {
 		t.Run(obstacle, func(t *testing.T) {
 			r, opt := shortHatchFixture(3)
 			var excluded []bool
-			// The connector passes through the corner (.85, .15). This cell
-			// only touches that corner, well away from all three scan lines.
-			corner := 16*r.w + 86
 			switch obstacle {
-			case "white":
-				r.lum[corner] = 255
-			case "color":
-				r.pix[corner] = tracePixel{100, 0, 0}
-			case "protected":
-				excluded = make([]bool, len(r.lum))
-				excluded[corner] = true
-			case "pressure":
-				opt.Pressure = pressureTones{Count: 2, Gray: [4]int{0, 48}}
-				r.lum[corner] = 20 // Same island, different pressure.
-			case "island":
-				for i := 20 * r.w; i < 40*r.w; i++ {
-					r.lum[i] = 60
+			case "white", "protected", "island":
+				if obstacle == "protected" {
+					excluded = make([]bool, len(r.lum))
 				}
-			case "split":
-				opt.Pressure = pressureTones{Count: 2, Gray: [4]int{0, 48}}
-				for y := 1; y < r.h-1; y++ {
-					for x := 1; x <= 8; x++ {
-						r.lum[y*r.w+x] = 20 // Transition before the inset.
+				for i := 20 * r.w; i < 40*r.w; i++ {
+					switch obstacle {
+					case "white":
+						r.lum[i] = 255
+					case "protected":
+						excluded[i] = true
+					case "island":
+						r.lum[i] = 60
 					}
 				}
-			case "sparse":
-				opt.HeightMM, opt.HatchSpacingMM = 1.3, .6
 			case "inset":
 				opt.WidthMM = .19
 			case "cross":
@@ -150,8 +176,8 @@ func TestHatchZRetryAndMissingRows(t *testing.T) {
 		t.Fatalf("failed first triple did not retry from row 1: %v", ink)
 	}
 	clear(mask)
-	if ink := filterShortPaths(scan(1), opt.MinStrokeMM); len(ink) != 0 {
-		t.Fatalf("bridged missing row: %v", ink)
+	if ink := filterShortPaths(scan(1), opt.MinStrokeMM); len(ink) != 1 || !samePoint(ink[0][0], point{.1, .4}) {
+		t.Fatalf("expected only the adjacent pair after missing row: %v", ink)
 	}
 	opt.MinStrokeMM = 0
 	if paths := scan(-1); len(paths) != 4 {

@@ -107,6 +107,22 @@ func TestPreprocessDragShowsOnlyLiveUnderlayAndRestoresLayers(t *testing.T) {
 	if a.previewBusy.Peek() || pixel() != original || len(a.preview.Peek().Paths) != 0 {
 		t.Fatal("empty trace should display original without stale classification or output paths")
 	}
+
+	a.layers = []artworkLayer{{src: src, x: 78, y: 78, w: 100, h: 100}}
+	a.selected.Set(0)
+	a.border.Set(imageBorder{enabled: true, linked: true, left: 2, right: 2, top: 2, bottom: 2})
+	a.brightness.Set(.25)
+	a.layersChanged()
+	settle(nil)
+	tt.PressButton(center, 0, 1)
+	for _, fraction := range []float32{.15, .2, .25} {
+		to.X = center.X + slider.Bounds.W*fraction
+		tt.MoveTo(to)
+		if got := pixel(); got.R < 20 {
+			t.Fatalf("bordered preview flashed back to black original: %v", got)
+		}
+	}
+	tt.ReleaseButton(to, 0)
 }
 
 func TestPreviewFallbackColorRotationAndAlpha(t *testing.T) {

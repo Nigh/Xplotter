@@ -314,7 +314,7 @@ func (h *hatchRegions) store(id int32, line []point, level uint8) {
 }
 
 // Adjacent pressure bands share one endpoint; only the entire line is inset.
-func (h *hatchRegions) add(id int32, lo, hi float64, at func(float64) point, changes []pressureBreak, level uint8) {
+func collectPressureBands(id int32, lo, hi float64, at func(float64) point, changes []pressureBreak, level uint8, collect func(int32, []point, uint8)) {
 	start := at(lo)
 	for _, change := range changes {
 		if change.distance >= hi {
@@ -323,9 +323,9 @@ func (h *hatchRegions) add(id int32, lo, hi float64, at func(float64) point, cha
 		}
 		if change.distance > lo {
 			end := at(change.distance)
-			h.store(id, []point{start, end}, change.level)
+			collect(id, []point{start, end}, change.level)
 			start = end
 		}
 	}
-	h.store(id, []point{start, at(hi)}, level)
+	collect(id, []point{start, at(hi)}, level)
 }

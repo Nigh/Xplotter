@@ -971,8 +971,10 @@ func scanDirectionalHatch(ctx context.Context, r traceRaster, opt traceOptions, 
 		if opt.MinStrokeMM > 0 {
 			a, b := project(line[0]), project(line[len(line)-1])
 			if length := math.Abs(b - a); length > 1e-7 && length < opt.MinStrokeMM {
-				short = append(short, shortHatch{line: line, id: id, level: level, lo: min(a, b), hi: max(a, b)})
-				return
+				if gray, ok := hatchMean(r, opt, line[0], line[1], clearanceMask, regions); ok {
+					short = append(short, shortHatch{line: line, id: id, level: level, gray: gray, lo: min(a, b), hi: max(a, b)})
+					return
+				}
 			}
 		}
 		emit(id, line, level)
@@ -1040,7 +1042,12 @@ func scanDirectionalHatch(ctx context.Context, r traceRaster, opt traceOptions, 
 				if len(changes) == 0 {
 					collect(id, []point{at(lo), at(hi)}, level)
 				} else {
-					regions.add(id, lo, hi, at, changes, level)
+					// Keep shared pressure boundaries fixed on printable rows.
+					if hi-lo >= opt.MinStrokeMM {
+						collectPressureBands(id, lo, hi, at, changes, level, emit)
+					} else {
+						collectPressureBands(id, lo, hi, at, changes, level, collect)
+					}
 				}
 			}
 			changes = changes[:0]
@@ -1138,9 +1145,21 @@ func scanDirectionalHatch(ctx context.Context, r traceRaster, opt traceOptions, 
 			return out
 		}
 		if first := &short[i]; first.line != nil {
-			line := first.join(short, spacingMM, project, r, opt, clearanceMask, regions)
-			emit(first.id, line, first.level)
+			first.line = first.join(short, spacingMM, project, r, opt, clearanceMask, regions)
 		}
+	}
+	for i := range short {
+		first := &short[i]
+		if first.line == nil {
+			continue
+		}
+		if len(first.line) == 2 && first.next != 0 {
+			last := &short[first.next]
+			if len(last.line) == 2 {
+				first.pair(last, spacingMM, point{nx, -ny}, project, r, opt, clearanceMask, regions)
+			}
+		}
+		emit(first.id, first.line, first.level)
 	}
 	return out
 }

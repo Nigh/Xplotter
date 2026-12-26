@@ -200,6 +200,12 @@ func (a *appState) motionBlockedReason() string {
 }
 
 func (a *appState) pathsUnavailableReason() string {
+	if a.adjustingContact() {
+		return "单点试画请使用换纸调高面板"
+	}
+	if msg := a.calibrationBlocker(); msg != "" {
+		return msg
+	}
 	if a.scanning != nil && a.scanning.Get() && a.calibrationMode.Get() == drawLadder && a.contacts.Get().Count > 0 && a.contacts.Get().Count < 5 {
 		return "请完成五点试画或重置后使用手动范围"
 	}

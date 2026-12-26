@@ -111,6 +111,10 @@ func (m *levelMap) contact(p point) float64 {
 	return m.BaseZ + m.height(p)
 }
 
+func (m *levelMap) correction(p point) float64 {
+	return m.height(p) - m.height(point{plotHomeX, plotHomeY})
+}
+
 func (a *appState) levelActive() bool { return a.level.Get().W != 0 }
 
 func (a *appState) levelJob(job *plotJob) {
@@ -122,5 +126,4 @@ func (a *appState) levelJob(job *plotJob) {
 		return
 	}
 	job.Level = &m
-	job.ArcFitting = false
 }

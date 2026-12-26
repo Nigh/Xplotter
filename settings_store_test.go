@@ -1,8 +1,12 @@
 package main
 
 import (
+	"encoding/json"
+	"errors"
+	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -183,5 +187,428 @@ func TestAppSettingsRestoreIntoSignals(t *testing.T) {
 		t.Fatalf("restored values: mode=%q brightness=%v denoise=%v arc-tolerance=%v hatch-inset=%v pen-down=%v pen-up=%v",
 			state.mode.Peek(), state.brightness.Peek(), state.denoise.Peek(), state.arcTolerance.Peek(),
 			state.hatchInsetMultiplier.Peek(), state.penDownZ.Peek(), state.penUpZ.Peek())
+	}
+}
+
+func calibrationStorePaths(t *testing.T) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("APPDATA", dir)
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	path, err := userAppFilePath("settings.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path, filepath.Join(filepath.Dir(path), "calibration.json")
+}
+
+func withStoredCalibration(t *testing.T, check func(*appState, *ui.Tester)) {
+	t.Helper()
+	var a *appState
+	tt := ui.NewTester(func() {
+		a = newAppState(ui.Current())
+		pressureControls(a)
+	}, 420, 650)
+	defer tt.Close()
+	defer a.closeLife()
+	tt.Frame()
+	check(a, tt)
+}
+
+func legacyLiftMap() levelMap {
+	return levelMap{X: 5, Y: 5, W: 246, H: 246, Counts: contactTestMap().Counts}
+}
+
+func TestCalibrationLegacyLift(t *testing.T) {
+	const warning = "落笔 Z 由旧抬笔高度估算，未实测；请先核对纸笔高度"
+	for _, tc := range []struct {
+		name     string
+		up, want float64
+		slope    bool
+	}{
+		{"flat", 2.1, 1.6, false},
+		{"extrapolated", 2.1, 1.4975, true},
+		{"zero", .5, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, _ := calibrationStorePaths(t)
+			m := legacyLiftMap()
+			if !tc.slope {
+				for i := range m.Counts {
+					m.Counts[i] = 9
+				}
+			}
+			if err := writeSettingsData(settings, map[string]any{
+				"drawing_level": m, "pen_up_z": tc.up, "pen_down_z": -7, "brightness": "obsolete",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			withStoredCalibration(t, func(a *appState, tt *ui.Tester) {
+				base := a.centerContactZ.Peek()
+				if a.level.Peek() != m || a.appliedDepths.Peek() != (depthSelection{Count: 1}) ||
+					math.Abs(base-tc.want) > 1e-12 || a.penDownZ.Peek() != base || a.contactDraft.Peek() != base ||
+					a.penUpZ.Peek() != tc.up || !a.relativeOnly.Peek() || !a.estimatedContact.Peek() || !tt.HasText(warning) {
+					t.Fatalf("legacy lift: base %g, settings %+v, notices %v", base, a.settingsSnapshot(), tt.Texts())
+				}
+				if a.busy.Peek() || a.homed.Peek() || a.machineZ.Peek() != 0 || a.penHeightsConfirmed.Peek() {
+					t.Fatal("migration started motion or confirmed pen heights")
+				}
+				a.machineX.Set(251)
+				a.machineY.Set(128)
+				if got := a.trialZ(); math.Abs(tc.up-got-.5) > 1e-12 {
+					t.Fatalf("extrapolated Z %g lacks expected clearance below %g", got, tc.up)
+				}
+				a.penUpZ.Set(5)
+				a.penHeightsConfirmed.Set(true)
+				tt.Frame()
+				if err := saveAppSettings(a.settingsSnapshot()); err != nil {
+					t.Fatal(err)
+				}
+			})
+			withStoredCalibration(t, func(a *appState, tt *ui.Tester) {
+				base := a.centerContactZ.Peek()
+				if math.Abs(base-tc.want) > 1e-12 || a.penUpZ.Peek() != 5 || !tt.HasText(warning) || a.penHeightsConfirmed.Peek() {
+					t.Fatalf("re-estimated after restart: %g, up %g", base, a.penUpZ.Peek())
+				}
+				if tc.slope {
+					d := depthSelection{Count: 1, Ticks: [4]int{3}}
+					a.depths.Set(d)
+					a.applyCalibration()
+					tt.Frame()
+					if a.appliedDepths.Peek() != d || !a.estimatedContact.Peek() || a.centerContactZ.Peek() != base {
+						t.Fatal("depth-only change lost the estimated baseline")
+					}
+				}
+				a.applyContactBase(base)
+				tt.Frame()
+				c, err := loadCalibration()
+				if err != nil || c.CenterContactZ == nil || *c.CenterContactZ != base || c.Level != m ||
+					c.Estimated || c.MigratedUp != nil || !c.RelativeOnly || a.estimatedContact.Peek() || tt.HasText(warning) {
+					t.Fatalf("manual confirmation lost the map or kept the estimate: %+v %v", c, err)
+				}
+			})
+		})
+	}
+}
+
+func TestCalibrationLegacyLiftUnsafe(t *testing.T) {
+	m := legacyLiftMap()
+	for _, tc := range []struct {
+		name string
+		up   any
+	}{
+		{"missing", nil}, {"null", nil}, {"text", "2.1"}, {"too low", .49},
+		{"negative extrapolation", .7}, {"above 90", 90.55}, {"final lift", 237},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, _ := calibrationStorePaths(t)
+			raw := map[string]any{"drawing_level": m, "pen_down_z": 1.6}
+			if tc.name != "missing" {
+				raw["pen_up_z"] = tc.up
+			}
+			if err := writeSettingsData(settings, raw); err != nil {
+				t.Fatal(err)
+			}
+			c, err := loadCalibration()
+			if err != nil || c.Level != m || c.CenterContactZ != nil || c.Estimated || !c.RelativeOnly || c.Depths.Count != 0 {
+				t.Fatalf("unsafe estimate: %+v %v", c, err)
+			}
+			if tc.name != "missing" {
+				return
+			}
+			withStoredCalibration(t, func(a *appState, tt *ui.Tester) {
+				a.preview.Set(deviceTestPreview())
+				if !a.levelActive() || a.centerContactZ.Peek() >= 0 || a.calibrationLoadError.Peek() != "" ||
+					a.pressureProblem() == "" || a.exportUnavailableReason() == "" {
+					t.Fatal("missing contact did not block output with map retained")
+				}
+				a.applyContactBase(1.25)
+				tt.Frame()
+				d := depthSelection{Count: 1}
+				if a.penDownZ.Peek() != 1.25 || a.appliedDepths.Peek() != d || a.depths.Peek() != d ||
+					a.level.Peek() != m || !a.relativeOnly.Peek() || a.pressureProblem() != "" {
+					t.Fatal("manual entry did not recover the relative map")
+				}
+			})
+		})
+	}
+}
+
+func TestCalibrationLegacyDepths(t *testing.T) {
+	settings, _ := calibrationStorePaths(t)
+	m := legacyLiftMap()
+	d := depthSelection{Count: 2, Ticks: [4]int{20, 5}}
+	if err := writeSettingsData(settings, map[string]any{
+		"drawing_level": m, "pressure_depths": d, "pen_down_z": 3, "pen_up_z": 5,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Even though BaseZ is zero and the extrapolated minimum is negative,
+	// depths identify an absolute map. Validate actual paths at output time.
+	c, err := loadCalibration()
+	if err != nil || c.CenterContactZ == nil || math.Abs(*c.CenterContactZ-.2) > 1e-12 ||
+		c.Estimated || c.RelativeOnly || c.Level != m || c.Depths != d {
+		t.Fatalf("absolute scan was reinterpreted: %+v %v", c, err)
+	}
+	s := defaultAppSettings()
+	s.PenUpZ = .5
+	c.restore(&s)
+	if math.Abs(s.PenDownZ-.1) > 1e-12 || math.Abs(s.Pressure.ExtraZ[0]-.175) > 1e-12 || s.PenUpZ != .778 {
+		t.Fatalf("incorrect pressure or extrapolated lift: %+v", s)
+	}
+}
+
+func TestCalibrationDamagedPressure(t *testing.T) {
+	m := contactTestMap()
+	d := depthSelection{Count: 2, Ticks: [4]int{20, 5}}
+	for _, tc := range []struct {
+		name   string
+		legacy bool
+		depths any
+		base   any
+	}{
+		{"legacy type", true, "unknown", nil},
+		{"legacy order", true, depthSelection{Count: 2, Ticks: [4]int{5, 20}}, nil},
+		{"bad count", false, depthSelection{Count: 5}, 1.35},
+		{"bad ticks", false, map[string]any{"Count": 2, "Ticks": []int{20}}, 1.35},
+		{"null depth", true, map[string]any{"Count": 1, "Ticks": []any{nil}}, nil},
+		{"missing contact", false, d, nil},
+		{"bad contact", false, d, "unknown"},
+		{"negative down", false, d, .05},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, path := calibrationStorePaths(t)
+			if tc.legacy {
+				path = settings
+			}
+			if err := writeSettingsData(path, map[string]any{
+				"drawing_level": m, "pressure_depths": tc.depths, "center_contact_z": tc.base, "pen_up_z": 2.1,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			want := depthSelection{}
+			if tc.depths == d {
+				want = d
+			}
+			for range 2 {
+				c, err := loadCalibration()
+				if err != nil || c.Level != m || c.CenterContactZ != nil || c.Estimated || c.Depths != want {
+					t.Fatalf("bad pressure discarded the map or enabled output: %+v %v", c, err)
+				}
+			}
+		})
+	}
+}
+
+func TestCalibrationRestart(t *testing.T) {
+	settings, path := calibrationStorePaths(t)
+	m := contactTestMap()
+	d := depthSelection{Count: 2, Ticks: [4]int{20, 5}}
+	legacy := map[string]any{"drawing_level": m, "pressure_depths": d, "mode": "obsolete", "pen_down_z": 10}
+	if err := writeSettingsData(settings, legacy); err != nil {
+		t.Fatal(err)
+	}
+	withStoredCalibration(t, func(a *appState, tt *ui.Tester) {
+		if a.level.Peek() != m || a.appliedDepths.Peek() != d || math.Abs(a.centerContactZ.Peek()-1.2) > 1e-12 ||
+			a.pressureGray[1].Peek() != 128 || a.pressureCount.Peek() != 2 {
+			t.Fatalf("invalid ordinary options prevented migration: %+v", a.settingsSnapshot())
+		}
+		a.applyContactBase(1.35)
+		tt.Frame()
+		a.pressureGray[1].Set(101)
+		a.penUpZ.Set(6)
+		draft := m
+		draft.BaseZ = 3
+		a.rememberLevel(draft)
+		tt.Frame()
+		if err := saveAppSettings(a.settingsSnapshot()); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(settings)
+		if err != nil || strings.Contains(string(data), "drawing_level") || strings.Contains(string(data), "pressure_depths") {
+			t.Fatalf("ordinary settings still contain calibration: %s %v", data, err)
+		}
+	})
+	t.Chdir(t.TempDir())
+	for _, corrupt := range []bool{false, true} {
+		if corrupt {
+			if err := os.WriteFile(settings, []byte("{"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		withStoredCalibration(t, func(a *appState, tt *ui.Tester) {
+			if a.level.Peek() != m || a.lastLevel.Peek() != m || a.depths.Peek() != d || a.appliedDepths.Peek() != d ||
+				a.centerContactZ.Peek() != 1.35 || a.penDownZ.Peek() != 1.25 || math.Abs(a.extraZ[0].Peek()-1.325) > 1e-12 {
+				t.Fatalf("lost calibration after restart, corrupt=%v: %+v", corrupt, a.settingsSnapshot())
+			}
+			if !corrupt && (a.pressureGray[1].Peek() != 101 || a.penUpZ.Peek() != 6) {
+				t.Fatal("restore overwrote matching gray anchors or a higher manual lift")
+			}
+			line := []point{{176, 128}, {176, 129}}
+			cfg := a.plotConfig()
+			job := plotJob{Config: cfg, Paths: [][]point{line, line}, PathZ: []float64{cfg.PenDownZ, cfg.pressureZ(1)}}
+			a.levelJob(&job)
+			var out strings.Builder
+			if err := writeGCode(&out, job, true); err != nil || !strings.Contains(out.String(), "G1 Z1.300 ") ||
+				!strings.Contains(out.String(), "G1 Z1.375 ") {
+				t.Fatalf("wrong compensated output after restart: %s %v", out.String(), err)
+			}
+			if corrupt {
+				a.clearCalibration()
+			}
+		})
+	}
+	if err := writeSettingsData(settings, legacy); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		withStoredCalibration(t, func(a *appState, tt *ui.Tester) {
+			if a.levelActive() || a.centerContactZ.Peek() >= 0 || a.calibrationLoadError.Peek() != "" {
+				t.Fatalf("cleared map revived from legacy settings despite %s", path)
+			}
+		})
+	}
+}
+
+func TestCalibrationAbsent(t *testing.T) {
+	settings, path := calibrationStorePaths(t)
+	for _, ordinary := range []bool{false, true} {
+		if ordinary {
+			if err := writeAppSettingsFile(settings, defaultAppSettings()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if c, err := loadCalibration(); err != nil || c != (savedCalibration{}) {
+			t.Fatalf("unexpected calibration: %+v %v", c, err)
+		}
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("created an empty calibration file: %v", err)
+		}
+	}
+}
+
+func TestCalibrationReadFailure(t *testing.T) {
+	m := contactTestMap()
+	conflict, err := json.Marshal(savedCalibration{Level: m, Cleared: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, data string
+		legacy     bool
+	}{
+		{"invalid legacy", `{"drawing_level":{"X":1}}`, true},
+		{"broken legacy", `{"drawing_level":`, true},
+		{"empty", `{}`, false},
+		{"damaged", `{`, false},
+		{"too large", strings.Repeat(" ", maxAppSettingsSize) + `{}`, false},
+		{"bad frame", `{"drawing_level":{"W":1}}`, false},
+		{"conflict", string(conflict), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, path := calibrationStorePaths(t)
+			if err := writeSettingsData(settings, map[string]any{"drawing_level": m, "pen_up_z": 2.1}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.legacy {
+				path = settings
+			}
+			if err := os.WriteFile(path, []byte(tc.data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			c, err := loadCalibration()
+			if err == nil || !strings.Contains(err.Error(), path) || c != (savedCalibration{}) {
+				t.Fatalf("failed load returned %+v %v", c, err)
+			}
+			if tc.name != "damaged" && tc.name != "broken legacy" {
+				return
+			}
+			withStoredCalibration(t, func(a *appState, tt *ui.Tester) {
+				a.preview.Set(deviceTestPreview())
+				if !strings.Contains(a.calibrationLoadError.Peek(), path) || a.exportUnavailableReason() == "" || a.levelActive() {
+					t.Fatal("calibration read failure allowed unlevelled export")
+				}
+			})
+			before, err := os.ReadFile(settings)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tt := ui.NewTester(view, 1420, 900)
+			defer tt.Close()
+			tt.Frame()
+			if err := tt.Click("黑白反色"); err != nil {
+				t.Fatal(err)
+			}
+			tt.Frame()
+			if data, err := os.ReadFile(settings); err != nil || string(data) != string(before) {
+				t.Fatalf("settings change destroyed the original settings: %v", err)
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != tc.data {
+				t.Fatalf("automatic save replaced damaged source: %s %v", data, err)
+			}
+		})
+	}
+}
+
+func TestCalibrationWriteFailure(t *testing.T) {
+	settings, path := calibrationStorePaths(t)
+	m := contactTestMap()
+	d := depthSelection{Count: 2, Ticks: [4]int{20, 5}}
+	if err := writeSettingsData(settings, map[string]any{"drawing_level": m, "pressure_depths": d}); err != nil {
+		t.Fatal(err)
+	}
+	source, err := os.ReadFile(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A directory at the destination blocks atomic replacement on all platforms.
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := migrateCalibration(settings); err == nil || c != (savedCalibration{}) || !strings.Contains(err.Error(), path) {
+		t.Fatalf("migration succeeded without a durable copy: %+v %v", c, err)
+	}
+	if data, err := os.ReadFile(settings); err != nil || string(data) != string(source) {
+		t.Fatalf("failed migration changed the source: %v", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	withStoredCalibration(t, func(a *appState, tt *ui.Tester) {
+		if a.level.Peek() != m {
+			t.Fatal("could not migrate after fixing destination")
+		}
+		original := path + ".original"
+		if err := os.Rename(path, original); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		a.penHeightsConfirmed.Set(true)
+		a.depths.Set(depthSelection{Count: 1})
+		before := a.settingsSnapshot()
+		for _, apply := range []func(){func() { a.applyContactBase(1.35) }, a.applyCalibration, a.clearCalibration} {
+			a.errorText.Set("")
+			apply()
+			tt.Frame()
+			if !strings.Contains(a.errorText.Peek(), "保存校准数据失败：") || a.settingsSnapshot() != before ||
+				a.level.Peek() != m || a.appliedDepths.Peek() != d || !a.penHeightsConfirmed.Peek() ||
+				math.Abs(a.centerContactZ.Peek()-1.2) > 1e-12 {
+				t.Fatalf("failed save changed applied calibration: %+v %s", a.settingsSnapshot(), a.errorText.Peek())
+			}
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(original, path); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if err := saveCalibration(savedCalibration{Level: m, Cleared: true}); err == nil {
+		t.Fatal("invalid save replaced calibration")
+	}
+	if c, err := loadCalibration(); err != nil || c.Level != m || c.Depths != d {
+		t.Fatalf("original map lost: %+v %v", c, err)
 	}
 }
