@@ -85,7 +85,7 @@ func TestAppSettingsCapsLegacyFeedValues(t *testing.T) {
 func TestAppSettingsMissingFileUsesDefaultsAndRejectsInvalidValues(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "settings.json")
 	got, err := readAppSettingsFile(path)
-	if err != nil || got != defaultAppSettings() {
+	if err != nil || !got.ProtectBW || got != defaultAppSettings() {
 		t.Fatalf("missing settings = %+v, %v", got, err)
 	}
 	if err := os.WriteFile(path, []byte(`{"brightness":101}`), 0o600); err != nil {
@@ -93,6 +93,31 @@ func TestAppSettingsMissingFileUsesDefaultsAndRejectsInvalidValues(t *testing.T)
 	}
 	if _, err := readAppSettingsFile(path); err == nil {
 		t.Fatal("invalid saved settings were accepted")
+	}
+}
+
+func TestAppSettingsProtectBW(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	if err := os.WriteFile(path, []byte(`{"brightness":20}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readAppSettingsFile(path)
+	if err != nil || got.ProtectBW {
+		t.Fatal("legacy tone changed", err)
+	}
+	for _, on := range []bool{true, false} {
+		got.ProtectBW = on
+		if err := writeAppSettingsFile(path, got); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil || !strings.Contains(string(data), `"protect_bw"`) {
+			t.Fatal("missing explicit protection", err)
+		}
+		got, err = readAppSettingsFile(path)
+		if err != nil || got.ProtectBW != on {
+			t.Fatal("protection round trip", on, err)
+		}
 	}
 }
 
@@ -149,6 +174,7 @@ func TestAppSettingsRestoreIntoSignals(t *testing.T) {
 	want := defaultAppSettings()
 	want.Mode = traceModeOptions[1].Label
 	want.Brightness = -30
+	want.ProtectBW = false
 	want.ByRegion, want.ProtectText = true, true
 	want.RegionAngle, want.StrokeStyle = "按灰度", "居中单线"
 	want.Denoise = 2
@@ -177,6 +203,13 @@ func TestAppSettingsRestoreIntoSignals(t *testing.T) {
 		}
 	})
 	tt.Frame()
+	if state.protectBW.Peek() || state.settingsSnapshot().ProtectBW {
+		t.Fatal("restored protection")
+	}
+	state.protectBW.Set(true)
+	if !state.settingsSnapshot().ProtectBW {
+		t.Fatal("missing protection in snapshot")
+	}
 	if state.mode.Peek() != want.Mode || state.brightness.Peek() != want.Brightness ||
 		state.byRegion.Peek() != want.ByRegion || state.protectText.Peek() != want.ProtectText ||
 		state.regionAngle.Peek() != want.RegionAngle || state.strokeStyle.Peek() != want.StrokeStyle ||

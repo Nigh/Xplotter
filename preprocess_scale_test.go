@@ -8,6 +8,128 @@ import (
 	"testing"
 )
 
+func TestPreprocessProtectBW(t *testing.T) {
+	colors := []tracePixel{{}, {8, 10, 12}, {243, 250, 248}, {255, 255, 255}, {12, 12, 12}, {30, 30, 30}, {48, 48, 48}, {0, 96, 160}}
+	src := image.NewNRGBA(image.Rect(0, 0, len(colors), 1))
+	for x, c := range colors {
+		src.SetNRGBA(x, 0, color.NRGBA{c.r, c.g, c.b, 255})
+	}
+	for _, opt := range []preprocessOptions{{Brightness: 20}, {Brightness: -20}, {Contrast: .5}, {Gamma: 2}} {
+		opt.ProtectBW = true
+		for _, filtered := range []bool{false, true} {
+			if filtered {
+				opt.Denoise, opt.Sharpen = 2, 1
+			}
+			for _, invert := range []bool{false, true} {
+				opt.Invert = invert
+				r, err := buildTraceRaster(t.Context(), src, opt)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if r.pix[0] != colors[3] && !invert || invert && r.pix[0] != colors[0] {
+					t.Fatal("paper", r.pix[0])
+				}
+				preview, err := buildPreprocessPreview(t.Context(), src, opt)
+				if err != nil {
+					t.Fatal(err)
+				}
+				layer := image.NewNRGBA(src.Bounds())
+				copy(layer.Pix, src.Pix)
+				layer.Pix[3] = 87
+				if err := processLayer(t.Context(), layer, opt); err != nil {
+					t.Fatal(err)
+				}
+				if layer.Pix[3] != 87 {
+					t.Fatal("alpha changed")
+				}
+				for x, c := range colors {
+					i := r.w + 1 + x
+					got := r.pix[i]
+					if preview.At(x, 0) != (color.NRGBA{got.r, got.g, got.b, 255}) {
+						t.Fatal("preview differs from trace", opt, x)
+					}
+					if invert {
+						c = tracePixel{255 - c.r, 255 - c.g, 255 - c.b}
+					}
+					if x < 5 && got != c {
+						t.Fatalf("%+v endpoint %d: %+v want %+v", opt, x, got, c)
+					}
+					p := layer.NRGBAAt(x, 0)
+					if got != (tracePixel{p.R, p.G, p.B}) || math.Abs(r.lum[i]-(.299*float64(p.R)+.587*float64(p.G)+.114*float64(p.B))) > 1e-9 {
+						t.Fatal("layer and trace disagree", opt, x)
+					}
+				}
+				if !filtered && !invert && opt.Brightness == 20 {
+					for x, want := range []tracePixel{{12, 12, 12}, {56, 56, 56}, {99, 99, 99}, {51, 147, 211}} {
+						if got := r.pix[r.w+5+x]; got != want {
+							t.Fatal(x, got, want)
+						}
+					}
+				}
+			}
+		}
+	}
+	for _, tc := range []struct {
+		brightness float64
+		x          int
+		want       uint8
+	}{{20, 0, 51}, {-20, 3, 204}} {
+		r, err := buildTraceRaster(t.Context(), src, preprocessOptions{Brightness: tc.brightness})
+		if err != nil || r.pix[r.w+1+tc.x].r != tc.want {
+			t.Fatal("legacy tone changed", tc, err)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	opt := defaultPreprocessOptions()
+	if _, err := buildTraceRaster(ctx, src, opt); err != context.Canceled {
+		t.Fatal(err)
+	}
+	if err := processLayer(ctx, src, opt); err != context.Canceled {
+		t.Fatal(err)
+	}
+}
+
+func TestPreprocessProtectBWPaths(t *testing.T) {
+	a, _, stats, settle := previewEditor(t)
+	img := image.NewGray(image.Rect(0, 0, 80, 80))
+	for i := range img.Pix {
+		if i%80 >= 20 {
+			img.Pix[i] = 255
+		}
+	}
+	for i := range 2 {
+		a.finishImport(0, "paper", img, nil)
+		a.imageScale.Set(40)
+		a.imageX.Set(float64(20 + i*100))
+		a.imageY.Set(40)
+	}
+	a.hatch.Set(true)
+	a.denoise.Set(0)
+	a.brightness.Set(-40)
+	a.protectBW.Set(false)
+	settle()
+	paperInk := func() bool {
+		for _, path := range a.preview.Peek().HatchPaths {
+			for _, p := range path {
+				if p.x > 135 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if !paperInk() {
+		t.Fatal("darkened paper not hatched")
+	}
+	*stats = geometryStats{}
+	a.protectBW.Set(true)
+	settle()
+	if paperInk() || stats.trace != 1 || len(a.preview.Peek().HatchPaths) == 0 {
+		t.Fatal("protected paper or component invalidation", *stats)
+	}
+}
+
 func TestCompositeRotatedThinLine(t *testing.T) {
 	for _, tc := range []struct {
 		mode   traceMode

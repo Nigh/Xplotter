@@ -25,13 +25,15 @@ type preprocessOptions struct {
 	Denoise     float64 // 0 .. 3.0
 	Sharpen     float64 // 0 .. 2.0
 	Invert      bool
+	ProtectBW   bool
 }
 
 func defaultPreprocessOptions() preprocessOptions {
 	return preprocessOptions{
-		Contrast: 1.0,
-		Gamma:    1.0,
-		Denoise:  0.5,
+		Contrast:  1.0,
+		Gamma:     1.0,
+		Denoise:   0.5,
+		ProtectBW: true,
 	}
 }
 
@@ -144,6 +146,31 @@ func buildToneLUT(opt preprocessOptions) [256]uint8 {
 	return lut
 }
 
+// Judge the whole source color, not individual channels of saturated colors.
+func protectTone(src, adjusted tracePixel, invert bool) tracePixel {
+	d := min(max(src.r, src.g, src.b), 255-min(src.r, src.g, src.b))
+	if d >= 48 {
+		return adjusted
+	}
+	if invert {
+		src = tracePixel{255 - src.r, 255 - src.g, 255 - src.b}
+	}
+	if d <= 12 {
+		return src
+	}
+	t := (float64(d) - 12) / 36
+	weight := t * t * (3 - 2*t)
+	mix := func(a, b uint8) uint8 {
+		return uint8(float64(a) + (float64(b)-float64(a))*weight + .5)
+	}
+	return tracePixel{mix(src.r, adjusted.r), mix(src.g, adjusted.g), mix(src.b, adjusted.b)}
+}
+
+func (r *traceRaster) setTone(i int, c tracePixel) {
+	r.pix[i] = c
+	r.lum[i] = .299*float64(c.r) + .587*float64(c.g) + .114*float64(c.b)
+}
+
 // Standard image types, including YCbCr, expose unboxed premultiplied samples.
 func rasterReader(src image.Image) func(int, int) color.RGBA64 {
 	if img, ok := src.(image.RGBA64Image); ok {
@@ -197,19 +224,25 @@ func toneRaster(ctx context.Context, b image.Rectangle, opt preprocessOptions, a
 	}
 	lut := buildToneLUT(opt)
 	bg := lut[255]
+	if opt.ProtectBW {
+		bg = 255
+		if opt.Invert {
+			bg = 0
+		}
+	}
+	filter := opt.Denoise > 0 || opt.Sharpen > 0
 	r := paddedRaster(w+2, h+2, tracePixel{bg, bg, bg})
 	for y := range h {
-		if y&15 == 0 {
-			if err := ctx.Err(); err != nil {
-				return traceRaster{}, err
-			}
+		if err := ctx.Err(); err != nil {
+			return traceRaster{}, err
 		}
 		for x := range w {
 			c := at(b.Min.X+x, b.Min.Y+y)
-			pr, pg, pb := lut[c.r], lut[c.g], lut[c.b]
-			i := (y+1)*r.w + x + 1
-			r.pix[i] = tracePixel{pr, pg, pb}
-			r.lum[i] = 0.299*float64(pr) + 0.587*float64(pg) + 0.114*float64(pb)
+			out := tracePixel{lut[c.r], lut[c.g], lut[c.b]}
+			if opt.ProtectBW && !filter {
+				out = protectTone(c, out, opt.Invert)
+			}
+			r.setTone((y+1)*r.w+x+1, out)
 		}
 	}
 
@@ -221,6 +254,17 @@ func toneRaster(ctx context.Context, b image.Rectangle, opt preprocessOptions, a
 	if opt.Sharpen > 0 {
 		if err := applyUnsharpMask(ctx, &r, opt.Sharpen); err != nil {
 			return traceRaster{}, err
+		}
+	}
+	if opt.ProtectBW && filter {
+		for y := range h {
+			if err := ctx.Err(); err != nil {
+				return traceRaster{}, err
+			}
+			for x := range w {
+				i := (y+1)*r.w + x + 1
+				r.setTone(i, protectTone(at(b.Min.X+x, b.Min.Y+y), r.pix[i], opt.Invert))
+			}
 		}
 	}
 	return r, nil
@@ -354,6 +398,10 @@ type scaleCache struct {
 func (c *scaleCache) get(ctx context.Context, src image.Image, side int, opt traceOptions) (image.Image, error) {
 	ink := opt.Mode != modeRealisticSketch
 	invert := ink && opt.Preprocess.Invert
+	return c.scaledRaster(ctx, src, side, ink, invert)
+}
+
+func (c *scaleCache) scaledRaster(ctx context.Context, src image.Image, side int, ink, invert bool) (image.Image, error) {
 	if c.src == src && c.side == side && c.ink == ink && c.invert == invert {
 		return c.scaled, nil
 	}
@@ -441,10 +489,12 @@ func buildPreprocessPreview(ctx context.Context, src image.Image, opt preprocess
 	pw, ph := r.w-2, r.h-2
 	img := image.NewNRGBA(image.Rect(0, 0, pw, ph))
 	for y := 0; y < ph; y++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		for x := 0; x < pw; x++ {
-			l := uint8(min(255, max(0, int(r.lum[(y+1)*r.w+x+1]+0.5))))
-			// Subtle semi-transparent neutral tint so vector paths stay sharp on top
-			img.SetNRGBA(x, y, color.NRGBA{R: l, G: l, B: l, A: 140})
+			c := r.pix[(y+1)*r.w+x+1]
+			img.SetNRGBA(x, y, color.NRGBA{R: c.r, G: c.g, B: c.b, A: 255})
 		}
 	}
 	return img, nil

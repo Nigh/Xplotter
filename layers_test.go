@@ -5,11 +5,14 @@ import (
 	"context"
 	"errors"
 	"image"
+	"image/color"
+	"image/draw"
 	"math"
 	"strings"
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -42,14 +45,21 @@ func TestLayerGroupEdits(t *testing.T) {
 	a := layerEditor(t)
 	a.selectLayer(0)
 	a.toggleLayer(1)
-	a.moveLayers(1)
+	a.reorderLayers(1, 0)
 	if a.layers[0].name != "c" || a.layers[1].name != "a" || a.layers[2].name != "b" || a.selected.Peek() != 2 || !a.selection[1] {
 		t.Fatal("group order or selection changed")
 	}
-	a.moveLayers(-1)
+	a.reorderLayers(0, 3)
 	if a.layers[2].name != "c" || a.selected.Peek() != 1 {
 		t.Fatal("move down")
 	}
+	a.toggleHidden(0)
+	a.reorderLayers(1, 0)
+	if !a.layers[1].hidden || a.layers[1].name != "a" || a.selected.Peek() != 2 || !a.selection[1] {
+		t.Fatal("hidden member left group")
+	}
+	a.reorderLayers(0, 3)
+	a.toggleHidden(0)
 	a.toggleLayer(1)
 	if a.selected.Peek() != 0 {
 		t.Fatal("primary not restored")
@@ -96,6 +106,150 @@ func TestLayerGroupEdits(t *testing.T) {
 	a.deleteLayer()
 	if a.image.Peek() != nil || len(a.selection) != 0 || a.allHidden() {
 		t.Fatal("delete last")
+	}
+}
+
+func TestLayerPanelDrag(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("APPDATA", dir)
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	var a *appState
+	tt := ui.NewTester(func() {
+		a = newAppState(ui.Current())
+		ui.Column().Style(s.Width(330)).Children(func() { layerControls(a) })
+		watchPreviewCalculation(a)
+	}, 350, 520)
+	defer tt.Close()
+	defer a.closeLife()
+	if tt.HasText("删除选中") {
+		t.Fatal("empty toolbar")
+	}
+	add := func(name string, c color.RGBA) {
+		img := image.NewRGBA(image.Rect(0, 0, 8, 8))
+		draw.Draw(img, img.Bounds(), image.NewUniform(c), image.Point{}, draw.Src)
+		a.finishImport(0, name, img, nil)
+		a.imageScale.Set(40)
+		a.imageX.Set(25)
+		a.imageY.Set(35)
+		tt.Frame()
+	}
+	red, blue := color.RGBA{R: 255, A: 255}, color.RGBA{B: 255, A: 255}
+	add("A", red)
+	a.brightness.Set(10)
+	add("B", blue)
+	add("C", red)
+	add("D", blue)
+	click := func(name string) {
+		t.Helper()
+		if err := tt.Click(name); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+	}
+	pointAt := func(name string) ui.Point {
+		t.Helper()
+		n, ok := tt.AccessNamed("选择图层 " + name)
+		if !ok || n.Bounds.H == 0 {
+			t.Fatalf("missing %s: %+v", name, n)
+		}
+		return n.Bounds.Center()
+	}
+	handle := func(name string) ui.Point { p := pointAt(name); p.X = 14; return p }
+	top := handle("D")
+	top.Y -= 12
+	click("C")
+	tt.ClickAt(pointAt("C"))
+	if a.selected.Peek() != 2 || len(a.selection) != 1 || tt.HasText("水平居中") {
+		t.Fatal("single selection")
+	}
+	tt.ClickAt(pointAt("A"))
+	tt.Frame()
+	if !tt.HasText("水平居中") || a.selected.Peek() != 0 {
+		t.Fatal("multi selection")
+	}
+	front := func(want color.RGBA) {
+		t.Helper()
+		img, _, err := a.snapshotScene().compose(context.Background(), traceOptions{WidthMM: 40, HeightMM: 40, PenWidthMM: .4}, 0, 32)
+		if err != nil || img.At(4, 4) != want {
+			t.Fatalf("front %v, want %v: %v", img.At(4, 4), want, err)
+		}
+	}
+	front(blue)
+	tt.Drag(handle("C"), top)
+	tt.Frame()
+	order := func() string {
+		var names string
+		for i := len(a.layers) - 1; i >= 0; i-- {
+			names += a.layers[i].name
+		}
+		return names
+	}
+	if order() != "CADB" || a.selected.Peek() != 2 || !a.selection[3] || a.imageX.Peek() != 25 || a.brightness.Peek() != 10 {
+		t.Fatal(order(), a.selection, a.imageName.Peek())
+	}
+	front(red)
+	tt.Drag(handle("B"), top)
+	tt.Frame()
+	if order() != "BCAD" || len(a.selection) != 1 || a.imageName.Peek() != "B" {
+		t.Fatal(order(), a.selection)
+	}
+	front(blue)
+	click("隐藏")
+	if !a.layers[3].hidden || !tt.HasText("已隐藏") || a.imageName.Peek() != "B" {
+		t.Fatal("visibility changed selection")
+	}
+	front(red)
+	click("显示")
+	version := a.traceVersion
+	p := handle("A")
+	tt.Drag(p, ui.Point{X: p.X, Y: p.Y + 10})
+	tt.Press(p, 0)
+	tt.MoveTo(top)
+	tt.Key(0, ui.KeyEscape)
+	tt.Release(top)
+	if order() != "BCAD" || version != a.traceVersion || a.imageName.Peek() != "B" {
+		t.Fatal("cancel or no-op changed scene")
+	}
+	a.scanning.Set(true)
+	tt.Drag(p, top)
+	a.scanning.Set(false)
+	if order() != "BCAD" {
+		t.Fatal("scan reorder")
+	}
+	tt.Press(p, 0)
+	tt.MoveTo(top)
+	a.addRectangle()
+	tt.Frame()
+	tt.Release(top)
+	if order() != "矩形BCAD" {
+		t.Fatal("stale import drop", order())
+	}
+	p = handle("A")
+	tt.Press(p, 0)
+	tt.MoveTo(top)
+	a.deleteLayer()
+	tt.Frame()
+	tt.Release(top)
+	if order() != "BCAD" {
+		t.Fatal("stale delete drop", order())
+	}
+	for range 4 {
+		a.addRectangle()
+	}
+	tt.Frame()
+	if n := pointAt("B"); n.Y-top.Y < 4*36 {
+		t.Fatal("duplicate rectangles collapsed")
+	}
+	p = handle("B")
+	bottom := ui.Point{X: p.X, Y: top.Y + 5*36 - 8}
+	tt.Press(p, 0)
+	tt.MoveTo(bottom)
+	for range 24 {
+		tt.Frame()
+	}
+	tt.Release(bottom)
+	if a.layers[0].name != "B" || a.selected.Peek() != 0 {
+		t.Fatal("edge scroll", order())
 	}
 }
 

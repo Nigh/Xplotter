@@ -69,9 +69,18 @@ func newRectangleImage() image.Image {
 	return src
 }
 
+func (a *appState) currentPreprocess() preprocessOptions {
+	return preprocessOptions{
+		RotateSteps: a.rotateSteps.Get(), Brightness: a.brightness.Get(),
+		Contrast: a.contrast.Get(), Gamma: a.gamma.Get(),
+		Denoise: a.denoise.Get(), Sharpen: a.sharpen.Get(),
+		Invert: a.invert.Get(), ProtectBW: a.protectBW.Get(),
+	}
+}
+
 func (a *appState) activeLayer() artworkLayer {
 	src := a.image.Get()
-	pre := preprocessOptions{a.rotateSteps.Get(), a.brightness.Get(), a.contrast.Get(), a.gamma.Get(), a.denoise.Get(), a.sharpen.Get(), a.invert.Get()}
+	pre := a.currentPreprocess()
 	w, h := imageRatios(rotatedDimensions(src.Bounds().Dx(), src.Bounds().Dy(), pre.RotateSteps))
 	scale := a.imageScale.Get()
 	w, h = w*scale, h*scale
@@ -119,6 +128,7 @@ func (a *appState) activateLayer(i int) {
 	a.denoise.Set(l.pre.Denoise)
 	a.sharpen.Set(l.pre.Sharpen)
 	a.invert.Set(l.pre.Invert)
+	a.protectBW.Set(l.pre.ProtectBW)
 	a.imageInfo.Set(fmt.Sprintf("画布对象 %d / %d", i+1, len(a.layers)))
 	a.layersChanged()
 }
@@ -328,7 +338,12 @@ func processLayer(ctx context.Context, src *image.NRGBA, pre preprocessOptions) 
 			}
 			row := src.Pix[y*src.Stride : y*src.Stride+4*src.Rect.Dx()]
 			for i := 0; i < len(row); i += 4 {
-				row[i], row[i+1], row[i+2] = lut[row[i]], lut[row[i+1]], lut[row[i+2]]
+				c := tracePixel{row[i], row[i+1], row[i+2]}
+				out := tracePixel{lut[c.r], lut[c.g], lut[c.b]}
+				if pre.ProtectBW {
+					out = protectTone(c, out, pre.Invert)
+				}
+				row[i], row[i+1], row[i+2] = out.r, out.g, out.b
 			}
 		}
 		return nil
