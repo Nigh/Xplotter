@@ -37,10 +37,14 @@ func (a *appState) adjustingContact() bool {
 	return a.scanning != nil && a.scanning.Get() && a.calibrationMode.Get() == adjustContact
 }
 
-func (a *appState) initScan() {
+func (a *appState) initScan(hasLevel bool) {
 	a.editorTab = ui.NewSignal(0)
 	a.scanning = ui.NewMemo(func() bool { return a.editorTab.Get() != 0 })
-	a.calibrationMode = ui.NewSignal(drawLadder)
+	mode := drawLadder
+	if hasLevel {
+		mode = readLadder
+	}
+	a.calibrationMode = ui.NewSignal(mode)
 	a.scanX, a.scanY = ui.NewSignal(.5), ui.NewSignal(.5)
 	ui.Watch(func() [2]int { return [2]int{a.editorTab.Get(), a.calibrationMode.Get()} }, func(now, prev [2]int) {
 		if now[0] != 0 && prev[0] == 0 && a.lastLevel.Peek().W == 0 {
@@ -74,9 +78,8 @@ func scanFrame(bounds rect, n int, x, y float64) rect {
 
 func scanControls(a *appState) {
 	tabs := ui.Tabs(a.editorTab, "图像处理", "笔压校准")
-	for i := range 2 {
-		tabs.Choice(i).Disabled(a.busy)
-	}
+	tabs.Choice(0).Disabled(func() bool { return a.busy.Get() || a.waitingForPen.Get() })
+	tabs.Choice(1).Disabled(a.calibrationLocked)
 	ui.Show(a.scanning, func() { levelControls(a) })
 }
 
@@ -93,6 +96,10 @@ func (a *appState) scanPreview(cfg plotConfig) (plotPreview, error) {
 	case readLadder, adjustContact:
 		return plotPreview{Config: cfg}, nil
 	case verifyPressure:
+		if msg := a.calibrationBlocker(); msg != "" {
+			return plotPreview{}, errors.New(msg)
+		}
+		cfg.Pressure.Count = a.pressureLevels()
 		return pressureScan(cfg, a.scanX.Get(), a.scanY.Get())
 	default:
 		m, msg := a.scanRange()
@@ -232,7 +239,7 @@ func (a *appState) drawScanFrame(p *ui.Painter, bed previewBedLayout) {
 		return
 	}
 	bounds, _ := plotBounds(defaultPlotConfig())
-	frame := scanFrame(bounds, int(a.pressureCount.Peek()), a.scanX.Peek(), a.scanY.Peek())
+	frame := scanFrame(bounds, a.pressureLevels(), a.scanX.Peek(), a.scanY.Peek())
 	corner := previewPoint(point{frame.minX, frame.maxY}, bed.x, bed.y, bed.scale, bed.size)
 	box := ui.Rect{X: corner[0], Y: corner[1], W: float32(frame.maxX-frame.minX) * bed.scale, H: scanHeight * bed.scale}
 	p.Border(box, s.Hex("#267cad"), 1.5, 0)
@@ -266,7 +273,7 @@ func (a *appState) handleScanPointer(ev ui.PointerEvent) {
 		a.status.Set("已选试画起点，设备未移动")
 		return
 	}
-	frame := scanFrame(bounds, int(a.pressureCount.Peek()), a.scanX.Peek(), a.scanY.Peek())
+	frame := scanFrame(bounds, a.pressureLevels(), a.scanX.Peek(), a.scanY.Peek())
 	switch ev.Kind {
 	case ui.PointerPress:
 		a.scanDragging = ev.Button == 0 && pointInRect(frame, pos)

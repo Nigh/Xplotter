@@ -68,7 +68,7 @@ func checkProbePacket(t *testing.T, code string, m levelMap, start point, z floa
 func TestContactSingleProbe(t *testing.T) {
 	m := contactTestMap()
 	base := 1.2
-	saved := savedCalibration{Level: m, Depths: depthSelection{Count: 2, Ticks: [4]int{20, 5}}, CenterContactZ: &base}
+	saved := savedCalibration{Level: m, DepthKind: brush, Depths: depthSelection{Count: 2, Ticks: [4]int{20, 5}}, CenterContactZ: &base}
 	var packets []string
 	fail := false
 	a, tt, click := contactTester(t, &saved, func(code string) error {
@@ -186,6 +186,62 @@ func TestContactSingleProbe(t *testing.T) {
 	click("下降一级并试画正方形")
 	if len(packets) != 3 || a.homed.Get() || !a.uncertain.Get() || a.contactZ.Get() >= 0 {
 		t.Fatal("failed probe retained position or retried")
+	}
+}
+
+func TestPenContactReview(t *testing.T) {
+	m := contactTestMap()
+	base := 1.2
+	saved := savedCalibration{
+		Level: m, CenterContactZ: &base, DepthKind: gel,
+		Depths:      depthSelection{Count: 1, Ticks: [4]int{20}},
+		OtherDepths: depthSelection{Count: 2, Ticks: [4]int{20, 5}},
+	}
+	var packets []string
+	a, tt, click := contactTester(t, &saved, func(code string) error {
+		packets = append(packets, code)
+		return nil
+	})
+	a.penHeightsConfirmed.Set(true)
+	a.switchPen(brush)
+	tt.Frame()
+	if a.penKind.Peek() != brush || a.penHeightsConfirmed.Peek() || a.level.Peek() != m || a.appliedDepths.Peek() != saved.OtherDepths {
+		t.Fatal("switch lost shared map, selected wrong pressure or retained confirmation")
+	}
+	// Skip review, then open it explicitly. Neither operation may move the head.
+	click("图像处理")
+	click("笔压校准")
+	click("换纸调高")
+	click("确认已归零（不移动）")
+	click("画纸已固定且画笔已安装")
+	a.probeX.Set(176)
+	a.machineX.Set(176)
+	a.machineZ.Set(1.425)
+	a.penUpZ.Set(2.1)
+	tt.Frame()
+	if len(packets) != 0 || a.centerContactZ.Peek() != base || a.contactProblem() != "" {
+		t.Fatalf("unexpected motion or blocked trial: %v %s", packets, a.contactProblem())
+	}
+	click("下降一级并试画正方形")
+	click("取消试画")
+	if a.centerContactZ.Peek() != base || a.contactZ.Peek() >= 0 || len(packets) != 1 {
+		t.Fatal("canceled review changed contact or moved head")
+	}
+	a.machineZ.Set(1.425)
+	tt.Frame()
+	click("下降一级并试画正方形")
+	if a.contactZ.Peek() != 1.4 || math.Abs(a.probeBase()-1.35) > 1e-9 {
+		t.Fatalf("trial %.3f center %.3f", a.contactZ.Peek(), a.probeBase())
+	}
+	a.penHeightsConfirmed.Set(true)
+	click("确认接触并应用")
+	if len(packets) != 2 || a.penHeightsConfirmed.Peek() || math.Abs(a.penDownZ.Peek()-1.25) > 1e-9 || math.Abs(a.extraZ[0].Peek()-1.325) > 1e-9 {
+		t.Fatalf("review changed motion or derived wrong levels: %+v", a.settingsSnapshot())
+	}
+	a.switchPen(gel)
+	tt.Frame()
+	if a.penKind.Peek() != gel || a.appliedDepths.Peek() != saved.Depths || math.Abs(a.penDownZ.Peek()-1.25) > 1e-9 || len(packets) != 2 {
+		t.Fatal("shared contact or gel depth lost across switch")
 	}
 }
 
@@ -419,13 +475,19 @@ func TestContactRectangle(t *testing.T) {
 	a.machineZ.Set(1.2)
 	a.penUpZ.Set(1.8)
 	a.drawFeed.Set(4800)
-	a.levelBox.Set(levelMap{X: 110, Y: 100, W: 40, H: 70})
+	a.levelBox.Set(levelMap{X: 110, Y: 100, W: 67.99, H: 70})
 	tt.Frame()
-	if a.contactProblem() == "" {
+	a.moveContact(false)
+	if a.busy.Peek() || !tt.HasText("加宽至至少 68 mm") {
+		t.Fatal("narrow frame did not block overlapping trials")
+	}
+	a.levelBox.Set(levelMap{X: 110, Y: 100, W: 68, H: 70})
+	tt.Frame()
+	if a.contactReady() != "" || a.contactProblem() == "" {
 		t.Fatal("draw enabled away from start")
 	}
 	var confirmed contactSeries
-	for i, p := range []point{{110, 156}, {142, 156}, {142, 100}, {110, 100}, {126, 128}} {
+	for i, p := range []point{{119, 160.5}, {164, 160.5}, {164, 104.5}, {119, 104.5}, {149, 132.5}} {
 		if got := contactCorner(a.levelFrame(), i); got != p {
 			t.Fatalf("point %d: got %v, want %v", i, got, p)
 		}
@@ -453,16 +515,16 @@ func TestContactRectangle(t *testing.T) {
 			trials = 2
 		}
 		for trial := range trials {
-			click("下降 0.1 mm 并试画矩形")
+			click("下降 0.1 mm 并试画正方形")
 			z := float64(1100+i*25-trial*100) / 1000
-			want = fmt.Sprintf("G90 G1 Z%.3f F120 G1 X%.3f F4800 G1 Y%.3f G1 X%.3f G1 Y%.3f G0 Z1.800 F1200 M400", z, p.x+8, p.y+14, p.x, p.y)
+			want = fmt.Sprintf("G90 G1 Z%.3f F120 G1 X%.3f F2500 G1 Y%.3f G1 X%.3f G1 Y%.3f G0 Z1.800 F1200 M400", z, p.x+5, p.y+5, p.x, p.y)
 			if len(commands) != 1 || commands[0] != want || a.machineZ.Peek() != 1.8 || a.contactZ.Peek() != z {
 				t.Fatalf("point %d trial %d: %v %v %s", i, trial, commands, a.contactZ.Peek(), a.errorText.Peek())
 			}
 			commands = nil
 			confirmed.Z[i] = z
 		}
-		click("确认矩形完整")
+		click("确认正方形完整")
 		confirmed.Count++
 		if a.contacts.Peek() != confirmed || a.contactZ.Peek() >= 0 || len(commands) != 0 || a.penHeightsConfirmed.Peek() {
 			t.Fatalf("point %d: %v commands %v", i, a.contacts.Peek(), commands)
@@ -479,15 +541,15 @@ func TestContactRectangle(t *testing.T) {
 	if a.contacts.Peek() != (contactSeries{}) || a.contactReady() != "" {
 		t.Fatal("reset did not restart series")
 	}
-	a.machineX.Set(110)
-	a.machineY.Set(156)
+	a.machineX.Set(119)
+	a.machineY.Set(160.5)
 	a.contactZ.Set(.05)
 	tt.Frame()
 	if a.contactProblem() == "" {
 		t.Fatal("negative Z accepted")
 	}
 	a.contacts.Set(contactSeries{Count: 1, Z: [5]float64{1}})
-	a.levelBox.Set(levelMap{X: 109, Y: 100, W: 40, H: 70})
+	a.levelBox.Set(levelMap{X: 109, Y: 100, W: 68, H: 70})
 	tt.Frame()
 	if a.contactZ.Peek() >= 0 || a.contacts.Peek() != (contactSeries{}) {
 		t.Fatal("stale trial after frame move")

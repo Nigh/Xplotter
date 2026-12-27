@@ -341,7 +341,8 @@ func (a *appState) publishImport(version uint64, path string, img image.Image, t
 	a.rectWidth.Set(placement.Scale)
 	a.rectHeight.Set(placement.Scale)
 	// Publish the slot before either signal can synchronously notify observers.
-	a.layers = append(a.layers, artworkLayer{src: img})
+	a.nextLayerID++
+	a.layers = append(a.layers, artworkLayer{id: a.nextLayerID, src: img})
 	a.selection = map[int]bool{len(a.layers) - 1: true}
 	a.border.Set(imageBorder{linked: !isRectangle(img)})
 	a.selected.Set(len(a.layers) - 1)
@@ -375,18 +376,78 @@ func sameClipGeometry(a, b previewInput) bool {
 		x.ImageScale == y.ImageScale && x.PenWidth == y.PenWidth && x.MinStrokeMM == y.MinStrokeMM && x.ArcTolerance == y.ArcTolerance
 }
 
-// Each output stroke ends with a lift. Count XY travel between strokes only:
-// the approach to the work and the return home depend on the output mode.
-func previewMotion(v plotPreview) (lifts int, travelMM float64) {
-	var last point
-	for _, path := range v.Paths {
-		if lifts > 0 {
-			travelMM += math.Hypot(path[0].x-last.x, path[0].y-last.y)
+// Omit the initial approach and final return. A pen change visits the
+// machine center, which never moves with the artwork.
+func (v plotPreview) eachTravel(x, y, scale float64, visit func(point, point)) {
+	for i := 1; i < len(v.Paths); i++ {
+		prev, next := v.Paths[i-1], v.Paths[i]
+		if len(prev) == 0 || len(next) == 0 {
+			continue
 		}
-		last = path[len(path)-1]
-		lifts++
+		from := transformPreviewPoint(prev[len(prev)-1], v.Config, x, y, scale)
+		to := transformPreviewPoint(next[0], v.Config, x, y, scale)
+		if v.penIndex(i-1) != v.penIndex(i) {
+			home := point{plotHomeX, plotHomeY}
+			visit(from, home)
+			from = home
+		}
+		visit(from, to)
 	}
-	return lifts, travelMM
+}
+
+func previewMotion(v plotPreview) (lifts int, travelMM float64) {
+	v.eachTravel(0, 0, 0, func(a, b point) { travelMM += math.Hypot(b.x-a.x, b.y-a.y) })
+	return len(v.Paths), travelMM
+}
+
+func (c plotConfig) inkColor(index int, fallback s.Color) s.Color {
+	if c.inks == nil {
+		return fallback
+	}
+	return s.Hex(c.inks.pen(index).Hex)
+}
+
+// Component previews are in local path order, not necessarily grouped by pen.
+func drawInkPaths(p *ui.Painter, v plotPreview, bed previewBedLayout, x, y, scale float64, contours, hatches, fit bool, width float32, fallback s.Color) {
+	cfg := v.Config
+	n := 1
+	if len(v.PenIndices) != 0 {
+		n = len(cfg.inks.colors)
+	}
+	batches := make([][4][][2]float32, n)
+	for i := range v.Paths {
+		contour := i < len(v.ContourPaths)
+		if len(v.RegionIDs) > 0 {
+			contour = v.RegionIDs[i] == 0
+		}
+		if contour && !contours || !contour && !hatches {
+			continue
+		}
+		level := 0
+		if len(v.PathZ) > 0 {
+			for level+1 < cfg.Pressure.Count && v.PathZ[i] != cfg.pressureZ(level) {
+				level++
+			}
+		}
+		var arcs [][]fittedArc
+		if fit && i < len(v.ArcPaths) {
+			arcs = v.ArcPaths[i : i+1]
+		}
+		batch := &batches[v.penIndex(i)][level]
+		*batch = appendPreviewPaths(*batch, v.Paths[i:i+1], arcs, cfg, x, y, scale, bed)
+	}
+	for index, levels := range batches {
+		for level, points := range levels {
+			if len(points) == 0 {
+				continue
+			}
+			w := width
+			if cfg.Pressure.Count > 1 {
+				w *= float32(255-cfg.Pressure.Gray[level]) / 255
+			}
+			p.StrokePolyline(points, w, cfg.inkColor(index, fallback))
+		}
+	}
 }
 
 func (a *appState) resetPlayback() {
@@ -400,13 +461,14 @@ func (a *appState) advancePlayback() {
 	if a.preview.Peek().orderDirty && a.prepareShapeOutput(a.advancePlayback) {
 		return
 	}
-	ids := a.preview.Peek().RegionIDs
+	v := a.preview.Peek()
+	ids := v.RegionIDs
 	i := a.playEnd.Peek()
 	if i == len(ids) {
 		i = 0
 	}
 	end := i + 1
-	for end < len(ids) && ids[end] == ids[i] {
+	for end < len(ids) && ids[end] == ids[i] && v.penIndex(end) == v.penIndex(i) {
 		end++
 	}
 	a.playEnd.Set(end)

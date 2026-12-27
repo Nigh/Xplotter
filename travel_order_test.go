@@ -56,7 +56,7 @@ func TestTravelEscapesNearestEndpointDetour(t *testing.T) {
 				t.Fatal(err)
 			}
 			var out strings.Builder
-			if err := writeGCode(&out, job, false); err != nil {
+			if err := writeGCode(&out, job); err != nil {
 				t.Fatal(err)
 			}
 			_, tail, found := strings.Cut(out.String(), "G0 X142.500 Y128.000")

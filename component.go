@@ -136,7 +136,7 @@ func sameLocalScene(a, b *canvasScene) bool {
 func (in traceInput) components() componentCache {
 	scene := in.scene
 	if scene == nil {
-		scene = sceneFor([]artworkLayer{{src: in.image, pre: in.options.Preprocess, w: in.options.WidthMM, h: in.options.HeightMM}})
+		scene = sceneFor([]artworkLayer{{id: in.layerID, src: in.image, pre: in.options.Preprocess, w: in.options.WidthMM, h: in.options.HeightMM}})
 	}
 	var out componentCache
 	for _, group := range scene.components(in.options.PenWidthMM) {
@@ -258,6 +258,11 @@ func (c *componentTrace) compute(ctx context.Context, full *scaleCache) error {
 		r.ids, r.levels, r.tones = d.ids, d.levels, d.tones
 		if d.generate != nil {
 			c.details = d
+		} else if d.inks != nil {
+			r.inks, err = d.printableInks(ctx, c.scene, r.ids)
+			if err != nil {
+				return err
+			}
 		}
 		if d.mask != nil {
 			r.classes = ui.NewBitmap(d.mask)
@@ -298,6 +303,12 @@ func (cache componentCache) resolve(ctx context.Context, full *scaleCache) error
 		}
 		r := *c.result
 		r.Paths = append(slices.Clip(r.Paths[:r.ContourCount]), h...)
+		if c.details.inks != nil && (r.inks == nil || !slices.Equal(r.ids, ids)) {
+			r.inks, err = c.details.printableInks(ctx, c.scene, ids)
+			if err != nil {
+				return err
+			}
+		}
 		r.ids, r.levels, r.tones = ids, levels, tones
 		if mask != nil {
 			r.classes = ui.NewBitmap(mask)
@@ -323,6 +334,7 @@ func (cache componentCache) publish(scene *canvasScene) traceResult {
 		}
 		if len(cache) == 1 {
 			result.Paths, result.ContourCount, result.ids, result.levels = r.Paths, r.ContourCount, r.ids, r.levels
+			result.inks = r.inks
 		}
 	}
 	return result
@@ -364,7 +376,9 @@ func (a *appState) drawMovingParts(p *ui.Painter, bed previewBedLayout, offset p
 		groups = append(groups, sceneFor(shapes[i:i+1]))
 	}
 	for _, group := range groups {
-		index := slices.IndexFunc(parts, func(part plotComponent) bool { return sameLocalScene(group, part.scene) })
+		index := slices.IndexFunc(parts, func(part plotComponent) bool {
+			return group.layers[0].id == part.scene.layers[0].id && sameLocalScene(group, part.scene)
+		})
 		if index < 0 {
 			a.drawOriginals(p, bed, offset, group.layers)
 			continue
@@ -380,28 +394,6 @@ func (a *appState) drawMovingParts(p *ui.Painter, bed previewBedLayout, offset p
 		moved := bed
 		moved.x += float32(group.frame.x-part.frame.x) * bed.scale
 		moved.y -= float32(group.frame.y-part.frame.y) * bed.scale
-		var batches [4][][2]float32
-		for i, line := range sub.Paths {
-			contour := i < len(sub.ContourPaths)
-			if contour && !a.showContours.Peek() || !contour && !a.showHatches.Peek() {
-				continue
-			}
-			var arcs [][]fittedArc
-			if a.arcFitting.Peek() && i < len(sub.ArcPaths) {
-				arcs = sub.ArcPaths[i : i+1]
-			}
-			level := 0
-			if i < len(sub.PathZ) {
-				for level+1 < v.Config.Pressure.Count && sub.PathZ[i] != v.Config.pressureZ(level) {
-					level++
-				}
-			}
-			batches[level] = appendPreviewPaths(batches[level], [][]point{line}, arcs, v.Config, 0, 0, 0, moved)
-		}
-		for level, points := range batches {
-			if len(points) > 0 {
-				p.StrokePolyline(points, max(1, float32(v.Config.PenWidth)*bed.scale)*float32(255-v.Config.Pressure.Gray[level])/255, s.Hex("#173143"))
-			}
-		}
+		drawInkPaths(p, sub, moved, 0, 0, 0, a.showContours.Peek(), a.showHatches.Peek(), a.arcFitting.Peek(), max(1, float32(v.Config.PenWidth)*bed.scale), s.Hex("#173143"))
 	}
 }

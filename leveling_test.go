@@ -231,6 +231,19 @@ func TestLevelPanel(t *testing.T) {
 		t.Fatal("clear available during device task")
 	}
 	a.busy.Set(false)
+	a.waitingForPen.Set(true)
+	tt.Frame()
+	if tab, ok := tt.AccessByRole(ui.RoleTab, "笔压校准"); !ok || !tab.Disabled {
+		t.Fatal("calibration tab available while waiting for pen")
+	}
+	for _, label := range []string{"换纸调高", "验证笔压", "绘制图样", "清除校准数据"} {
+		if btn, ok := tt.AccessByRole(ui.RoleButton, label); !ok || !btn.Disabled {
+			t.Fatalf("%s available while waiting for pen", label)
+		}
+	}
+	a.clearCalibration()
+	checkMap(want)
+	a.waitingForPen.Set(false)
 	tt.Frame()
 	click("清除校准数据")
 	click("图像处理")
@@ -272,7 +285,7 @@ func TestContactPanel(t *testing.T) {
 			t.Setenv("XDG_CONFIG_HOME", dir)
 			base := 1.2
 			m := contactTestMap()
-			if err := saveCalibration(savedCalibration{Level: m, CenterContactZ: &base, Depths: depthSelection{Count: 2, Ticks: [4]int{20, 5}}}); err != nil {
+			if err := saveCalibration(savedCalibration{Level: m, DepthKind: brush, CenterContactZ: &base, Depths: depthSelection{Count: 2, Ticks: [4]int{20, 5}}}); err != nil {
 				t.Fatal(err)
 			}
 			var a *appState
@@ -319,9 +332,10 @@ func TestContactPanel(t *testing.T) {
 			if !hasProbe || !hasApply || apply.Bounds.Y <= probe.Bounds.Y {
 				t.Fatal("manual confirmation must follow the square trial")
 			}
-			if !tt.HasText(adjustContactTitle) || a.editorStatus.Get() != adjustContactTitle || a.exportUnavailableReason() != "单点试画请使用换纸调高面板" || len(a.preview.Get().Paths) != 0 || a.scanSnapshot() != (levelMap{}) || tt.HasText("上传 SD 卡并绘制") {
+			if !tt.HasText(adjustContactTitle) || a.editorStatus.Get() != adjustContactTitle || a.plotUnavailableReason() != "单点试画请使用换纸调高面板" || len(a.preview.Get().Paths) != 0 || a.scanSnapshot() != (levelMap{}) || tt.HasText("上传 SD 卡并绘制") {
 				t.Fatal("adjustment exposed drawing controls or output", tt.Texts())
 			}
+			tt.Scroll(ui.Point{X: 160, Y: 400}, 0, 2000)
 			typeValue("中心接触 Z mm", "0.15")
 			if btn, ok := tt.AccessByRole(ui.RoleButton, "应用中心接触 Z"); !ok || !btn.Disabled || !tt.HasText("调平后落笔 Z 超出") {
 				t.Fatal("unsafe draft accepted", tt.Texts())
@@ -334,6 +348,7 @@ func TestContactPanel(t *testing.T) {
 			if a.centerContactZ.Get() != 1.35 || a.penDownZ.Get() != 1.25 || a.busy.Get() || a.homed.Get() {
 				t.Fatal("offline application failed", a.errorText.Get())
 			}
+			tt.Scroll(ui.Point{X: 160, Y: 400}, 0, -2000)
 			typeValue("试画起点 X mm", "12.345")
 			typeValue("试画起点 Y mm", "36.512")
 			if a.probePoint() != (point{12.345, 36.512}) || !tt.HasText("部分高度使用外推值") {
@@ -366,15 +381,17 @@ func TestContactPanel(t *testing.T) {
 			if a.probePoint() != start || !strings.Contains(a.status.Get(), "超出绘制区") {
 				t.Fatal("out-of-range click")
 			}
-			a.exporting.Set(true)
+			a.sdActive.Set(true)
 			tt.Frame()
 			tt.ClickAt(at(point{80, 80}))
 			if btn, ok := tt.AccessByRole(ui.RoleButton, "应用中心接触 Z"); !ok || !btn.Disabled || a.probePoint() != start {
 				t.Fatal("editing while locked")
 			}
-			a.exporting.Set(false)
+			a.sdActive.Set(false)
 			tt.Frame()
+			tt.Scroll(ui.Point{X: 160, Y: 400}, 0, 2000)
 			typeValue("中心接触 Z mm", "1.500")
+			tt.Scroll(ui.Point{X: 160, Y: 400}, 0, -2000)
 			click("录入与选档")
 			if a.contactDraft.Get() != 1.35 {
 				t.Fatal("retained draft on exit")
@@ -422,8 +439,57 @@ func TestLevelFrameDrag(t *testing.T) {
 	}
 }
 
+func TestPenLevelFrameRestore(t *testing.T) {
+	// A saved legacy pattern at the upper edge must keep its original samples.
+	m := levelMap{X: 5, Y: 181, W: 246, H: 70, BaseZ: 1}
+	for i := range m.Counts {
+		m.Counts[i] = 5 + i%5
+	}
+	base := m.contact(point{plotHomeX, plotHomeY})
+	saved := savedCalibration{Level: m, DepthKind: gel, Depths: depthSelection{Count: 1}, CenterContactZ: &base}
+	a, tt, _ := contactTester(t, &saved, func(string) error { t.Error("pen switch sent motion"); return nil })
+	for _, kind := range []penKind{brush, gel} {
+		a.switchPen(kind)
+		tt.Frame()
+		got, box := a.level.Peek(), a.levelFrame()
+		if got != m || a.lastLevel.Peek() != m || got.sample(0) != (point{8, 244.6}) || got.correction(point{60, 70}) != m.correction(point{60, 70}) {
+			t.Fatalf("%s changed saved samples: %+v", kind, got)
+		}
+		if !box.valid() || box.Wide != (kind == brush) || box.Y+box.H != 251 || kind == brush && box.H != 140 || kind == gel && box.H != 70 {
+			t.Fatalf("%s draft not fitted to bed: %+v", kind, box)
+		}
+	}
+}
+
+func TestPenWideFrameDrag(t *testing.T) {
+	a, tt, _, settle := previewEditor(t)
+	a.switchPen(brush)
+	a.editorTab.Set(1)
+	settle()
+	bed := a.previewBed(a.canvas.Bounds(), 256)
+	at := func(x, y float64) ui.Point {
+		xy := previewPoint(point{x, y}, bed.x, bed.y, bed.scale, bed.size)
+		return ui.Point{X: xy[0], Y: xy[1]}
+	}
+	m := a.levelFrame()
+	tt.Drag(at(m.X+m.W, m.Y+m.H), at(m.X+10, m.Y+50))
+	settle()
+	box := a.levelFrame()
+	if !box.Wide || !box.valid() || box.W != 40 || box.H != 140 {
+		t.Fatalf("brush minimum: %+v", box)
+	}
+	tt.Drag(at(box.X+20, box.Y+70), at(240, 240))
+	settle()
+	box = a.levelFrame()
+	if !box.valid() || box.Y != 111 || box.X != 211 {
+		t.Fatalf("brush moved outside bed: %+v", box)
+	}
+}
+
 func TestContactBaseOutput(t *testing.T) {
 	a, tt, _, settle := previewEditor(t)
+	a.switchPen(brush)
+	settle()
 	m := contactTestMap()
 	d := depthSelection{Count: 2, Ticks: [4]int{20, 5}}
 	a.rememberLevel(m)
@@ -477,15 +543,13 @@ func TestContactBaseOutput(t *testing.T) {
 		if err != nil || job.Level == nil || *job.Level != m {
 			t.Fatalf("leveled job: %v, map %+v", err, job.Level)
 		}
-		for _, standalone := range []bool{false, true} {
-			var out strings.Builder
-			if err := writeGCode(&out, job, standalone); err != nil {
-				t.Fatal(err)
-			}
-			for _, cmd := range want {
-				if !strings.Contains(out.String(), cmd) {
-					t.Fatalf("standalone=%v: missing %q", standalone, cmd)
-				}
+		var out strings.Builder
+		if err := writeGCode(&out, job); err != nil {
+			t.Fatal(err)
+		}
+		for _, cmd := range want {
+			if !strings.Contains(out.String(), cmd) {
+				t.Fatalf("missing %q", cmd)
 			}
 		}
 	}
@@ -529,6 +593,8 @@ func TestContactBaseRejected(t *testing.T) {
 	if a.levelActive() || a.centerContactZ.Peek() >= 0 || a.trialZ() != 1 {
 		t.Fatal("manual height replaced without a map")
 	}
+	a.switchPen(brush)
+	settle()
 	m := contactTestMap()
 	a.rememberLevel(m)
 	for i, n := range m.Counts {
@@ -571,6 +637,9 @@ func TestContactBaseRejected(t *testing.T) {
 
 func TestLevelPressureRegistration(t *testing.T) {
 	a, tt, _, settle := previewEditor(t)
+	a.switchPen(brush)
+	a.zResolution.Set(.025)
+	settle()
 	m := levelMap{X: 5, Y: 5, W: 206, H: 200}
 	for i := range m.Counts {
 		m.Counts[i] = 4 + 2*(i%5)
@@ -622,7 +691,7 @@ func TestLevelPressureRegistration(t *testing.T) {
 		t.Fatalf("verification: %v", err)
 	}
 	var out strings.Builder
-	if err := writeGCode(&out, verify, false); err != nil || !strings.Contains(out.String(), "G1 X") {
+	if err := writeGCode(&out, verify); err != nil || !strings.Contains(out.String(), "G1 X") {
 		t.Fatalf("verification output: %v", err)
 	}
 	a.editorTab.Set(0)
@@ -634,7 +703,7 @@ func TestLevelPressureRegistration(t *testing.T) {
 	job := plotJob{Config: cfg, Paths: [][]point{line, line}, PathZ: []float64{cfg.PenDownZ, cfg.pressureZ(1)}}
 	a.levelJob(&job)
 	out.Reset()
-	if err := writeGCode(&out, job, false); err != nil {
+	if err := writeGCode(&out, job); err != nil {
 		t.Fatal(err)
 	}
 	for _, z := range []string{"G1 Z1.070 ", "G1 Z1.175 "} {
@@ -646,7 +715,7 @@ func TestLevelPressureRegistration(t *testing.T) {
 	job = plotJob{Config: cfg, Paths: [][]point{line}}
 	a.levelJob(&job)
 	out.Reset()
-	if err := writeGCode(&out, job, false); err != nil || !strings.Contains(out.String(), "G1 Z1.070 ") {
+	if err := writeGCode(&out, job); err != nil || !strings.Contains(out.String(), "G1 Z1.070 ") {
 		t.Fatalf("single pressure: %v %s", err, out.String())
 	}
 }

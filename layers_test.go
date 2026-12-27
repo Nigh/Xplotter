@@ -380,7 +380,7 @@ func TestBorderSnapshotAndOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	var data bytes.Buffer
-	if err := writeGCode(&data, job, false); err != nil {
+	if err := writeGCode(&data, job); err != nil {
 		t.Fatal(err)
 	}
 	if len(v.ContourPaths) != 2 || !strings.Contains(data.String(), "G1 X43.000 Y62.000") || !strings.Contains(data.String(), "G1 X9.000 Y16.000") {

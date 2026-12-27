@@ -30,18 +30,24 @@ func checkColdGeometry(t *testing.T, parts []plotComponent, hot plotPreview) {
 		t.Fatal(err)
 	}
 	if exact.orderDirty || !reflect.DeepEqual(exact.Paths, cold.Paths) || !reflect.DeepEqual(exact.ArcPaths, cold.ArcPaths) ||
-		!slices.Equal(exact.PathZ, cold.PathZ) || !slices.Equal(exact.RegionIDs, cold.RegionIDs) ||
+		!slices.Equal(exact.PathZ, cold.PathZ) || !slices.Equal(exact.RegionIDs, cold.RegionIDs) || !slices.Equal(exact.PenIndices, cold.PenIndices) ||
 		exact.SegmentsBefore != cold.SegmentsBefore || exact.SegmentsAfter != cold.SegmentsAfter || exact.OutSegments != cold.OutSegments {
-		t.Fatal("ordered paths, pressure, regions, arcs or counts differ from cold preparation")
+		t.Fatal("ordered paths, pressure, regions, pen assignments, arcs or counts differ from cold preparation")
 	}
 	output := func(v plotPreview) string {
 		job, err := newPlotJob(v, true)
 		if err != nil {
 			t.Fatal(err)
 		}
-		var buf bytes.Buffer
-		if err := writeGCode(&buf, job, false); err != nil {
+		batches, err := job.colorBatches()
+		if err != nil {
 			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		for _, batch := range batches {
+			if err := writeGCode(&buf, batch); err != nil {
+				t.Fatal(err)
+			}
 		}
 		return buf.String()
 	}

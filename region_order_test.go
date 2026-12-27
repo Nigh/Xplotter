@@ -13,7 +13,7 @@ import (
 	"testing"
 )
 
-func TestRegionOrderingSurvivesClipAndExport(t *testing.T) {
+func TestRegionOrderingSurvivesClipAndOutput(t *testing.T) {
 	cfg := defaultPlotConfig()
 	cfg.PenDownZ = 1
 	cfg.MinStrokeMM = .5
@@ -36,7 +36,7 @@ func TestRegionOrderingSurvivesClipAndExport(t *testing.T) {
 			t.Fatal(err)
 		}
 		var buf bytes.Buffer
-		if err := writeGCode(&buf, job, true); err != nil {
+		if err := writeGCode(&buf, job); err != nil {
 			t.Fatal(err)
 		}
 		remaining := buf.String()

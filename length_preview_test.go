@@ -104,7 +104,7 @@ func TestLengthPreviewDoesNotChangeJob(t *testing.T) {
 			t.Fatal(e)
 		}
 		var out bytes.Buffer
-		if e = writeGCode(&out, job, false); e != nil {
+		if e = writeGCode(&out, job); e != nil {
 			t.Fatal(e)
 		}
 		return out.String()

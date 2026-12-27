@@ -7,8 +7,6 @@ import (
 	"image"
 	"image/color"
 	"math"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +17,9 @@ import (
 
 func TestLayerTranslationReuse(t *testing.T) {
 	a, tt, stats, settle := previewEditor(t)
+	a.switchPen(brush)
+	a.penWidth.Set(.6)
+	a.penDownZ.Set(1)
 	a.pressureCount.Set(2)
 	a.adaptivePressure.Set(true)
 	a.showClasses.Set(true)
@@ -135,7 +136,7 @@ func TestLayerTranslationReuse(t *testing.T) {
 			t.Fatal(e)
 		}
 		var buf bytes.Buffer
-		if e = writeGCode(&buf, job, false); e != nil {
+		if e = writeGCode(&buf, job); e != nil {
 			t.Fatal(e)
 		}
 		return buf.String()
@@ -215,12 +216,6 @@ func TestAdaptiveShapeOutputAndClassification(t *testing.T) {
 	var a *appState
 	tt := ui.NewTester(func() {
 		a = newAppState(ui.Current())
-		a.penDownZ.Set(1)
-		a.penWidth.Set(.6)
-		a.hatchAngle.Set(0)
-		a.hatchSpacing.Set(1)
-		a.pressureCount.Set(2)
-		a.showClasses.Set(true)
 		ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Stretch)).Children(func() {
 			ui.Column().Style(s.Width(330)).Children(func() { pressureControls(a) })
 			previewPanel(a)
@@ -230,6 +225,15 @@ func TestAdaptiveShapeOutputAndClassification(t *testing.T) {
 	}, 1200, 840)
 	defer tt.Close()
 	defer a.closeLife()
+	a.switchPen(brush)
+	tt.Frame()
+	a.penDownZ.Set(1)
+	a.penWidth.Set(.6)
+	a.hatchAngle.Set(0)
+	a.hatchSpacing.Set(1)
+	a.pressureCount.Set(2)
+	a.showClasses.Set(true)
+	tt.Frame()
 	img := image.NewGray(image.Rect(0, 0, 100, 100))
 	for i := range img.Pix {
 		img.Pix[i] = 100
@@ -254,7 +258,7 @@ func TestAdaptiveShapeOutputAndClassification(t *testing.T) {
 		deadline := time.Now().Add(4 * time.Second)
 		for {
 			tt.Frame()
-			if !a.previewBusy.Peek() && !a.exporting.Peek() {
+			if !a.previewBusy.Peek() {
 				break
 			}
 			if time.Now().After(deadline) {
@@ -262,7 +266,7 @@ func TestAdaptiveShapeOutputAndClassification(t *testing.T) {
 			}
 			time.Sleep(time.Millisecond)
 		}
-		if msg := a.previewError.Peek() + a.editorError.Peek() + a.exportError.Peek(); msg != "" {
+		if msg := a.previewError.Peek() + a.editorError.Peek(); msg != "" {
 			t.Fatal(msg)
 		}
 	}
@@ -289,15 +293,19 @@ func TestAdaptiveShapeOutputAndClassification(t *testing.T) {
 	if sample(52) == sample(77) {
 		t.Fatal("pressure areas use same color")
 	}
-	out := filepath.Join(dir, "mixed.gcode")
-	a.exportTo(func() (string, error) { return out, nil })
+	a.prepareShapeOutput(nil)
 	settle()
-	data, err := os.ReadFile(out)
+	job, err := a.currentJob()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Contains(data, []byte("G1 Z1.050")) || !bytes.Contains(data, []byte("X87.000 Y70.000")) {
-		t.Fatal("export missing pressure or rectangle")
+	var out bytes.Buffer
+	if err := writeGCode(&out, job); err != nil {
+		t.Fatal(err)
+	}
+	data := out.Bytes()
+	if !bytes.Contains(data, []byte("G1 Z1.100")) || !bytes.Contains(data, []byte("X87.000 Y70.000")) {
+		t.Fatal("output missing pressure or rectangle")
 	}
 	if len(a.preview.Peek().HatchPaths) >= len(v.HatchPaths) {
 		t.Fatal("no clearance for overlapping horizontal rectangle edges")
@@ -360,7 +368,7 @@ func TestContactReadOnlyArtwork(t *testing.T) {
 	layer := a.activeLayer()
 	a.editorTab.Set(1)
 	settle()
-	if len(a.preview.Get().Paths) != 0 || a.exportUnavailableReason() == "" || a.outlineBounds.Get() != ([5]point{}) {
+	if len(a.preview.Get().Paths) != 0 || a.plotUnavailableReason() == "" || a.outlineBounds.Get() != ([5]point{}) {
 		t.Fatal("read-only artwork became a job")
 	}
 	edge := point{140, 95}
@@ -533,7 +541,7 @@ func TestCanvasSelectionRectangleAndScan(t *testing.T) {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
-	if err := writeGCode(&buf, job, false); err != nil {
+	if err := writeGCode(&buf, job); err != nil {
 		t.Fatal(err)
 	}
 	for _, z := range []string{"G1 Z1.000", "G1 Z1.025", "G1 Z1.400"} {

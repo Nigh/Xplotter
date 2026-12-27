@@ -201,7 +201,7 @@ func TestPreprocessColorPreview(t *testing.T) {
 			t.Fatal(err)
 		}
 		var buf bytes.Buffer
-		if err = writeGCode(&buf, job, false); err != nil {
+		if err = writeGCode(&buf, job); err != nil {
 			t.Fatal(err)
 		}
 		return buf.String()

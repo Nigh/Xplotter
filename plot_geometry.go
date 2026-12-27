@@ -22,6 +22,7 @@ type plotGeometry struct {
 
 type placedGeometry struct {
 	trace   *traceResult
+	scene   *canvasScene
 	origin  point
 	local   *localGeometry
 	preview plotPreview // absolute, contours then hatches, no nested geometry
@@ -52,12 +53,48 @@ func (v plotPreview) reusableGroups(cfg plotConfig, bounds rect, count int, byRe
 		return nil, false
 	}
 	groups := v.geometry.groups
-	return groups, count > 0 && len(groups) == count && v.geometry.byRegion == byRegion && cfg.OutlineFirst == old.OutlineFirst
+	return groups, count > 0 && len(groups) == count && v.geometry.byRegion == byRegion &&
+		cfg.OutlineFirst == old.OutlineFirst && cfg.inks == old.inks
 }
 
 func (g placedGeometry) matches(part plotComponent) bool {
 	prev := g.preview.Config
 	return g.trace == part.trace && math.Abs(prev.ImageWidth-part.frame.w) <= 1e-9 && math.Abs(prev.ImageHeight-part.frame.h) <= 1e-9
+}
+
+// Two imports may share their trace but have different block overrides.
+// For a reused trace the local geometry already matches, so compare IDs only.
+func (g placedGeometry) sameInkLayers(part plotComponent, m *inkMapping) bool {
+	if g.scene == part.scene || m == nil || len(m.overrides) == 0 || part.trace.inks == nil {
+		return true
+	}
+	return g.scene != nil && part.scene != nil && slices.EqualFunc(g.scene.layers, part.scene.layers,
+		func(a, b artworkLayer) bool { return a.id == b.id })
+}
+
+func (l *localGeometry) penIndices(part plotComponent, m *inkMapping) ([]int, error) {
+	if m == nil || part.trace.inks == nil || len(l.ids) == 0 {
+		return nil, nil
+	}
+	byID := m.resolve(part)
+	if len(byID) == 0 {
+		return nil, nil
+	}
+	var pens []int
+	for i, id := range l.ids {
+		pen := byID[int32(id)]
+		if pen == 0 {
+			continue
+		}
+		if pen < 0 || pen >= len(m.colors) {
+			return nil, errPenAssignment
+		}
+		if pens == nil {
+			pens = make([]int, len(l.paths))
+		}
+		pens[l.contours+i] = pen
+	}
+	return pens, nil
 }
 
 // The UI may publish a placement synchronously only if no group needs
@@ -75,7 +112,8 @@ func (v plotPreview) canPlace(parts []plotComponent, cfg plotConfig, byRegion bo
 	for i, part := range parts {
 		f, group := part.frame, cached[i]
 		origin := point{f.x + offset.x, f.y + offset.y}
-		if !finite(origin.x) || !finite(origin.y) || !group.matches(part) || group.origin != origin && !group.canTranslate(origin, bounds, f) {
+		if !finite(origin.x) || !finite(origin.y) || !group.matches(part) || !group.sameInkLayers(part, cfg.inks) ||
+			group.origin != origin && !group.canTranslate(origin, bounds, f) {
 			return false
 		}
 	}
@@ -119,7 +157,8 @@ func prepareComponents(ctx context.Context, parts []plotComponent, cfg plotConfi
 				break
 			}
 		}
-		keepOrder = keepOrder && match == i
+		samePens := match >= 0 && old.inks == cfg.inks && cached[match].sameInkLayers(part, cfg.inks)
+		keepOrder = keepOrder && match == i && samePens
 		if match >= 0 {
 			*group = cached[match]
 			if group.origin != origin {
@@ -136,6 +175,7 @@ func prepareComponents(ctx context.Context, parts []plotComponent, cfg plotConfi
 			}
 		}
 		if group.local == nil {
+			samePens = false
 			group.trace, group.origin = part.trace, origin
 			if err := group.prepare(ctx, f, cfg, bounds); err != nil {
 				return plotPreview{}, err
@@ -145,7 +185,15 @@ func prepareComponents(ctx context.Context, parts []plotComponent, cfg plotConfi
 				changedCounts = changedCounts || prev.contours != group.local.contours || len(prev.paths) != len(group.local.paths)
 			}
 		}
+		group.scene = part.scene
 		l := group.local
+		if !samePens {
+			pens, err := l.penIndices(part, cfg.inks)
+			if err != nil {
+				return plotPreview{}, err
+			}
+			group.preview.PenIndices = pens
+		}
 		if len(l.ids) > 0 && (group.preview.RegionIDs == nil || !keepOrder) {
 			group.preview.RegionIDs = make([]int, len(l.paths))
 			for j, id := range l.ids {
@@ -512,10 +560,37 @@ func (g *placedGeometry) orient(ctx context.Context, c, h int, reversed []bool, 
 	return nil
 }
 
+// Stable counting sort preserves signed directions and each pen's tour.
+// Never overwrite order: a reclipped preview may still share the old slice.
+func groupByPen(order, pens []int, colors int) []int {
+	next := make([]int, colors)
+	sorted, last := true, 0
+	for _, index := range order {
+		pen := pens[strokeIndex(index)]
+		next[pen]++
+		sorted = sorted && pen >= last
+		last = pen
+	}
+	if sorted {
+		return order
+	}
+	total := 0
+	for i, count := range next {
+		next[i], total = total, total+count
+	}
+	out := make([]int, len(order))
+	for _, index := range order {
+		pen := pens[strokeIndex(index)]
+		out[next[pen]] = index
+		next[pen]++
+	}
+	return out
+}
+
 func (g *plotGeometry) preview(ctx context.Context, cfg plotConfig, dirty bool, reuse *plotPreview) (plotPreview, error) {
 	v := plotPreview{Config: cfg, geometry: g, orderDirty: dirty}
 	if reuse != nil {
-		v.RegionIDs, v.PathZ = reuse.RegionIDs, reuse.PathZ
+		v.RegionIDs, v.PathZ, v.PenIndices = reuse.RegionIDs, reuse.PathZ, reuse.PenIndices
 	}
 	n, contours := g.counts()
 	var lines [][]point
@@ -527,7 +602,7 @@ func (g *plotGeometry) preview(ctx context.Context, cfg plotConfig, dirty bool, 
 	}
 	v.ContourPaths, v.HatchPaths = lines[:contours:contours], lines[contours:]
 	v.ContourArcPaths, v.HatchArcPaths = arcs[:contours:contours], arcs[contours:]
-	var ids []int
+	var ids, pens []int
 	var heights []float64
 	c, h := 0, 0
 	for _, group := range g.groups {
@@ -543,6 +618,16 @@ func (g *plotGeometry) preview(ctx context.Context, cfg plotConfig, dirty bool, 
 				ids = make([]int, n)
 			}
 			copy(ids[contours+h:], p.RegionIDs[len(p.ContourPaths):])
+		}
+		if reuse == nil && p.PenIndices != nil {
+			if len(g.groups) == 1 {
+				pens = p.PenIndices
+			} else {
+				if pens == nil {
+					pens = make([]int, n)
+				}
+				copy(pens[contours+h:], p.PenIndices[len(p.ContourPaths):])
+			}
 		}
 		if reuse == nil && p.PathZ != nil {
 			if heights == nil {
@@ -570,6 +655,10 @@ func (g *plotGeometry) preview(ctx context.Context, cfg plotConfig, dirty bool, 
 	if heights != nil {
 		v.PathZ = make([]float64, n)
 	}
+	if pens != nil {
+		g.order = groupByPen(g.order, pens, len(cfg.inks.colors))
+		v.PenIndices = make([]int, n)
+	}
 	for i, index := range g.order {
 		if i&4095 == 0 && ctx.Err() != nil {
 			return plotPreview{}, ctx.Err()
@@ -581,6 +670,9 @@ func (g *plotGeometry) preview(ctx context.Context, cfg plotConfig, dirty bool, 
 		}
 		if heights != nil {
 			v.PathZ[i] = heights[j]
+		}
+		if pens != nil {
+			v.PenIndices[i] = pens[j]
 		}
 	}
 	return v, nil

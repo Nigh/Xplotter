@@ -1,9 +1,6 @@
 package main
 
-import (
-	"errors"
-	"fmt"
-)
+import "fmt"
 
 const (
 	levelMinW       = 40.0
@@ -17,19 +14,27 @@ type levelMap struct {
 	Counts                      [25]int // top row first, as seen on paper
 	BaseZ                       float64 // lowest (bottom) line of the printed ladder
 	Lines, StepTicks, SpanTicks int
+	Wide                        bool `json:"wide,omitempty"`
+}
+
+func levelMinHeight(wide bool) float64 {
+	if wide {
+		return 2 * levelMinH
+	}
+	return levelMinH
 }
 
 func (m levelMap) valid() bool {
 	b, _ := plotBounds(defaultPlotConfig())
 	if m.Lines == 0 {
-		if m.StepTicks != 0 || m.SpanTicks != 0 {
+		if m.Wide || m.StepTicks != 0 || m.SpanTicks != 0 {
 			return false
 		}
 	} else if m.Lines < 5 || m.Lines > maxLevelLines || m.StepTicks < 1 || m.StepTicks > 20 || m.SpanTicks > 18000 || m.SpanTicks < (m.Lines-1)*m.StepTicks || m.SpanTicks%m.StepTicks != 0 {
 		return false
 	}
 	if !inSettingsRange(m.BaseZ, 0, plotHomeZ-m.span()+1e-9) || !inSettingsRange(m.X, b.minX, b.maxX) || !inSettingsRange(m.Y, b.minY, b.maxY) ||
-		!inSettingsRange(m.W, levelMinW, b.maxX-m.X+1e-9) || !inSettingsRange(m.H, levelMinH, b.maxY-m.Y+1e-9) {
+		!inSettingsRange(m.W, levelMinW, b.maxX-m.X+1e-9) || !inSettingsRange(m.H, levelMinHeight(m.Wide), b.maxY-m.Y+1e-9) {
 		return false
 	}
 	for _, n := range m.Counts {
@@ -68,7 +73,7 @@ func (m *levelMap) height(p point) float64 {
 
 func levelPreview(cfg plotConfig, frame levelMap) (plotPreview, error) {
 	if !frame.valid() {
-		return plotPreview{}, errors.New("调平框须在绘制区内，且至少为 40 × 70 mm")
+		return plotPreview{}, fmt.Errorf("调平框须在绘制区内，且至少为 %.0f × %.0f mm", levelMinW, levelMinHeight(frame.Wide))
 	}
 	if err := validateConfig(cfg); err != nil {
 		return plotPreview{}, err
@@ -78,6 +83,10 @@ func levelPreview(cfg plotConfig, frame levelMap) (plotPreview, error) {
 	if err := validateDrawingHeights(check); err != nil {
 		return plotPreview{}, fmt.Errorf("调平最高 Z %.3f mm 不安全：%w", check.PenDownZ, err)
 	}
+	halfHeight := levelHalfHeight
+	if frame.Wide {
+		halfHeight *= 2
+	}
 	count := frame.lines()
 	n := 25 * count
 	v := plotPreview{Config: cfg, Paths: make([][]point, n), PathZ: make([]float64, n), ArcPaths: make([][]fittedArc, n), SegmentsBefore: n, SegmentsAfter: n}
@@ -86,7 +95,7 @@ func levelPreview(cfg plotConfig, frame levelMap) (plotPreview, error) {
 		p := frame.sample(i)
 		for j := range count {
 			k := i*count + j
-			y := p.y + levelHalfHeight - 2*levelHalfHeight*float64(j)/float64(count-1)
+			y := p.y + halfHeight - 2*halfHeight*float64(j)/float64(count-1)
 			half := levelHalfWidth
 			if (count-j)%5 != 0 {
 				half -= 1

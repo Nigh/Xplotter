@@ -110,6 +110,7 @@ func (d depthSelection) adjustedHeights(m levelMap, centerContactZ float64) ([4]
 }
 
 const missingContact = "底图已保留，无法安全反推，请设置中心接触 Z"
+const reselectPressure = "该笔型需重新选择笔压"
 
 func (a *appState) calibrationBlocker() string {
 	if a.calibrationLoadError == nil || a.scanning.Get() && a.calibrationMode.Get() == drawLadder {
@@ -120,6 +121,9 @@ func (a *appState) calibrationBlocker() string {
 	}
 	if a.levelActive() && a.centerContactZ.Get() < 0 {
 		return missingContact
+	}
+	if a.needsSelection.Get() {
+		return reselectPressure
 	}
 	return ""
 }
@@ -140,6 +144,9 @@ func (a *appState) calibrationProblem() string {
 		return "所有样本均未出墨，请调整最低 Z 后重测"
 	}
 	d := a.depths.Get()
+	if a.penKind.Get() == gel && d.Count != 1 {
+		return "请选择 1 档中性笔笔压"
+	}
 	base := a.calibrationBase(r.data)
 	if base < 0 && r.data == a.level.Get() {
 		return missingContact
@@ -155,7 +162,7 @@ func (a *appState) calibrationProblem() string {
 }
 
 func (a *appState) calibrationApplied() bool {
-	return a.entries.Get().data == a.level.Get() && a.depths.Get() == a.appliedDepths.Get()
+	return !a.needsSelection.Get() && !a.initialPressure.Get() && a.entries.Get().data == a.level.Get() && a.depths.Get() == a.appliedDepths.Get()
 }
 
 func (a *appState) calibrationHint() string {
@@ -189,11 +196,26 @@ func (a *appState) trialZ() float64 {
 	return a.penDownZ.Get() + m.correction(point{a.machineX.Get(), a.machineY.Get()})
 }
 
+// Validate the inactive pen only when the common surface or base changes.
+// A pressure that no longer fits must be reselected, never clipped.
+func (c *savedCalibration) checkOtherDepths() {
+	if c.OtherDepths.Count != 0 {
+		if _, err := c.OtherDepths.adjustedHeights(c.Level, *c.CenterContactZ); err != nil {
+			c.OtherDepths = depthSelection{}
+			c.OtherNeedsSelection = true
+		}
+	}
+}
+
 func (a *appState) persistCalibration(c savedCalibration) bool {
 	if err := saveCalibration(c); err != nil {
 		a.errorText.Set("保存校准数据失败：" + err.Error())
 		return false
 	}
+	a.storedCalibration = c
+	active, initial := c.activePen(a.penKind.Peek())
+	a.needsSelection.Set(active.NeedsSelection)
+	a.initialPressure.Set(initial)
 	a.errorText.Set("")
 	a.calibrationLoadError.Set("")
 	a.estimatedContact.Set(c.Estimated)
@@ -233,10 +255,30 @@ func (a *appState) applyContactBase(base float64) {
 		a.errorText.Set(err.Error())
 		return
 	}
-	if !a.persistCalibration(savedCalibration{Level: m, Depths: d, CenterContactZ: &base, RelativeOnly: a.relativeOnly.Get()}) {
+	c := a.storedCalibration.forPen(a.penKind.Peek())
+	c.Level, c.CenterContactZ, c.Estimated, c.MigratedUp = m, &base, false, nil
+	if !c.NeedsSelection && !a.initialPressure.Peek() {
+		c.Depths = d
+	}
+	if base != a.centerContactZ.Peek() {
+		c.checkOtherDepths()
+	}
+	// Keep the most recently applied pressure as owner while it remains valid.
+	if owner := a.storedCalibration.DepthKind; owner != "" && owner != c.DepthKind && c.OtherDepths.Count != 0 {
+		c = c.forPen(owner)
+	} else if !c.NeedsSelection && c.Depths.Count == 0 {
+		c.Depths = d
+	}
+	if !a.persistCalibration(c) {
 		return
 	}
-	if a.appliedDepths.Get().Count == 0 && a.calibrationApplied() {
+	if a.needsSelection.Peek() {
+		a.centerContactZ.Set(base)
+		a.contactDraft.Set(base)
+		a.status.Set(reselectPressure)
+		return
+	}
+	if a.appliedDepths.Peek().Count == 0 && a.depths.Peek().Count == 0 {
 		a.depths.Set(d)
 	}
 	a.setCalibratedHeights(base, d, z)
@@ -253,8 +295,14 @@ func (a *appState) applyCalibration() {
 	base := a.calibrationBase(m)
 	z, _ := d.heights(m, base)
 	same := m == a.level.Get()
-	if !a.persistCalibration(savedCalibration{Level: m, Depths: d, CenterContactZ: &base,
-		Estimated: same && a.estimatedContact.Get(), RelativeOnly: same && a.relativeOnly.Get()}) {
+	c := a.storedCalibration.forPen(a.penKind.Peek())
+	c.Level, c.Depths, c.CenterContactZ = m, d, &base
+	c.Cleared, c.NeedsSelection, c.MigratedUp = false, false, nil
+	c.Estimated, c.RelativeOnly = same && a.estimatedContact.Get(), same && a.relativeOnly.Get()
+	if !same {
+		c.checkOtherDepths()
+	}
+	if !a.persistCalibration(c) {
 		return
 	}
 	a.setCalibratedHeights(base, d, z)
@@ -266,6 +314,7 @@ func (a *appState) applyCalibration() {
 }
 
 func (a *appState) clearCalibration() {
+	other := a.storedCalibration.forPen(a.penKind.Peek().other())
 	if a.calibrationLocked() || !a.persistCalibration(savedCalibration{Cleared: true}) {
 		return
 	}
@@ -274,6 +323,11 @@ func (a *appState) clearCalibration() {
 	a.calibrationMode.Set(drawLadder)
 	a.contacts.Set(contactSeries{})
 	if a.levelActive() {
+		p := a.otherPen.Peek()
+		other.restore(&p)
+		p.Pressure.Count = 1
+		p.Pressure.ExtraZ = [3]float64{}
+		a.otherPen.Set(p)
 		a.pressureCount.Set(1)
 		for _, z := range a.extraZ {
 			z.Set(0)
@@ -286,5 +340,6 @@ func (a *appState) clearCalibration() {
 	for _, s := range a.levelCounts {
 		s.Set("")
 	}
-	a.status.Set("已清除校准数据，保留中心落笔 Z，请重新确认高度")
+	a.printedContacts = contactSeries{}
+	a.status.Set("已清除共用底图和两种笔的笔压，保留中心落笔 Z，请重新确认高度")
 }

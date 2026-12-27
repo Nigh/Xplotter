@@ -32,13 +32,18 @@ type printerSnapshot struct {
 	State                  string
 	StateAt                time.Time
 	LastError              string
-	cancelled              bool
+	cancelled, hmsAlarm    bool
 	manualStop, confirmed  bool
 	failReason, printError string
 }
 
 func (s printerSnapshot) idle() bool {
-	return s.State == "IDLE" || s.State == "FINISH" || s.State == "FAILED" && (s.cancelled || s.manualStop && s.confirmed)
+	return (s.State == "IDLE" || s.State == "FINISH") && !s.alarm() ||
+		s.State == "FAILED" && (s.cancelled || s.manualStop && s.confirmed)
+}
+
+func (s printerSnapshot) alarm() bool {
+	return s.hmsAlarm || s.printError != "" && s.printError != "0"
 }
 
 func (s printerSnapshot) fresh() bool {
@@ -433,13 +438,24 @@ func (p *printerClient) handleReport(data []byte) {
 	}
 	p.mu.Lock()
 	changed := false
+	// Status deltas can report an alarm without repeating gcode_state.
+	// Do not refresh the state timestamp or report number for those deltas.
+	if report.Print.HMS != nil {
+		alarm := strings.Join(strings.Fields(string(report.Print.HMS)), "") != "[]"
+		changed = alarm != p.snapshot.hmsAlarm
+		p.snapshot.hmsAlarm = alarm
+	}
+	if report.Print.PrintError != nil {
+		code := strings.Trim(string(report.Print.PrintError), `"`)
+		changed = changed || code != p.snapshot.printError
+		p.snapshot.printError = code
+	}
 	if report.Print.State != "" {
 		p.snapshot.State = strings.ToUpper(strings.TrimSpace(report.Print.State))
 		p.snapshot.failReason = strings.Trim(string(report.Print.FailReason), `"`)
-		p.snapshot.printError = strings.Trim(string(report.Print.PrintError), `"`)
 		// 0x0300400C means task cancelled. Require an explicit clear
 		// alarm list in the same report; never treat generic FAILED as idle.
-		clear := p.snapshot.State == "FAILED" && strings.Join(strings.Fields(string(report.Print.HMS)), "") == "[]"
+		clear := p.snapshot.State == "FAILED" && report.Print.HMS != nil && !p.snapshot.hmsAlarm && report.Print.PrintError != nil
 		p.snapshot.cancelled = clear && p.snapshot.failReason == "50348044" &&
 			(p.snapshot.printError == "0" || p.snapshot.printError == "50348044")
 		p.snapshot.manualStop = clear && p.snapshot.failReason == "" && p.snapshot.printError == "0"
@@ -451,8 +467,7 @@ func (p *printerClient) handleReport(data []byte) {
 		changed = true
 	}
 	if report.Print.State == "" && (p.snapshot.cancelled || p.snapshot.manualStop) &&
-		(report.Print.HMS != nil && strings.Join(strings.Fields(string(report.Print.HMS)), "") != "[]" ||
-			report.Print.PrintError != nil && strings.Trim(string(report.Print.PrintError), `"`) != p.snapshot.printError ||
+		(changed ||
 			report.Print.FailReason != nil && strings.Trim(string(report.Print.FailReason), `"`) != p.snapshot.failReason) {
 		p.snapshot.cancelled, p.snapshot.manualStop, p.snapshot.confirmed = false, false, false
 		changed = true

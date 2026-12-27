@@ -32,7 +32,7 @@ type pressureBreak struct {
 
 func regionHatches(ctx context.Context, r traceRaster, opt *traceOptions, contours [][]point, excluded []bool) ([][]point, []int, []uint8, error) {
 	var histogram hatchHistogram
-	regions, err := prepareHatchRegions(ctx, r, *opt, contours, excluded, &histogram)
+	regions, err := prepareHatchRegions(ctx, r, *opt, contours, excluded, &histogram, nil)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -44,7 +44,7 @@ func regionHatches(ctx context.Context, r traceRaster, opt *traceOptions, contou
 
 // Keep only immutable island data between scans. Generation can run again
 // with a different canvas-wide pressure mapping, even concurrently.
-func prepareHatchRegions(ctx context.Context, r traceRaster, opt traceOptions, contours [][]point, excluded []bool, histogram *hatchHistogram) (hatchRegions, error) {
+func prepareHatchRegions(ctx context.Context, r traceRaster, opt traceOptions, contours [][]point, excluded []bool, histogram *hatchHistogram, classes []uint8) (hatchRegions, error) {
 	if err := ctx.Err(); err != nil {
 		return hatchRegions{}, err
 	}
@@ -53,7 +53,7 @@ func prepareHatchRegions(ctx context.Context, r traceRaster, opt traceOptions, c
 		angles: []int8{0},
 	}
 	var err error
-	regions.directions, err = regions.label(ctx, r, opt, excluded)
+	regions.directions, err = regions.label(ctx, r, opt, excluded, classes)
 	if err == nil && opt.Mode == modeAnimeFlow && len(regions.directions) > 0 {
 		err = regions.tangentDirections(ctx, r, opt)
 	}
@@ -106,7 +106,7 @@ func (regions hatchRegions) generate(ctx context.Context, r traceRaster, opt tra
 	return paths, ids, levels, nil
 }
 
-func (h *hatchRegions) label(ctx context.Context, r traceRaster, opt traceOptions, excluded []bool) ([]int8, error) {
+func (h *hatchRegions) label(ctx context.Context, r traceRaster, opt traceOptions, excluded []bool, classes []uint8) ([]int8, error) {
 	for y := 1; y < r.h-1; y++ {
 		if y&31 == 0 && ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -156,7 +156,8 @@ func (h *hatchRegions) label(ctx context.Context, r traceRaster, opt traceOption
 				// Compare local luma and opponent colors, not the seed color:
 				// continuous shading stays connected across a smooth ramp.
 				for _, j := range [4]int{i - 1, i + 1, i - r.w, i + r.w} {
-					if h.labels[j] == -1 && math.Abs(r.lum[i]-r.lum[j]) <= 16 && !hatchColorsDiffer(r.pix[i], r.pix[j]) {
+					if h.labels[j] == -1 && (classes == nil || (classes[i] == classFill) == (classes[j] == classFill)) &&
+						math.Abs(r.lum[i]-r.lum[j]) <= 16 && !hatchColorsDiffer(r.pix[i], r.pix[j]) {
 						h.labels[j] = id
 						next = append(next, j)
 					}

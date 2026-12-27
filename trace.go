@@ -133,6 +133,8 @@ func (cache *scaleCache) trace(ctx context.Context, src image.Image, opt traceOp
 
 type traceDetails struct {
 	measure        bool
+	inks           *inkRegions
+	inkClasses     []uint8
 	histogram      hatchHistogram
 	generate       func(context.Context, pressureTones) ([][]point, []int, []uint8, image.Image, error)
 	vectorContours [][]point // Input for hatch clearance only; caller owns these paths.
@@ -244,7 +246,7 @@ func (cache *scaleCache) traceArtwork(ctx context.Context, src image.Image, opt 
 		opt.RegionAngle = "固定" // Per-pixel directions replace the per-island setting.
 	}
 	regional := opt.RegionAngle != "" && opt.RegionAngle != "固定"
-	if regional || opt.ProtectText || opt.OverrideClass != 0 || opt.ShowClasses || opt.StrokeStyle != "" && opt.StrokeStyle != "原样" {
+	if opt.MultiColor || regional || opt.ProtectText || opt.OverrideClass != 0 || opt.ShowClasses || opt.StrokeStyle != "" && opt.StrokeStyle != "原样" {
 		paths, excluded, classes, err = classifyStrokes(ctx, r, opt, paths)
 		if err != nil {
 			return nil, err
@@ -267,13 +269,30 @@ func (cache *scaleCache) traceArtwork(ctx context.Context, src image.Image, opt 
 	var levels []uint8
 	// Track islands before scheduling, even with a fixed angle. Ordering
 	// must never change the set of strokes that make up the drawing.
-	if hatching && (opt.RegionAngle != "" || excluded != nil || opt.Pressure.Count > 1) {
-		if details != nil && details.measure && opt.Adaptive && opt.Pressure.Count > 1 {
+	adaptive := opt.Adaptive && opt.Pressure.Count > 1
+	measure := adaptive && details != nil && details.measure
+	switch {
+	case hatching && (opt.MultiColor || measure):
+		var inkClasses []uint8
+		if opt.MultiColor {
+			inkClasses = classes
+		}
+		var histogram *hatchHistogram
+		if measure {
 			details.histogram = hatchHistogram{}
-			regions, err := prepareHatchRegions(ctx, r, opt, contours, excluded, &details.histogram)
-			if err != nil {
-				return nil, err
-			}
+			histogram = &details.histogram
+		} else if adaptive {
+			histogram = new(hatchHistogram)
+		}
+		regions, prepErr := prepareHatchRegions(ctx, r, opt, contours, excluded, histogram, inkClasses)
+		if prepErr != nil {
+			return nil, prepErr
+		}
+		if opt.MultiColor && details != nil {
+			details.inks = &inkRegions{w: r.w, h: r.h, labels: regions.labels}
+			details.inkClasses = classes
+		}
+		if measure {
 			details.generate = func(ctx context.Context, tones pressureTones) ([][]point, []int, []uint8, image.Image, error) {
 				resolved := opt
 				resolved.Pressure = tones
@@ -293,14 +312,19 @@ func (cache *scaleCache) traceArtwork(ctx context.Context, src image.Image, opt 
 			}
 			return paths[:contourCount:contourCount], nil
 		}
-		hatch, ids, levels, err = regionHatches(ctx, r, &opt, contours, excluded)
-		if err != nil {
-			return nil, err
+		if adaptive {
+			opt.Pressure = histogram.tones(opt.Pressure)
 		}
-	} else if opt.Mode == modeRealisticSketch {
+		hatch, ids, levels, err = regions.generate(ctx, r, opt, contours)
+	case hatching && (opt.RegionAngle != "" || excluded != nil || opt.Pressure.Count > 1):
+		hatch, ids, levels, err = regionHatches(ctx, r, &opt, contours, excluded)
+	case opt.Mode == modeRealisticSketch:
 		hatch = crossHatchPaths(ctx, r, opt, contours)
-	} else if hatching {
+	case hatching:
 		hatch = hatchPaths(ctx, r, opt, contours)
+	}
+	if err != nil {
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -971,7 +995,7 @@ func scanDirectionalHatch(ctx context.Context, r traceRaster, opt traceOptions, 
 		if opt.MinStrokeMM > 0 {
 			a, b := project(line[0]), project(line[len(line)-1])
 			if length := math.Abs(b - a); length > 1e-7 && length < opt.MinStrokeMM {
-				if gray, ok := hatchMean(r, opt, line[0], line[1], clearanceMask, regions); ok {
+				if gray, ok := hatchMean(r, opt, line[0], line[1], clearanceMask, regions, id); ok {
 					short = append(short, shortHatch{line: line, id: id, level: level, gray: gray, lo: min(a, b), hi: max(a, b)})
 					return
 				}

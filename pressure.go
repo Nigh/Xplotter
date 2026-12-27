@@ -9,6 +9,41 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+type penKind string
+
+const (
+	gel   penKind = "gel"
+	brush penKind = "brush"
+)
+
+func (kind penKind) label() string {
+	if kind == brush {
+		return "秀丽笔"
+	}
+	return "中性笔"
+}
+
+func (kind penKind) maxLevels() int {
+	if kind == brush {
+		return 4
+	}
+	return 1
+}
+
+func (kind penKind) other() penKind {
+	if kind == brush {
+		return gel
+	}
+	return brush
+}
+
+func kindForLevels(n int) penKind {
+	if n > 1 {
+		return brush
+	}
+	return gel
+}
+
 // Only the gray anchors change hatch geometry. Heights are resolved after
 // clipping and ordering, so recalibrating a pen doesn't retrace the image.
 type pressureTones struct {
@@ -95,13 +130,23 @@ func (c plotConfig) checkPressure() error {
 }
 
 type pressureState struct {
-	adaptivePressure *ui.Signal[bool]
-	pressureCount    *ui.Signal[float64]
-	pressureGray     [4]*ui.Signal[float64]
-	extraZ           [3]*ui.Signal[float64]
+	penKind, pendingPen                          *ui.Signal[penKind]
+	updatingPen, needsSelection, initialPressure *ui.Signal[bool]
+	otherPen                                     *ui.Signal[penSettings]
+	beforeSwitch                                 appSettings
+	storedCalibration                            savedCalibration
+	printedContacts                              contactSeries
+	adaptivePressure                             *ui.Signal[bool]
+	pressureCount                                *ui.Signal[float64]
+	pressureGray                                 [4]*ui.Signal[float64]
+	extraZ                                       [3]*ui.Signal[float64]
 }
 
 func (a *appState) initPressure(settings appSettings) {
+	a.penKind = ui.NewSignal(settings.PenKind)
+	a.pendingPen = ui.NewSignal(penKind(""))
+	a.updatingPen = ui.NewSignal(false)
+	a.otherPen = ui.NewSignal(settings.OtherPen)
 	p := settings.Pressure
 	a.adaptivePressure = ui.NewSignal(settings.Adaptive)
 	a.pressureCount = ui.NewSignal(float64(p.Count))
@@ -111,31 +156,44 @@ func (a *appState) initPressure(settings appSettings) {
 	for i, z := range p.ExtraZ {
 		a.extraZ[i] = ui.NewSignal(z)
 	}
-	ui.Watch(a.pressureCount.Get, func(count, previous float64) {
+	type levels struct {
+		kind  penKind
+		count int
+	}
+	ui.Watch(func() levels {
+		return levels{a.penKind.Get(), a.pressureLevels()}
+	}, func(now, prev levels) {
+		if a.updatingPen.Peek() || now.kind != prev.kind || a.levelActive() {
+			return
+		}
 		// Preserve custom anchors when changing the number of levels.
-		auto := previous > 0 && count != previous
-		for i := 0; auto && i < int(previous); i++ {
-			auto = a.pressureGray[i].Peek() == pressureGrayAt(i, int(previous))
+		auto := true
+		for i := 0; auto && i < prev.count; i++ {
+			auto = a.pressureGray[i].Peek() == pressureGrayAt(i, prev.count)
 		}
 		if auto {
-			for i := range int(count) {
-				a.pressureGray[i].Set(pressureGrayAt(i, int(count)))
+			for i := range now.count {
+				a.pressureGray[i].Set(pressureGrayAt(i, now.count))
 			}
 		}
 		z := a.penDownZ.Peek()
-		for i := 1; i < int(count); i++ {
+		for i := 1; i < now.count; i++ {
 			next := a.extraZ[i-1]
-			if i >= int(previous) && next.Peek() <= z {
-				next.Set(min(256, math.Round((z+.05)*100)/100))
+			if i >= prev.count && next.Peek() <= z {
+				next.Set(min(256, commandZ(z+.1)))
 			}
 			z = next.Peek()
 		}
 	})
 }
 
+func (a *appState) pressureLevels() int {
+	return min(int(a.pressureCount.Get()), a.penKind.Get().maxLevels())
+}
+
 func (a *appState) pressureSettings() pressureProfile {
 	var p pressureProfile
-	p.Count = int(a.pressureCount.Get())
+	p.Count = a.pressureLevels()
 	for i, gray := range a.pressureGray {
 		p.Gray[i] = int(gray.Get())
 	}
@@ -146,10 +204,10 @@ func (a *appState) pressureSettings() pressureProfile {
 }
 
 func (a *appState) pressureTones() pressureTones {
-	if a.pressureCount == nil || a.scanning != nil && a.scanning.Get() && a.calibrationMode.Get() != verifyPressure || a.pressureCount.Get() == 1 {
+	if a.pressureCount == nil || a.scanning != nil && a.scanning.Get() && a.calibrationMode.Get() != verifyPressure || a.pressureLevels() == 1 {
 		return pressureTones{Count: 1}
 	}
-	t := pressureTones{Count: int(a.pressureCount.Get())}
+	t := pressureTones{Count: a.pressureLevels()}
 	for i, gray := range a.pressureGray {
 		if i < t.Count {
 			if a.adaptivePressure.Get() {
@@ -202,20 +260,27 @@ func estimatedContactWarning(a *appState) {
 
 func pressureControls(a *appState) {
 	ui.Show(func() bool { return !a.scanning.Get() && !a.levelActive() }, func() {
-		labeledNumber("笔压档数", a.pressureCount, 1, 4, 1, "单档使用统一落笔高度，多档按灰度选择排线笔压", nil)
-		labeledNumber("落笔 Z 高度 mm", a.penDownZ, 0, 256, .005, "第 1 档笔压最大，用于轮廓和最深排线", nil)
+		ui.Show(func() bool { return a.penKind.Get() == brush }, func() {
+			labeledNumber("笔压档数", a.pressureCount, 1, 4, 1, "单档使用统一落笔高度，多档按灰度选择排线笔压", nil)
+			labeledNumber("落笔 Z 高度 mm", a.penDownZ, 0, 256, .005, "第 1 档笔压最大，用于轮廓和最深排线", nil)
+		}, func() {
+			labeledNumber("绘制笔压（落笔 Z mm）", a.penDownZ, 0, 256, .005, "轮廓和排线使用同一落笔高度", nil)
+		})
 	})
 	estimatedContactWarning(a)
-	ui.Show(func() bool { return a.levelActive() && a.centerContactZ.Get() >= 0 }, func() {
+	ui.Show(func() bool { return a.levelActive() && a.centerContactZ.Get() >= 0 && !a.needsSelection.Get() }, func() {
 		ui.Text(func() string {
+			if a.initialPressure.Get() {
+				return fmt.Sprintf("共用底图 · 初始下压 0 mm · 中心落笔 Z %.3f mm", a.penDownZ.Get())
+			}
 			return fmt.Sprintf("已校准 %d 档 · 中心接触 Z %.3f mm · 最重档 Z %.3f mm\n笔压校准 · 换纸调高", a.appliedDepths.Get().Count, a.centerContactZ.Get(), a.penDownZ.Get())
 		}).Style(hintStyle)
 	})
-	ui.Show(func() bool { return !a.scanning.Get() && a.pressureCount.Get() > 1 }, func() {
+	ui.Show(func() bool { return !a.scanning.Get() && a.pressureLevels() > 1 }, func() {
 		ui.Text("轮廓用第 1 档。排线按最接近的灰度选档。Z 越低，笔压越大，颜色越深。").Style(hintStyle)
 		ui.Switch(a.adaptivePressure, "自适应笔压灰度").Tooltip("按当前画布的排线灰度分布自动选档，不改变落笔高度")
 		for i, gray := range a.pressureGray {
-			ui.Show(func() bool { return i < int(a.pressureCount.Get()) }, func() {
+			ui.Show(func() bool { return i < a.pressureLevels() }, func() {
 				if i > 0 {
 					ui.Show(func() bool { return !a.levelActive() }, func() {
 						labeledNumber(fmt.Sprintf("第 %d 档落笔 Z mm", i+1), a.extraZ[i-1], 0, 256, .005, "比上一档的 Z 高，笔压更轻", nil)

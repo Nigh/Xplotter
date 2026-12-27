@@ -11,6 +11,7 @@ import (
 const (
 	maxLevelLines = 20
 	depthTick     = .005
+	levelInsetX   = 4.0
 )
 
 // Maps saved before variable ladders used 17 lines at 0.025 mm.
@@ -40,7 +41,10 @@ func (m *levelMap) inset() (float64, float64) {
 	if m.Lines == 0 {
 		return 3, 6.4
 	}
-	return 4, 7
+	if m.Wide {
+		return levelInsetX, 14
+	}
+	return levelInsetX, 7
 }
 
 func (a *appState) scanRange() (levelMap, string) {
@@ -80,7 +84,14 @@ func (a *appState) scanDescription() string {
 	if msg != "" {
 		return msg
 	}
-	return fmt.Sprintf("每组 %d 条 · Z %.3f 至 %.3f mm。由高到低绘制，从下往上数，第 5、10、15、20 条加长。", m.lines(), m.BaseZ+m.span(), m.BaseZ)
+	// Distributing whole resolution units across the gaps yields at most two step sizes.
+	gaps := m.Lines - 1
+	small := (m.SpanTicks / m.StepTicks / gaps) * m.StepTicks
+	step := fmt.Sprintf("%.3f", float64(small)*depthTick)
+	if small*gaps != m.SpanTicks {
+		step += fmt.Sprintf("–%.3f", float64(small+m.StepTicks)*depthTick)
+	}
+	return fmt.Sprintf("每组 %d 条 · Z %.3f 至 %.3f mm · 步距 %s mm。由高到低绘制，从下往上数，每 5 条有一条加长线。", m.Lines, m.BaseZ+m.span(), m.BaseZ, step)
 }
 
 // A bilinear cell reaches its maximum at a corner. Include extrapolated edges
@@ -120,27 +131,31 @@ func (a *appState) watchLift() {
 		Z     [4]float64
 		Map   levelMap
 		Count int
+		Kind  penKind
 	}
-	initial := true
 	activeHeights := func() heights {
-		h := heights{Count: int(a.pressureCount.Get()), Map: a.level.Get()}
+		h := heights{Count: a.pressureLevels(), Map: a.level.Get(), Kind: a.penKind.Get()}
 		h.Z[0] = a.penDownZ.Get()
 		for i := 1; i < h.Count; i++ {
 			h.Z[i] = a.extraZ[i-1].Get()
 		}
 		return h
 	}
-	ui.Watch(activeHeights, func(h, _ heights) {
-		if initial {
-			initial = false
+	ui.Watch(activeHeights, func(h, prev heights) {
+		if prev.Count == 0 || a.updatingPen.Peek() {
 			return
 		}
-		a.penUpZ.Set(liftAbove(slices.Max(h.Z[:h.Count]) + h.Map.peakCorrection()))
+		up := liftAbove(slices.Max(h.Z[:h.Count]) + h.Map.peakCorrection())
+		if h.Kind != prev.Kind {
+			up = max(up, a.penUpZ.Peek())
+		}
+		a.penUpZ.Set(up)
 	})
 	type scan struct {
 		Active    bool
 		Low, High float64
 		Complete  bool
+		Kind      penKind
 	}
 	ui.Watch(func() scan {
 		if !a.scanning.Get() || a.calibrationMode.Get() != drawLadder {
@@ -150,8 +165,11 @@ func (a *appState) watchLift() {
 		if msg != "" {
 			return scan{}
 		}
-		return scan{true, m.BaseZ, m.BaseZ + m.span(), a.contacts.Get().Count == 5}
+		return scan{true, m.BaseZ, m.BaseZ + m.span(), a.contacts.Get().Count == 5, a.penKind.Get()}
 	}, func(v, prev scan) {
+		if a.updatingPen.Peek() {
+			return
+		}
 		if !v.Active {
 			if prev.Active && (!a.scanning.Peek() || a.calibrationMode.Peek() != drawLadder) {
 				h := activeHeights()
@@ -160,7 +178,7 @@ func (a *appState) watchLift() {
 			return
 		}
 		up := liftAbove(v.High)
-		if prev.Active || v.Complete || up > a.penUpZ.Peek() {
+		if prev.Active && prev.Kind == v.Kind || v.Complete || up > a.penUpZ.Peek() {
 			a.penUpZ.Set(up)
 		}
 		a.penHeightsConfirmed.Set(false)

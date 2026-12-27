@@ -143,7 +143,10 @@ func TestNativeViewKeepsMotionDisabledWithoutPrinter(t *testing.T) {
 	}
 	tt.Resize(1120, 720)
 	tt.SetScale(1.25)
-	if !tt.HasText("XPLOTTER") || !tt.HasText("落笔 Z 高度 mm") || !tt.HasText("抬笔 Z 高度 mm") || !tt.HasText("添加矩形") || tt.HasText("绘制边框（先画边框，再画内容）") {
+	if _, ok := tt.AccessByRole(ui.RoleButton, "导出 G-code"); ok {
+		t.Fatal("unexpected file export action")
+	}
+	if !tt.HasText("XPLOTTER") || !tt.HasText("绘制笔压（落笔 Z mm）") || !tt.HasText("抬笔 Z 高度 mm") || !tt.HasText("添加矩形") || tt.HasText("绘制边框（先画边框，再画内容）") {
 		t.Fatalf("native view lost controls after resize and scale: %v", tt.Texts())
 	}
 	clip, ok := tt.AccessByRole(ui.RoleCheckBox, "允许裁切")

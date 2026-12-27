@@ -106,7 +106,7 @@ func TestPreparePlotPreservesPaperOrientation(t *testing.T) {
 	}
 }
 
-func TestGCodeSafeTravelHomingAndNoExtrusion(t *testing.T) {
+func TestGCodeSafeTravelAndNoExtrusion(t *testing.T) {
 	cfg := defaultPlotConfig()
 	cfg.PenDownZ, cfg.CurrentZ, cfg.PenUpZ = 5.0, 5.0, 9
 	preview, err := preparePlot(context.Background(), [][]point{{{10, 10}, {20, 20}}, {{25, 30}, {35, 40}}}, cfg)
@@ -118,24 +118,14 @@ func TestGCodeSafeTravelHomingAndNoExtrusion(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	if err := writeGCode(&out, job, true); err != nil {
+	if err := writeGCode(&out, job); err != nil {
 		t.Fatal(err)
 	}
 	gcode := out.String()
-	if strings.Count(gcode, "M400 U1") != 2 {
-		t.Fatalf("standalone pause count = %d", strings.Count(gcode, "M400 U1"))
-	}
-	if !strings.Contains(gcode, "G28\nG90\nG0 Z90.000 F1200\nM400\nM400 U1") {
-		t.Fatal("standalone homing and second pause missing")
-	}
 	if !strings.Contains(gcode, "G1 Z5.000 F1200") {
 		t.Fatal("pen-down height missing")
 	}
-	var direct bytes.Buffer
-	if err := writeGCode(&direct, job, false); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(direct.String(), "G0 Z9.000 F1200") {
+	if !strings.Contains(gcode, "G0 Z9.000 F1200") {
 		t.Fatal("absolute pen-up Z missing")
 	}
 	for _, line := range strings.Split(gcode, "\n") {
@@ -192,7 +182,7 @@ func TestPreparePlotFitsCircularPathsAndEmitsArcs(t *testing.T) {
 		t.Fatal(err)
 	}
 	var output bytes.Buffer
-	if err := writeGCode(&output, job, false); err != nil {
+	if err := writeGCode(&output, job); err != nil {
 		t.Fatal(err)
 	}
 	arcMoves, linearMoves := 0, 0
@@ -210,7 +200,7 @@ func TestPreparePlotFitsCircularPathsAndEmitsArcs(t *testing.T) {
 
 	job.ArcFitting = false
 	var rawOutput bytes.Buffer
-	if err := writeGCode(&rawOutput, job, false); err != nil {
+	if err := writeGCode(&rawOutput, job); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(rawOutput.String(), "G2 ") || strings.Contains(rawOutput.String(), "G3 ") {
@@ -291,7 +281,7 @@ func TestNoisyArcKeepsEndpointsAndContinuousMotion(t *testing.T) {
 		t.Fatal(err)
 	}
 	var gcode bytes.Buffer
-	if err := writeGCode(&gcode, job, false); err != nil {
+	if err := writeGCode(&gcode, job); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Count(gcode.String(), "G2 X") != 1 || strings.Count(gcode.String(), "G1 X") != 1 {
@@ -470,7 +460,7 @@ func TestWriteGCodeDrawsOnlyContentAndReturnsToCenter(t *testing.T) {
 	cfg.PenDownZ, cfg.PenUpZ, cfg.CurrentZ = 5, 9, 5
 	job := plotJob{Config: cfg, Paths: [][]point{{{10, 10}, {20, 20}, {30, 30}}}}
 	var output bytes.Buffer
-	if err := writeGCode(&output, job, false); err != nil {
+	if err := writeGCode(&output, job); err != nil {
 		t.Fatal(err)
 	}
 	gcode := output.String()
@@ -485,14 +475,14 @@ func TestWriteGCodeDrawsOnlyContentAndReturnsToCenter(t *testing.T) {
 
 	cfg.PenUpZ = 240
 	var invalid bytes.Buffer
-	if err := writeGCode(&invalid, plotJob{Config: cfg, Paths: job.Paths}, false); err == nil || invalid.Len() != 0 {
+	if err := writeGCode(&invalid, plotJob{Config: cfg, Paths: job.Paths}); err == nil || invalid.Len() != 0 {
 		t.Fatal("unsafe final lift was accepted or partially written")
 	}
 
 	cfg = defaultPlotConfig()
 	cfg.PenDownZ, cfg.PenUpZ = 91, 95
 	var unsafeReturn bytes.Buffer
-	if err := writeGCode(&unsafeReturn, plotJob{Config: cfg, Paths: job.Paths}, false); err == nil || unsafeReturn.Len() != 0 {
+	if err := writeGCode(&unsafeReturn, plotJob{Config: cfg, Paths: job.Paths}); err == nil || unsafeReturn.Len() != 0 {
 		t.Fatal("return below pen-down height was accepted or partially written")
 	}
 }
@@ -632,7 +622,7 @@ func TestPlotPenUpHeightDoesNotInheritCurrentHeight(t *testing.T) {
 	cfg.PenDownZ, cfg.PenUpZ, cfg.CurrentZ = 5, 9, 104
 	job := plotJob{Config: cfg, Paths: [][]point{{{10, 10}, {20, 20}}}}
 	var output bytes.Buffer
-	if err := writeGCode(&output, job, false); err != nil {
+	if err := writeGCode(&output, job); err != nil {
 		t.Fatal(err)
 	}
 	gcode := output.String()
@@ -675,12 +665,10 @@ func TestPenClearanceOnlyRequiredForDrawing(t *testing.T) {
 		if (err == nil) != (up >= 90.5) {
 			t.Fatalf("job Z=%.2f: %v", up, err)
 		}
-		for _, standalone := range []bool{false, true} {
-			var buf bytes.Buffer
-			err = writeGCode(&buf, plotJob{Config: cfg, Paths: preview.Paths}, standalone)
-			if (err == nil) != (up >= 90.5) || (buf.Len() > 0) != (up >= 90.5) {
-				t.Fatalf("output Z=%.2f standalone=%t: %v, %d bytes", up, standalone, err, buf.Len())
-			}
+		var buf bytes.Buffer
+		err = writeGCode(&buf, plotJob{Config: cfg, Paths: preview.Paths})
+		if (err == nil) != (up >= 90.5) || (buf.Len() > 0) != (up >= 90.5) {
+			t.Fatalf("output Z=%.2f: %v, %d bytes", up, err, buf.Len())
 		}
 	}
 }
@@ -734,7 +722,7 @@ func TestPlotRejectsInvalidAndNonFiniteCoordinates(t *testing.T) {
 	}
 	job.Config.PenDownZ = 253
 	var out bytes.Buffer
-	if err := writeGCode(&out, job, false); err == nil || out.Len() != 0 {
+	if err := writeGCode(&out, job); err == nil || out.Len() != 0 {
 		t.Fatalf("invalid job wrote %d bytes, error %v", out.Len(), err)
 	}
 }
