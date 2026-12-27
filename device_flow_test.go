@@ -208,13 +208,13 @@ func TestCalibrationIsIndependentOfPlacement(t *testing.T) {
 	}
 }
 
-func TestOfflineExportAndOutlineReadiness(t *testing.T) {
+func TestDrawingOfflineAndOutlineReadiness(t *testing.T) {
 	a, tt := deviceTestState(t)
 	a.preview.Set(deviceTestPreview())
 	a.connected.Set(false)
 	tt.Frame()
-	if a.exportUnavailableReason() != "" || a.drawingUnavailableReason() == "" {
-		t.Fatal("offline export and motion gates must differ")
+	if a.plotUnavailableReason() != "" || a.drawingUnavailableReason() == "" {
+		t.Fatal("offline drawing must be blocked even for valid paths")
 	}
 	a.connected.Set(true)
 	a.confirmHome()
@@ -222,7 +222,7 @@ func TestOfflineExportAndOutlineReadiness(t *testing.T) {
 	a.penUpZ.Set(240)
 	tt.Frame()
 	a.penHeightsConfirmed.Set(true)
-	if a.outlineUnavailableReason() != "" || a.drawingUnavailableReason() == "" || a.exportUnavailableReason() == "" {
-		t.Fatal("inspection needs 10 mm headroom, drawing and export need 20 mm")
+	if a.outlineUnavailableReason() != "" || a.drawingUnavailableReason() == "" || a.plotUnavailableReason() == "" {
+		t.Fatal("inspection needs 10 mm headroom, drawing needs 20 mm")
 	}
 }

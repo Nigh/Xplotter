@@ -31,7 +31,7 @@ func TestHatchInterpolatesBothEndsWithoutMovingPressureBreaks(t *testing.T) {
 			t.Fatalf("wrong interpolated endpoints: %v", line)
 		}
 	}
-	regions, err := prepareHatchRegions(t.Context(), r, opt, nil, nil, nil)
+	regions, err := prepareHatchRegions(t.Context(), r, opt, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

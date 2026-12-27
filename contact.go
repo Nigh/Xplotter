@@ -23,9 +23,21 @@ var contactPoints = [...]struct {
 	{"左上", 0}, {"右上", 4}, {"右下", 24}, {"左下", 20}, {"中心", 12},
 }
 
+const (
+	contactFeed = 2500
+	// Leave 2 mm between the square and each neighboring ladder's longest tick.
+	contactOffsetX = levelHalfWidth + 2
+	contactMinW    = 2*levelInsetX + 4*(2*contactOffsetX+probeSideMM)
+)
+
 func contactCorner(m levelMap, index int) point {
-	c := m.sample(contactPoints[index].sample)
-	return point{math.Round((c.x-4)*1000) / 1000, math.Round((c.y-7)*1000) / 1000}
+	sample := contactPoints[index].sample
+	c := m.sample(sample)
+	x := c.x + contactOffsetX
+	if sample%5 == 4 {
+		x = c.x - contactOffsetX - probeSideMM
+	}
+	return point{math.Round(x*1000) / 1000, math.Round((c.y-probeSideMM/2.0)*1000) / 1000}
 }
 
 func (a *appState) invalidateContact() {
@@ -37,6 +49,9 @@ func (a *appState) contactReady() string {
 	mode := a.calibrationMode.Get()
 	if !a.scanning.Get() || mode != drawLadder && mode != adjustContact {
 		return "请进入校准图样页面"
+	}
+	if mode == drawLadder && a.levelBox.Get().W < contactMinW {
+		return fmt.Sprintf("请将校准框加宽至至少 %.0f mm，避免五点试画与刻度重叠", contactMinW)
 	}
 	if msg := a.motionBlockedReason(); msg != "" {
 		return msg
@@ -100,11 +115,18 @@ func (a *appState) contactProblem() string {
 	return ""
 }
 
+func (a *appState) contactDrawFeed() float64 {
+	if a.calibrationMode.Get() == adjustContact {
+		return a.drawFeed.Get()
+	}
+	return contactFeed
+}
+
 func (a *appState) contactStroke(p point) (string, float64, error) {
 	if p != (point{a.machineX.Get(), a.machineY.Get()}) {
 		return "", 0, errors.New("先定位至橙框起点，再用 Z 点动靠近纸面。")
 	}
-	up, feed := a.penUpZ.Get(), a.drawFeed.Get()
+	up := a.penUpZ.Get()
 	if a.contactZ.Get() < 0 && a.machineZ.Get() >= up {
 		return "", 0, errors.New("请用 Z 点动调整至刚好不触纸。若抬笔 Z 太低，请先调高。")
 	}
@@ -124,15 +146,14 @@ func (a *appState) contactStroke(p point) (string, float64, error) {
 		if err != nil {
 			return "", 0, err
 		}
-		return probeGCode(a.level.Get(), box, z, up, feed)
+		return probeGCode(a.level.Get(), box, z, up, a.contactDrawFeed())
 	}
 	if !validPenHeights(z, up, 256) {
 		return "", 0, fmt.Errorf("试画 Z %.3f mm，请将抬笔 Z 提高至至少 %.3f mm", z, z+.5)
 	}
-	if !inSettingsRange(feed, 60, maxDrawFeed) {
-		return "", 0, errors.New("绘制速度超出安全范围")
-	}
-	return fmt.Sprintf("G90\nG1 Z%.3f F120\nG1 X%.3f F%.0f\nG1 Y%.3f\nG1 X%.3f\nG1 Y%.3f\nG0 Z%.3f F1200\nM400", z, p.x+8, feed, p.y+14, p.x, p.y, up), 44, nil
+	code := fmt.Sprintf("G90\nG1 Z%.3f F120\nG1 X%.3f F%.0f\nG1 Y%.3f\nG1 X%.3f\nG1 Y%.3f\nG0 Z%.3f F1200\nM400",
+		z, p.x+probeSideMM, a.contactDrawFeed(), p.y+probeSideMM, p.x, p.y, up)
+	return code, 4 * probeSideMM, nil
 }
 
 // A probe is referenced to the selected corner, not the bed center. Modal
@@ -191,12 +212,13 @@ func contactControls(a *appState) {
 		}
 		return fmt.Sprintf("五点试画 · 第 %d/5 点 · %s", n+1, contactPoints[n].name)
 	}).Style(s.FontWeight(s.Semibold))
+	ui.Text(fmt.Sprintf("%d × %d mm 正方形 · %d mm/min", probeSideMM, probeSideMM, contactFeed)).Style(hintStyle)
 	contactMotionControls(a, false)
 	ui.Show(func() bool { return a.contactZ.Get() >= 0 }, func() {
 		ui.Text(func() string {
 			return fmt.Sprintf("本次 Z %.3f mm · 四边连续出墨后确认", a.contactZ.Get())
 		}).Style(hintStyle)
-		ui.PrimaryButton("确认矩形完整").Disabled(func() bool {
+		ui.PrimaryButton("确认正方形完整").Disabled(func() bool {
 			return a.calibrationLocked() || a.contactReady() != ""
 		}).OnClick(func() {
 			if a.calibrationLocked() || a.contactReady() != "" || a.contactZ.Peek() < 0 {
@@ -222,7 +244,7 @@ func contactMotionControls(a *appState, probe bool) {
 	ui.Button("抬笔并定位到试画起点").Disabled(func() bool {
 		return a.calibrationLocked() || a.contactReady() != "" || !inSettingsRange(a.penUpZ.Get(), .5, 256)
 	}).OnClick(func() { a.moveContact(false) })
-	label := "下降 0.1 mm 并试画矩形"
+	label := "下降 0.1 mm 并试画正方形"
 	if probe {
 		labeledNumber("试画下降步距 mm", a.probeStep, depthTick, .1, depthTick, "每次只下降一级，修改后从上次试画 Z 继续", a.calibrationLocked)
 		label = "下降一级并试画正方形"
@@ -257,8 +279,28 @@ func contactHistory(a *appState) {
 	}).OnClick(func() {
 		a.contactZ.Set(-1)
 		a.contacts.Set(contactSeries{})
+		a.printedContacts = contactSeries{}
 		a.penHeightsConfirmed.Set(false)
 		a.status.Set("五点试画已重置，请从左上开始")
+	})
+}
+
+func (a *appState) reviewContact() {
+	if a.calibrationLocked() || !a.level.Peek().valid() {
+		return
+	}
+	a.calibrationMode.Set(adjustContact)
+	a.editorTab.Set(1)
+}
+
+func contactReviewControls(a *appState) {
+	ui.Show(func() bool { return !a.scanning.Get() }, func() {
+		ui.Show(func() bool { return a.level.Get().valid() }, func() {
+			ui.Button("任意点复核接触 Z").Disabled(a.calibrationLocked).OnClick(a.reviewContact)
+			ui.Text("可跳过复核。进入页面不会移动设备。").Style(hintStyle)
+		}, func() {
+			ui.Text("复核接触 Z 需先校准底图，也可手动设置落笔 Z。").Style(hintStyle)
+		})
 	})
 }
 
@@ -321,7 +363,7 @@ func (a *appState) moveContact(draw bool) {
 		z = a.contactTarget()
 		endZ = commandZ(up)
 		code = stroke
-		seconds = (current-z)/2 + distance*60/a.drawFeed.Peek() + (endZ-z)/20
+		seconds = (current-z)/2 + distance*60/a.contactDrawFeed() + (endZ-z)/20
 	} else {
 		endZ = commandZ(endZ)
 		code = fmt.Sprintf("G90\nG0 Z%.3f F1200\nG0 X%.3f Y%.3f F3000\nM400", endZ, p.x, p.y)

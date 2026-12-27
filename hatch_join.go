@@ -49,6 +49,9 @@ func (first *shortHatch) join(lines []shortHatch, spacing float64, project func(
 			break
 		}
 		last := &lines[middle.next]
+		if opt.MultiColor && (first.id != middle.id || first.id != last.id) {
+			break
+		}
 		a := line[len(line)-1]
 		b, end := last.line[0], last.line[len(last.line)-1]
 		if reversed {
@@ -74,7 +77,7 @@ func (first *shortHatch) join(lines []shortHatch, spacing float64, project func(
 			}
 		}
 		if !ok || math.Abs(first.gray-last.gray) > 16 || math.Abs(first.gray-middle.gray) > 16 ||
-			!similarHatch(r, opt, a, b, clearance, regions, middle.gray) {
+			!similarHatch(r, opt, a, b, clearance, regions, first.id, middle.gray) {
 			break
 		}
 		if next == first.next {
@@ -98,6 +101,9 @@ func (first *shortHatch) join(lines []shortHatch, spacing float64, project func(
 // Rescue two remaining rows by centering a Z between them. Moving the
 // outer legs inward keeps the diagonal within 45° without extending the ink.
 func (first *shortHatch) pair(last *shortHatch, spacing float64, normal point, project func(point) float64, r traceRaster, opt traceOptions, clearance hatchMask, regions *hatchRegions) {
+	if opt.MultiColor && first.id != last.id {
+		return
+	}
 	gray := (first.gray + last.gray) / 2
 	a, b := first.line[0], first.line[1]
 	c, d := last.line[1], last.line[0]
@@ -115,8 +121,8 @@ func (first *shortHatch) pair(last *shortHatch, spacing float64, normal point, p
 		return point{p.x + normal.x*delta, p.y + normal.y*delta}
 	}
 	a, b, c, d = move(a, shift), move(b, shift), move(c, -shift), move(d, -shift)
-	if !similarHatch(r, opt, b, c, clearance, regions, gray) ||
-		shift > 0 && (!similarHatch(r, opt, a, b, clearance, regions, gray) || !similarHatch(r, opt, c, d, clearance, regions, gray)) {
+	if !similarHatch(r, opt, b, c, clearance, regions, first.id, gray) ||
+		shift > 0 && (!similarHatch(r, opt, a, b, clearance, regions, first.id, gray) || !similarHatch(r, opt, c, d, clearance, regions, first.id, gray)) {
 		return
 	}
 	first.line = []point{a, b, c, d}
@@ -124,17 +130,18 @@ func (first *shortHatch) pair(last *shortHatch, spacing float64, normal point, p
 	last.line = nil
 }
 
-func similarHatch(r traceRaster, opt traceOptions, a, b point, clearance hatchMask, regions *hatchRegions, gray float64) bool {
-	mean, ok := hatchMean(r, opt, a, b, clearance, regions)
+func similarHatch(r traceRaster, opt traceOptions, a, b point, clearance hatchMask, regions *hatchRegions, id int32, gray float64) bool {
+	mean, ok := hatchMean(r, opt, a, b, clearance, regions, id)
 	return ok && math.Abs(mean-gray) <= 16
 }
 
 // Walk every crossed cell, including both neighbors at a corner. Paper
 // and protected ink are hard boundaries even when the average is similar.
-func hatchMean(r traceRaster, opt traceOptions, a, b point, clearance hatchMask, regions *hatchRegions) (float64, bool) {
+func hatchMean(r traceRaster, opt traceOptions, a, b point, clearance hatchMask, regions *hatchRegions, id int32) (float64, bool) {
 	sum, count := 0.0, 0
 	allowed := func(i int) bool {
-		if r.lum[i] >= opt.WhiteThreshold || clearance.at(i) || regions != nil && !regions.active(i) {
+		if r.lum[i] >= opt.WhiteThreshold || clearance.at(i) ||
+			regions != nil && (!regions.active(i) || opt.MultiColor && regions.labels[i] != id) {
 			return false
 		}
 		sum += r.lum[i]

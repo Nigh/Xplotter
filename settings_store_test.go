@@ -41,6 +41,70 @@ func TestAppSettingsStoreRoundTrip(t *testing.T) {
 	}
 }
 
+func TestPenSettingsMigration(t *testing.T) {
+	for _, tc := range []struct {
+		data       string
+		calibrated int
+		kind       penKind
+	}{
+		{`{"pen_width":0.45}`, 0, gel},
+		{`{"pen_width":0.45}`, 2, brush},
+		{`{"pressure":{"count":2,"gray":[0,255],"extra_z":[0.2]}}`, 0, brush},
+		{`{"pen_kind":"brush"}`, 0, brush},
+		{`{"pen_kind":"gel"}`, 3, gel},
+		{`{"pen_kind":"unknown"}`, 0, ""},
+		{`{"pen_kind":"gel","pressure":{"count":2,"gray":[0,128],"extra_z":[0.2]}}`, 0, ""},
+		{`{"pen_kind":"brush","other_pen":{"pressure":{"count":2,"gray":[0,128],"extra_z":[0.2]}}}`, 0, ""},
+		{`{"pen_kind":"gel","other_pen":{"z_resolution":0.101}}`, 0, ""},
+	} {
+		s, err := decodeAppSettings([]byte(tc.data), tc.calibrated)
+		if tc.kind == "" {
+			if err == nil {
+				t.Fatal("accepted invalid pen profile", tc.data)
+			}
+			continue
+		}
+		if err != nil || s.PenKind != tc.kind || s.OtherPen != defaultPenSettings(tc.kind.other()) ||
+			s.ZResolution != defaultPenSettings(tc.kind).ZResolution || s.Pressure.Count == 2 && s.Pressure.Gray[1] != 128 {
+			t.Fatalf("migration %s: %+v %v", tc.data, s, err)
+		}
+	}
+}
+
+func TestPenDamagedCalibrationProfiles(t *testing.T) {
+	for _, key := range []string{"pressure_depths", "other_depths"} {
+		t.Run(key, func(t *testing.T) {
+			settings, path := calibrationStorePaths(t)
+			m := contactTestMap()
+			raw := map[string]any{
+				"drawing_level": m, "center_contact_z": 1.35, "depth_kind": brush,
+				"pressure_depths": depthSelection{Count: 2, Ticks: [4]int{20, 5}},
+				"other_depths":    depthSelection{Count: 1, Ticks: [4]int{10}},
+			}
+			raw[key] = map[string]any{"Count": 2, "Ticks": []int{20}}
+			if err := writeSettingsData(path, raw); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(settings, []byte("{"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			withStoredCalibration(t, func(a *appState, tt *ui.Tester) {
+				if a.penKind.Peek() != brush || a.level.Peek() != m || a.centerContactZ.Peek() != 1.35 || a.editorError.Peek() == "" {
+					t.Fatal("damaged ordinary settings lost shared calibration")
+				}
+				for _, kind := range []penKind{brush, gel} {
+					a.switchPen(kind)
+					tt.Frame()
+					damaged := (kind == brush) == (key == "pressure_depths")
+					if a.needsSelection.Peek() != damaged || (a.pressureProblem() != "") != damaged || (a.appliedDepths.Peek().Count == 0) != damaged {
+						t.Fatalf("wrong pressure status for %s: %q", kind, a.pressureProblem())
+					}
+				}
+			})
+		})
+	}
+}
+
 func TestAppSettingsMigrateRemovedModes(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "settings.json")
 	for _, tc := range []struct {
@@ -352,7 +416,7 @@ func TestCalibrationLegacyLiftUnsafe(t *testing.T) {
 			withStoredCalibration(t, func(a *appState, tt *ui.Tester) {
 				a.preview.Set(deviceTestPreview())
 				if !a.levelActive() || a.centerContactZ.Peek() >= 0 || a.calibrationLoadError.Peek() != "" ||
-					a.pressureProblem() == "" || a.exportUnavailableReason() == "" {
+					a.pressureProblem() == "" || a.plotUnavailableReason() == "" {
 					t.Fatal("missing contact did not block output with map retained")
 				}
 				a.applyContactBase(1.25)
@@ -385,7 +449,7 @@ func TestCalibrationLegacyDepths(t *testing.T) {
 	}
 	s := defaultAppSettings()
 	s.PenUpZ = .5
-	c.restore(&s)
+	c.restore(&s.penSettings)
 	if math.Abs(s.PenDownZ-.1) > 1e-12 || math.Abs(s.Pressure.ExtraZ[0]-.175) > 1e-12 || s.PenUpZ != .778 {
 		t.Fatalf("incorrect pressure or extrapolated lift: %+v", s)
 	}
@@ -482,7 +546,7 @@ func TestCalibrationRestart(t *testing.T) {
 			job := plotJob{Config: cfg, Paths: [][]point{line, line}, PathZ: []float64{cfg.PenDownZ, cfg.pressureZ(1)}}
 			a.levelJob(&job)
 			var out strings.Builder
-			if err := writeGCode(&out, job, true); err != nil || !strings.Contains(out.String(), "G1 Z1.300 ") ||
+			if err := writeGCode(&out, job); err != nil || !strings.Contains(out.String(), "G1 Z1.300 ") ||
 				!strings.Contains(out.String(), "G1 Z1.375 ") {
 				t.Fatalf("wrong compensated output after restart: %s %v", out.String(), err)
 			}
@@ -558,7 +622,7 @@ func TestCalibrationReadFailure(t *testing.T) {
 			}
 			withStoredCalibration(t, func(a *appState, tt *ui.Tester) {
 				a.preview.Set(deviceTestPreview())
-				if !strings.Contains(a.calibrationLoadError.Peek(), path) || a.exportUnavailableReason() == "" || a.levelActive() {
+				if !strings.Contains(a.calibrationLoadError.Peek(), path) || a.plotUnavailableReason() == "" || a.levelActive() {
 					t.Fatal("calibration read failure allowed unlevelled export")
 				}
 			})

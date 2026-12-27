@@ -74,18 +74,16 @@ func TestPressureFollowsClippingOrderingAndOutput(t *testing.T) {
 			t.Fatal(err)
 		}
 		preview.PathZ[0] = math.NaN()
-		for _, standalone := range []bool{false, true} {
-			var out strings.Builder
-			if err := writeGCode(&out, job, standalone); err != nil {
-				t.Fatal(err)
-			}
-			for _, line := range job.Paths {
-				p := line[0]
-				want := map[float64]float64{30: 1, 50: 2, 130: 1.25, 60: 1}[p.y]
-				move := fmt.Sprintf("G0 X%.3f Y%.3f F3000\nG1 Z%.3f F1200", p.x, p.y, want)
-				if !strings.Contains(out.String(), move) {
-					t.Fatalf("missing %q in %s", move, out.String())
-				}
+		var out strings.Builder
+		if err := writeGCode(&out, job); err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range job.Paths {
+			p := line[0]
+			want := map[float64]float64{30: 1, 50: 2, 130: 1.25, 60: 1}[p.y]
+			move := fmt.Sprintf("G0 X%.3f Y%.3f F3000\nG1 Z%.3f F1200", p.x, p.y, want)
+			if !strings.Contains(out.String(), move) {
+				t.Fatalf("missing %q in %s", move, out.String())
 			}
 		}
 	}
@@ -106,7 +104,7 @@ func TestPressurePathHeightSafetyAndDuration(t *testing.T) {
 			job.Config.PenUpZ = 95
 		}
 		var out strings.Builder
-		if err := writeGCode(&out, job, false); err == nil || out.Len() != 0 {
+		if err := writeGCode(&out, job); err == nil || out.Len() != 0 {
 			t.Fatalf("unsafe path heights %v reached printer", heights)
 		}
 	}
@@ -114,6 +112,8 @@ func TestPressurePathHeightSafetyAndDuration(t *testing.T) {
 
 func TestPressureSettingsAndConfirmation(t *testing.T) {
 	a, tt := deviceTestState(t)
+	a.switchPen(brush)
+	tt.Frame()
 	a.pressureCount.Set(3)
 	tt.Frame()
 	a.pressureGray[1].Set(100)

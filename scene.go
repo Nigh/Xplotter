@@ -12,6 +12,7 @@ import (
 )
 
 type artworkLayer struct {
+	id         uint64
 	src        image.Image
 	name       string
 	pre        preprocessOptions
@@ -36,6 +37,7 @@ func (l artworkLayer) outer() artworkLayer {
 }
 
 type sceneState struct {
+	nextLayerID                 uint64
 	layers                      []artworkLayer // Import order, back to front. Active layer uses live editor values.
 	traceSource                 traceInput
 	outputReady                 bool
@@ -89,6 +91,7 @@ func (a *appState) activeLayer() artworkLayer {
 	}
 	l := artworkLayer{src: src, name: a.imageName.Get(), pre: pre, x: a.imageX.Get(), y: a.imageY.Get(), w: w, h: h}
 	if len(a.layers) > 0 {
+		l.id = a.layers[a.selected.Get()].id
 		l.hidden = a.layers[a.selected.Get()].hidden
 		l.border = a.border.Get()
 	}
@@ -150,7 +153,9 @@ func (a *appState) deleteLayer() {
 		a.layers[n] = l
 		n++
 	}
+	a.updatingLayers = true
 	a.layers = slices.Delete(a.layers, n, len(a.layers))
+	a.pruneInks()
 	a.pruneThumbnails()
 	clear(a.selection)
 	if n > 0 {
@@ -158,7 +163,6 @@ func (a *appState) deleteLayer() {
 		a.activateLayer(nearest)
 		return
 	}
-	a.updatingLayers = true
 	a.selected.Set(0)
 	a.image.Set(nil)
 	a.imageName.Set("未导入图片")

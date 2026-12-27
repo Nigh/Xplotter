@@ -64,7 +64,7 @@ func TestHatchZConnection(t *testing.T) {
 				t.Fatal(err)
 			}
 			var code strings.Builder
-			if err := writeGCode(&code, job, true); err != nil {
+			if err := writeGCode(&code, job); err != nil {
 				t.Fatal(err)
 			}
 			z := "G1 Z1.000 "

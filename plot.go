@@ -16,6 +16,7 @@ var (
 	ErrNoPaths       = errors.New("no drawable paths")
 	ErrOutOfBounds   = errors.New("paths exceed safe drawing area")
 	ErrUnapprovedCut = errors.New("clipped paths require confirmation")
+	errPenAssignment = errors.New("画笔分配与路径不一致")
 )
 
 type point struct{ x, y float64 }
@@ -47,6 +48,7 @@ const (
 
 type traceOptions struct {
 	Adaptive                   bool
+	MultiColor                 bool
 	Pressure                   pressureTones
 	ContourPasses              int
 	StrokeStyle, RegionAngle   string
@@ -73,6 +75,7 @@ const (
 )
 
 type plotConfig struct {
+	inks                        *inkMapping
 	BedSize                     float64
 	CurrentX, CurrentY          float64
 	PaperX, PaperY              float64
@@ -165,6 +168,7 @@ type plotPreview struct {
 	geometry            *plotGeometry
 	orderDirty          bool
 	RegionIDs           []int
+	PenIndices          []int     // aligned with Paths; nil uses the default pen
 	Paths               [][]point // ordered printer positions used by drawing and travel preview
 	PathZ               []float64 // absolute pen-down Z in output order; nil uses PenDownZ
 	ArcPaths            [][]fittedArc
@@ -180,8 +184,16 @@ type plotPreview struct {
 	Config              plotConfig
 }
 
+func (v plotPreview) penIndex(i int) int {
+	if v.PenIndices == nil {
+		return 0
+	}
+	return v.PenIndices[i]
+}
+
 type plotJob struct {
 	Paths      [][]point // nozzle positions in machine millimetres
+	PenIndices []int
 	PathZ      []float64
 	ArcPaths   [][]fittedArc
 	Config     plotConfig
@@ -235,14 +247,95 @@ func newPlotJob(preview plotPreview, approveClipped bool) (plotJob, error) {
 	if err != nil {
 		return plotJob{}, err
 	}
-	job := plotJob{Config: preview.Config, Paths: clonePaths(preview.Paths), PathZ: slices.Clone(preview.PathZ), ArcPaths: cloneArcPaths(preview.ArcPaths), ArcFitting: true}
+	job := plotJob{
+		Config: preview.Config, Paths: preview.Paths, PenIndices: preview.PenIndices,
+		PathZ: preview.PathZ, ArcPaths: preview.ArcPaths, ArcFitting: true,
+	}
 	if err := validateJob(job); err != nil {
 		return plotJob{}, err
+	}
+	job.Paths = clonePaths(job.Paths)
+	job.PenIndices = slices.Clone(job.PenIndices)
+	job.PathZ = slices.Clone(job.PathZ)
+	job.ArcPaths = cloneArcPaths(job.ArcPaths)
+	if m := job.Config.inks; m != nil {
+		// Keep the physical pens, not the editor's assignment rules.
+		job.Config.inks = &inkMapping{colors: slices.Clone(m.colors)}
 	}
 	return job, nil
 }
 
+func (job plotJob) colorBatchCount() (int, error) {
+	if job.PenIndices == nil {
+		return 1, nil
+	}
+	m := job.Config.inks
+	if m == nil || len(job.PenIndices) != len(job.Paths) {
+		return 0, errPenAssignment
+	}
+	count, last := 0, -1
+	for _, pen := range job.PenIndices {
+		if pen < 0 || pen >= len(m.colors) || pen < last {
+			return 0, errPenAssignment
+		}
+		if pen != last {
+			count++
+			last = pen
+		}
+	}
+	return count, nil
+}
+
+// Each batch shares only its range of the frozen job. No placement or
+// ordering runs again after the operator changes pens.
+func (job plotJob) colorBatches() ([]plotJob, error) {
+	n := len(job.Paths)
+	if n == 0 {
+		return nil, ErrNoPaths
+	}
+	count, err := job.colorBatchCount()
+	if err != nil {
+		return nil, err
+	}
+	if err := validatePathZ(job.Config, job.PathZ, n); err != nil {
+		return nil, err
+	}
+	if job.ArcPaths != nil && len(job.ArcPaths) != n {
+		return nil, errors.New("圆弧与路径数量不一致")
+	}
+	out := make([]plotJob, count)
+	start := 0
+	for i := range out {
+		end := n
+		if i+1 < count {
+			end = start + 1
+			for job.PenIndices[end] == job.PenIndices[start] {
+				end++
+			}
+		}
+		b := job
+		b.Paths = job.Paths[start:end:end]
+		if job.PenIndices != nil {
+			b.PenIndices = job.PenIndices[start:end:end]
+		}
+		if job.ArcPaths != nil {
+			b.ArcPaths = job.ArcPaths[start:end:end]
+		}
+		if job.PathZ != nil {
+			b.PathZ = job.PathZ[start:end:end]
+		}
+		if i != 0 {
+			b.Config.CurrentX, b.Config.CurrentY, b.Config.CurrentZ = plotHomeX, plotHomeY, plotHomeZ
+		}
+		out[i], start = b, end
+	}
+	return out, nil
+}
+
 func validateConfig(c plotConfig) error {
+	if c.inks != nil && len(c.inks.colors) == 0 {
+		return errPenAssignment
+	}
 	values := []float64{c.BedSize, c.CurrentX, c.CurrentY, c.PaperX, c.PaperY, c.PaperWidth, c.PaperHeight, c.ImageX, c.ImageY, c.ImageWidth, c.ImageHeight, c.ImageScale, c.Margin, c.PenWidth, c.ArcTolerance, c.MinStrokeMM, c.PenDownZ, c.PenUpZ, c.CurrentZ, c.DrawFeed, c.TravelFeed, c.ZFeed}
 	for _, v := range values {
 		if !finite(v) {
@@ -370,6 +463,9 @@ func validateJob(job plotJob) error {
 		return err
 	}
 	if err := validateDrawingHeights(job.Config); err != nil {
+		return err
+	}
+	if _, err := job.colorBatchCount(); err != nil {
 		return err
 	}
 	if err := validatePathZ(job.Config, job.PathZ, len(job.Paths)); err != nil {
@@ -612,7 +708,7 @@ func angleOnArc(angle, startAngle, sweep float64) bool {
 	return delta <= -sweep+1e-9
 }
 
-func writeGCode(w io.Writer, job plotJob, standalone bool) error {
+func writeGCode(w io.Writer, job plotJob) error {
 	arcs, err := arcPathsForJob(job)
 	if err != nil {
 		return err
@@ -625,13 +721,6 @@ func writeGCode(w io.Writer, job plotJob, standalone bool) error {
 	finalZ := c.PenUpZ + finalPenLiftMM
 	lines := []string{"; Xplotter pen plot", "M104 S0", "M140 S0", "M106 S0", "M17", "G90"}
 	initialSafeZ := math.Max(c.CurrentZ, c.PenUpZ)
-	if standalone {
-		initialSafeZ = math.Max(90, c.PenUpZ)
-		if initialSafeZ > c.BedSize {
-			return fmt.Errorf("standalone safe Z exceeds bed limit")
-		}
-		lines = append(lines, "M400 U1 ; Remove pen before homing", "G28", "G90", fmt.Sprintf("G0 Z%.3f F%.0f", initialSafeZ, c.ZFeed), "M400", "M400 U1 ; Secure drawing surface and reinstall pen at calibrated height")
-	}
 	for _, cmd := range lines {
 		if _, err := fmt.Fprintln(w, cmd); err != nil {
 			return err
@@ -1440,6 +1529,9 @@ func clonePaths(paths [][]point) [][]point {
 	return out
 }
 func cloneArcPaths(paths [][]fittedArc) [][]fittedArc {
+	if paths == nil {
+		return nil
+	}
 	out := make([][]fittedArc, len(paths))
 	for i := range paths {
 		out[i] = append([]fittedArc(nil), paths[i]...)

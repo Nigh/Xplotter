@@ -16,7 +16,10 @@ func TestCalibrationLadder(t *testing.T) {
 	}, 500, 550)
 	defer tt.Close()
 	defer a.closeLife()
-	a.rememberLevel(a.levelBox.Peek())
+	a.switchPen(brush)
+	tt.Frame()
+	// Historical 17-line sheets keep the original spacing and one-tick edits.
+	a.rememberLevel(levelMap{X: 28, Y: 28, W: 200, H: 200})
 	a.levelCounts[12].Set("10")
 	a.levelCounts[0].Set("12")
 	tt.Frame()
@@ -144,4 +147,83 @@ func TestCalibrationLadderSwitchPrintedScale(t *testing.T) {
 	if !tt.Checked("第 2 条线") || a.depths.Peek().Ticks[0] != 3 {
 		t.Fatalf("fine step does not match five-line scale: %+v", a.depths.Peek())
 	}
+}
+
+func TestPenLadderSelection(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("APPDATA", dir)
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	var a *appState
+	tt := ui.NewTester(func() {
+		a = newAppState(ui.Current())
+		calibrationLadder(a)
+	}, 560, 700)
+	defer tt.Close()
+	defer a.closeLife()
+	click := func(label string) {
+		t.Helper()
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+	}
+	disabled := func(label string) {
+		t.Helper()
+		if b, ok := tt.AccessNamed(label); !ok || !b.Disabled {
+			t.Fatalf("%q should be disabled: %+v", label, b)
+		}
+	}
+	if a.penKind.Peek() != gel {
+		t.Fatalf("new profile is %s", a.penKind.Peek())
+	}
+	m := a.levelFrame()
+	m.BaseZ = 1
+	a.rememberLevel(m)
+	for _, n := range a.levelCounts {
+		n.Set("10")
+	}
+	tt.Frame()
+	click("第 8 条线")
+	click("第 5 条线")
+	if d := a.depths.Peek(); d != (depthSelection{Count: 1, Ticks: [4]int{25}}) || !tt.Checked("第 5 条线") || tt.Checked("第 8 条线") || a.calibrationProblem() != "" {
+		t.Fatalf("second gel selection did not replace first: %+v", d)
+	}
+	click("第 5 条线")
+	a.applyCalibration()
+	if a.depths.Peek().Count != 0 || a.calibrationProblem() == "" || a.levelActive() {
+		t.Fatal("canceled selection applied")
+	}
+	click("第 8 条线")
+	a.applyCalibration()
+	tt.Frame()
+	a.switchPen(brush)
+	tt.Frame()
+	m, msg := a.scanRange()
+	if msg != "" || !m.Wide || m.StepTicks != 20 {
+		t.Fatalf("brush pattern: %+v %s", m, msg)
+	}
+	a.rememberLevel(m)
+	a.levelCounts[12].Set("5")
+	a.zResolution.Set(.025) // Changing the next scan cannot change this printed sheet.
+	tt.Frame()
+	click("第 5 条线")
+	click("第 3 条线")
+	click("第 2 条线")
+	click("第 1 条线")
+	if d := a.depths.Peek(); d != (depthSelection{Count: 4, Ticks: [4]int{80, 60, 40, 0}}) {
+		t.Fatalf("brush levels: %+v", d)
+	}
+	disabled("第 4 条线")
+	disabled("第 1 档加压")
+	disabled("第 2 档减压")
+	click("第 3 条线")
+	click("第 3 档加压")
+	if d := a.depths.Peek(); d != (depthSelection{Count: 3, Ticks: [4]int{80, 60, 20}}) {
+		t.Fatalf("brush adjustment ignored printed resolution: %+v", d)
+	}
+	// Older saved depths need not be multiples of this pattern's step.
+	a.depths.Set(depthSelection{Count: 3, Ticks: [4]int{51, 40, 29}})
+	tt.Frame()
+	disabled("第 2 档减压")
+	disabled("第 2 档加压")
 }

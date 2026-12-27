@@ -1,10 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"image"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -62,7 +61,7 @@ func TestRunningSDAllowsEditingButNotMotion(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	for _, label := range []string{"导入图片", "右转 90°", "适配纸张", "导出 G-code", "暂停 SD", "继续 SD", "停止", "恢复纸面定位"} {
+	for _, label := range []string{"导入图片", "右转 90°", "适配纸张", "暂停 SD", "继续 SD", "停止", "恢复纸面定位"} {
 		if button, ok := tt.AccessByRole(ui.RoleButton, label); !ok || button.Disabled {
 			t.Fatalf("%s blocked during SD drawing", label)
 		}
@@ -93,7 +92,7 @@ func TestRunningSDAllowsEditingButNotMotion(t *testing.T) {
 	}
 }
 
-func TestExportDuringDirectPauseKeepsSnapshotAndStop(t *testing.T) {
+func TestDirectPauseEditingKeepsSnapshotAndStop(t *testing.T) {
 	a, tt := deviceTestState(t)
 	a.confirmHome()
 	a.placementXY.Set(point{140, 130})
@@ -104,28 +103,21 @@ func TestExportDuringDirectPauseKeepsSnapshotAndStop(t *testing.T) {
 	a.directActive.Set(true)
 	a.toggleDirectPause()
 	a.runAsync("直绘已暂停", a.gate.wait)
-	path := filepath.Join(t.TempDir(), "next.gcode")
-	picker := make(chan struct{})
-	a.exportTo(func() (string, error) {
-		<-picker
-		return path, nil
-	})
+	job, err := a.currentJob()
+	if err != nil {
+		t.Fatal(err)
+	}
 	a.finishImport(0, "another.png", image.NewGray(image.Rect(0, 0, 40, 60)), nil)
 	a.drawFeed.Set(2400)
 	a.preview.Set(plotPreview{})
 	a.stopPlot()
-	close(picker)
 	drainDeviceTask(t, a, tt)
-	deadline := time.Now().Add(2 * time.Second)
-	for a.exporting.Peek() && time.Now().Before(deadline) {
-		tt.Frame()
-	}
-	data, err := os.ReadFile(path)
-	if err != nil || !strings.Contains(string(data), "G1 X50.000 Y50.000 F1200") {
-		t.Fatalf("wrong offline export after edit: %v / %s / %s", err, a.exportError.Peek(), data)
+	var data bytes.Buffer
+	if err := writeGCode(&data, job); err != nil || !strings.Contains(data.String(), "G1 X50.000 Y50.000 F1200") {
+		t.Fatalf("changed snapshot: %v / %s", err, data.String())
 	}
 	if a.directActive.Peek() || a.gate != nil || !strings.Contains(a.status.Peek(), "已取消直绘") || a.imageName.Peek() != "another.png" {
-		t.Fatalf("export took over direct stop or blocked import: %q", a.status.Peek())
+		t.Fatalf("edit took over direct stop or blocked import: %q", a.status.Peek())
 	}
 	a.forgetPosition()
 	if a.plotConfig().placementOffset() != (point{12, 2}) {
