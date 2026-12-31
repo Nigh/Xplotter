@@ -36,6 +36,13 @@ func (l artworkLayer) outer() artworkLayer {
 	return l
 }
 
+// Imported layers count up from one. Give their generated frames distinct
+// identities counting down, including while editing them as separate shapes.
+func (l artworkLayer) borderLayer() artworkLayer {
+	r := l.outer()
+	return artworkLayer{id: ^l.id, src: rectangleImage, x: r.x, y: r.y, w: r.w, h: r.h}
+}
+
 type sceneState struct {
 	nextLayerID                 uint64
 	layers                      []artworkLayer // Import order, back to front. Active layer uses live editor values.
@@ -80,16 +87,20 @@ func (a *appState) currentPreprocess() preprocessOptions {
 	}
 }
 
-func (a *appState) activeLayer() artworkLayer {
+func (a *appState) placedLayer(pre preprocessOptions) artworkLayer {
 	src := a.image.Get()
-	pre := a.currentPreprocess()
 	w, h := imageRatios(rotatedDimensions(src.Bounds().Dx(), src.Bounds().Dy(), pre.RotateSteps))
 	scale := a.imageScale.Get()
 	w, h = w*scale, h*scale
 	if isRectangle(src) {
 		w, h = a.rectWidth.Get(), a.rectHeight.Get()
 	}
-	l := artworkLayer{src: src, name: a.imageName.Get(), pre: pre, x: a.imageX.Get(), y: a.imageY.Get(), w: w, h: h}
+	return artworkLayer{src: src, pre: pre, x: a.imageX.Get(), y: a.imageY.Get(), w: w, h: h}
+}
+
+func (a *appState) activeLayer() artworkLayer {
+	l := a.placedLayer(a.currentPreprocess())
+	l.name = a.imageName.Get()
 	if len(a.layers) > 0 {
 		l.id = a.layers[a.selected.Get()].id
 		l.hidden = a.layers[a.selected.Get()].hidden
@@ -230,8 +241,7 @@ func (a *appState) snapshotScene() *canvasScene {
 		}
 		layers = append(layers, l)
 		if l.border.enabled {
-			r := l.outer()
-			layers = append(layers, artworkLayer{src: rectangleImage, x: r.x, y: r.y, w: r.w, h: r.h})
+			layers = append(layers, l.borderLayer())
 		}
 	}
 	return sceneFor(layers)
@@ -267,6 +277,12 @@ func (scene *canvasScene) mapCorrection(fix imageCorrection) imageCorrection {
 
 // Raster layers share one physical pixel grid. SVG and rectangles stay exact contours.
 func (scene *canvasScene) compose(ctx context.Context, opt traceOptions, tolerance float64, limit int) (image.Image, [][]point, error) {
+	return scene.composeLayers(ctx, opt, tolerance, limit, nil)
+}
+
+// Track spans by vector-layer order, not IDs: a trace can be reused for a
+// different import, and a full-size bitmap may bypass composition altogether.
+func (scene *canvasScene) composeLayers(ctx context.Context, opt traceOptions, tolerance float64, limit int, spans *[]vectorSpan) (image.Image, [][]point, error) {
 	f := scene.frame
 	size := image.Rect(0, 0, max(1, int(math.Round(4096*f.w/max(f.w, f.h)))), max(1, int(math.Round(4096*f.h/max(f.w, f.h)))))
 	side := min(limit, traceSide(size, opt))
@@ -281,7 +297,12 @@ func (scene *canvasScene) compose(ctx context.Context, opt traceOptions, toleran
 		if art := svgArtworkFromImage(l.src); art != nil {
 			local := opt
 			local.WidthMM, local.HeightMM, local.Preprocess = l.w, l.h, l.pre
-			paths, err := traceSVGPaths(ctx, *art, local, tolerance)
+			var span *vectorSpan
+			if spans != nil {
+				*spans = append(*spans, vectorSpan{passes: max(1, local.ContourPasses)})
+				span = &(*spans)[len(*spans)-1]
+			}
+			paths, err := traceSVGLayer(ctx, *art, local, tolerance, span)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -292,6 +313,9 @@ func (scene *canvasScene) compose(ctx context.Context, opt traceOptions, toleran
 				}
 			}
 			vectors = append(vectors, paths...)
+			if span != nil {
+				span.end = len(vectors)
+			}
 			continue
 		}
 		if canvas == nil {

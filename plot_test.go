@@ -654,7 +654,7 @@ func TestSimplifyKeepsClosedLoopShape(t *testing.T) {
 }
 
 func TestPenClearanceOnlyRequiredForDrawing(t *testing.T) {
-	for _, up := range []float64{89, 90, 90.49, 90.5, 91} {
+	for _, up := range []float64{89, 90, 90.099, 90.1, 90.49, 90.5, 91} {
 		cfg := defaultPlotConfig()
 		cfg.PenDownZ, cfg.PenUpZ = 90, up
 		preview, err := preparePlot(context.Background(), [][]point{{{10, 10}, {20, 20}}}, cfg)
@@ -662,12 +662,12 @@ func TestPenClearanceOnlyRequiredForDrawing(t *testing.T) {
 			t.Fatalf("preview Z=%.2f: %v", up, err)
 		}
 		_, err = newPlotJob(preview, false)
-		if (err == nil) != (up >= 90.5) {
+		if (err == nil) != (up >= 90.1) {
 			t.Fatalf("job Z=%.2f: %v", up, err)
 		}
 		var buf bytes.Buffer
 		err = writeGCode(&buf, plotJob{Config: cfg, Paths: preview.Paths})
-		if (err == nil) != (up >= 90.5) || (buf.Len() > 0) != (up >= 90.5) {
+		if (err == nil) != (up >= 90.1) || (buf.Len() > 0) != (up >= 90.1) {
 			t.Fatalf("output Z=%.2f: %v, %d bytes", up, err, buf.Len())
 		}
 	}

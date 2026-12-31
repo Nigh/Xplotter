@@ -6,7 +6,6 @@ import (
 	"math"
 	"slices"
 
-	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -200,6 +199,7 @@ func (c *componentTrace) compute(ctx context.Context, full *scaleCache) error {
 	stats, _ := ctx.Value(geometryStatsKey{}).(*geometryStats)
 	var raster image.Image
 	var vectors [][]point
+	var spans []vectorSpan
 	var err error
 	opt := c.opt
 	// Vectors inside a single image are clearance guides, not a reason to
@@ -222,7 +222,7 @@ func (c *componentTrace) compute(ctx context.Context, full *scaleCache) error {
 			stats.compose++
 		}
 		var composite image.Image
-		composite, vectors, err = scene.compose(ctx, opt, c.tolerance, 4096)
+		composite, vectors, err = scene.composeLayers(ctx, opt, c.tolerance, 4096, &spans)
 		if composite != nil {
 			raster = composite
 		}
@@ -230,7 +230,7 @@ func (c *componentTrace) compute(ctx context.Context, full *scaleCache) error {
 			return err
 		}
 	}
-	r := &traceResult{HasImage: true, Paths: vectors, ContourCount: len(vectors)}
+	r := &traceResult{HasImage: true, Paths: vectors, ContourCount: len(vectors), vectorSpans: spans}
 	if raster != nil {
 		small, err := scaleRaster(ctx, raster, 640, false, false)
 		if err != nil {
@@ -241,7 +241,7 @@ func (c *componentTrace) compute(ctx context.Context, full *scaleCache) error {
 			return err
 		}
 		r.underlay = ui.NewBitmap(underlay)
-		d := &traceDetails{measure: opt.Adaptive, vectorContours: vectors}
+		d := &traceDetails{measure: opt.Adaptive, vectorContours: vectors, scene: c.scene}
 		var n int
 		if stats != nil {
 			stats.trace++
@@ -255,14 +255,9 @@ func (c *componentTrace) compute(ctx context.Context, full *scaleCache) error {
 		}
 		r.Paths = append(vectors, lines...)
 		r.ContourCount += n
-		r.ids, r.levels, r.tones = d.ids, d.levels, d.tones
+		r.ids, r.levels, r.tones, r.inks = d.ids, d.levels, d.tones, d.inks
 		if d.generate != nil {
 			c.details = d
-		} else if d.inks != nil {
-			r.inks, err = d.printableInks(ctx, c.scene, r.ids)
-			if err != nil {
-				return err
-			}
 		}
 		if d.mask != nil {
 			r.classes = ui.NewBitmap(d.mask)
@@ -303,12 +298,6 @@ func (cache componentCache) resolve(ctx context.Context, full *scaleCache) error
 		}
 		r := *c.result
 		r.Paths = append(slices.Clip(r.Paths[:r.ContourCount]), h...)
-		if c.details.inks != nil && (r.inks == nil || !slices.Equal(r.ids, ids)) {
-			r.inks, err = c.details.printableInks(ctx, c.scene, ids)
-			if err != nil {
-				return err
-			}
-		}
 		r.ids, r.levels, r.tones = ids, levels, tones
 		if mask != nil {
 			r.classes = ui.NewBitmap(mask)
@@ -359,8 +348,7 @@ func (a *appState) drawMovingParts(p *ui.Painter, bed previewBedLayout, offset p
 			images = append(images, l)
 		}
 		if l.border.enabled {
-			f := l.outer()
-			border := artworkLayer{src: rectangleImage, x: f.x, y: f.y, w: f.w, h: f.h}
+			border := l.borderLayer()
 			if a.outputParts == nil {
 				shapes = append(shapes, border)
 			} else {
@@ -394,6 +382,6 @@ func (a *appState) drawMovingParts(p *ui.Painter, bed previewBedLayout, offset p
 		moved := bed
 		moved.x += float32(group.frame.x-part.frame.x) * bed.scale
 		moved.y -= float32(group.frame.y-part.frame.y) * bed.scale
-		drawInkPaths(p, sub, moved, 0, 0, 0, a.showContours.Peek(), a.showHatches.Peek(), a.arcFitting.Peek(), max(1, float32(v.Config.PenWidth)*bed.scale), s.Hex("#173143"))
+		drawInkPaths(p, sub, moved, 0, 0, 0, a.showContours.Peek(), a.showHatches.Peek(), a.arcFitting.Peek(), float32(v.Config.PenWidth)*bed.scale, inkView{})
 	}
 }

@@ -29,10 +29,19 @@ func TestInkTraceIslands(t *testing.T) {
 		}
 		return cache.publish(nil)
 	}
-	if r := run(); r.inks != nil || r.parts[0].trace.inks != nil {
-		t.Fatal("single-color trace retained assignment grid")
+	single := run()
+	if single.inks != nil || single.parts[0].trace.inks != nil {
+		t.Fatal("single-color trace retained assignment data")
 	}
-	opt.MultiColor = true
+	opt.HSL = &hslPalette{}
+	if r := run(); r.ContourCount != single.ContourCount || len(r.Paths) != r.ContourCount {
+		t.Fatal("empty palette must keep contours alone")
+	}
+	// The brightness adjustment moves both colors out of these ranges.
+	opt.HSL = &hslPalette{ranges: []hslRange{
+		{HMin: 350, HMax: 10, SMin: 90, SMax: 100, LMin: 49, LMax: 51},
+		{HMin: 110, HMax: 130, SMin: 90, SMax: 100, LMin: 25, LMax: 26},
+	}}
 	for _, adaptive := range []bool{false, true} {
 		if adaptive {
 			opt.Adaptive = true
@@ -40,26 +49,36 @@ func TestInkTraceIslands(t *testing.T) {
 		}
 		r := run()
 		inks := r.parts[0].trace.inks
-		if inks == nil || len(inks.source) != 3 || inks.idAt(.35, .5) != 0 {
-			t.Fatalf("adaptive=%v: expected three fill islands separated by paper", adaptive)
-		}
 		_, layer, _, _ := r.parts[0].scene.inkAt(.15, .5)
 		if layer != 8 {
 			t.Fatalf("wrong anchor layer %d", layer)
 		}
-		left, middle, right := inks.idAt(.15, .5), inks.idAt(.55, .5), inks.idAt(.8, .5)
-		if left == middle || inks.source[left] != (tracePixel{255, 0, 0}) || inks.source[middle] != inks.source[left] || inks.source[right] != (tracePixel{0, 130, 0}) {
-			t.Fatalf("adaptive=%v: islands %d, %d, %d; original colors %v", adaptive, left, middle, right, inks.source)
-		}
 		if len(r.ids) != len(r.Paths)-r.ContourCount || adaptive && len(r.ids) != len(r.levels) {
 			t.Fatalf("adaptive=%v: inconsistent hatch metadata", adaptive)
 		}
+		var islands [3]int
 		for i, line := range r.Paths[r.ContourCount:] {
+			id := r.ids[i]
 			for _, p := range line {
-				if p.x < 20 && int32(r.ids[i]) != left || p.x >= 20 && p.x < 40 && int32(r.ids[i]) != middle || p.x >= 40 && int32(r.ids[i]) != right {
-					t.Fatalf("adaptive=%v: line %v crosses island %d", adaptive, line, r.ids[i])
+				var area int
+				switch {
+				case p.x >= 2.5 && p.x < 17.5:
+					area = 0
+				case p.x >= 25 && p.x < 40:
+					area = 1
+				case p.x >= 40 && p.x < 55:
+					area = 2
+				default:
+					t.Fatalf("hatch on paper: %v", line)
 				}
+				if islands[area] != 0 && islands[area] != id || inks.rules[id] != [3]int{1, 1, 2}[area] {
+					t.Fatalf("adaptive=%v: line %v in island %d with rule %d", adaptive, line, id, inks.rules[id])
+				}
+				islands[area] = id
 			}
+		}
+		if slices.Contains(islands[:], 0) || islands[0] == islands[1] {
+			t.Fatalf("missing or merged islands: %v", islands)
 		}
 	}
 }
@@ -72,7 +91,8 @@ func TestInkRepeatedRasterAndText(t *testing.T) {
 	}
 	draw.Draw(img, image.Rect(25, 5, 55, 35), image.Black, image.Point{}, draw.Src)
 	opt := traceTestOptions(modeAnimeLineHatch)
-	opt.MultiColor, opt.HatchAngleDeg, opt.HatchSpacingMM = true, 90, .4
+	opt.HatchAngleDeg, opt.HatchSpacingMM = 90, .4
+	opt.HSL = &hslPalette{ranges: []hslRange{{HMax: 360, SMax: 100, LMax: 100}}}
 	opt.PenWidthMM, opt.Preprocess = .1, preprocessOptions{}
 	opt.WidthMM, opt.HeightMM = 30, 20
 	in := traceInput{image: img, layerID: 1, options: opt}
@@ -81,11 +101,18 @@ func TestInkRepeatedRasterAndText(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := cache[0].result
-	if r.inks.idAt(.1, .5) != 0 || r.inks.idAt(.23, .5) != 0 || r.inks.idAt(.7, .5) == 0 {
-		t.Fatal("text accepted as fill or fill lost")
+	onText := func(line []point) bool { return line[0].x < 10 }
+	if !slices.ContainsFunc(r.Paths[r.ContourCount:], onText) {
+		t.Fatal("unprotected text lost its hatches")
 	}
-	if !slices.ContainsFunc(r.Paths[r.ContourCount:], func(line []point) bool { return line[0].x < 10 }) {
-		t.Fatal("classification removed previously printable text hatches")
+	protected := in.components()
+	protected[0].opt.ProtectText = true
+	if err := protected.resolve(t.Context(), new(scaleCache)); err != nil {
+		t.Fatal(err)
+	}
+	p := protected[0].result
+	if len(p.ids) == 0 || slices.ContainsFunc(p.Paths[p.ContourCount:], onText) {
+		t.Fatal("text protection lost fill or allowed text hatches")
 	}
 	in.layerID = 2
 	next := in.components()
@@ -107,7 +134,11 @@ func TestInkAdaptiveRegeneration(t *testing.T) {
 	}
 	opt := traceTestOptions(modeAnimeLineHatch)
 	opt.WidthMM, opt.HeightMM, opt.HatchAngleDeg = 20, 20, 0
-	opt.MultiColor, opt.Adaptive = true, true
+	opt.Adaptive = true
+	opt.HSL = &hslPalette{ranges: []hslRange{
+		{HMax: 360, SMax: 100, LMax: 10},
+		{HMax: 360, SMax: 100, LMin: 10, LMax: 100},
+	}}
 	opt.Pressure = pressureTones{Count: 2, Gray: [4]int{0, 190}}
 	in := traceInput{image: img, layerID: 1, options: opt}
 	cache := in.components()
@@ -125,37 +156,32 @@ func TestInkAdaptiveRegeneration(t *testing.T) {
 	if !slices.Contains(before.levels, 0) || slices.Contains(before.levels, 1) || !slices.Contains(after.levels, 1) || slices.Contains(after.levels, 0) {
 		t.Fatalf("old and recomputed pressures: %v, %v", before.levels, after.levels)
 	}
-	for _, r := range []*traceResult{before, after} {
-		id := r.inks.idAt(.5, .5)
-		if id == 0 || r.inks.source[id] != (tracePixel{70, 70, 70}) || !slices.Contains(r.ids, int(id)) {
-			t.Fatalf("lost adaptive fill region %d", id)
+	for r, want := range map[*traceResult]int{before: 2, after: 2, next[1].result: 1} {
+		if len(r.ids) == 0 || slices.ContainsFunc(r.ids, func(id int) bool { return r.inks.rules[id] != want }) {
+			t.Fatalf("lost adaptive mapping to rule %d: ids %v", want, r.ids)
 		}
-	}
-	other := next[1].result.inks
-	if id := other.idAt(.5, .5); id == 0 || other.source[id] != (tracePixel{}) {
-		t.Fatal("black source mistaken for empty paper")
 	}
 }
 
-func TestInkNonFillAndShortHatches(t *testing.T) {
+func TestInkExcludedAndShortHatches(t *testing.T) {
 	r := solidHatchRaster()
 	opt := traceTestOptions(modeAnimeLineHatch)
 	opt.WidthMM, opt.HeightMM, opt.HatchAngleDeg = 10, 10, 0
-	opt.MultiColor, opt.PenWidthMM, opt.MinStrokeMM = true, .1, 1.1
-	classes, excluded := make([]uint8, len(r.lum)), make([]bool, len(r.lum))
-	for i := range classes {
+	opt.PenWidthMM, opt.MinStrokeMM = .1, 1.1
+	opt.HSL = &hslPalette{ranges: []hslRange{
+		{HMax: 360, SMax: 100, LMax: 13},
+		{HMax: 360, SMax: 100, LMin: 13, LMax: 100},
+	}}
+	excluded := make([]bool, len(r.lum))
+	for i := range excluded {
 		switch i % r.w {
-		case 5, 6:
-			classes[i] = classStroke
-		case 7, 8:
-			classes[i] = classText
+		case 5, 6, 7, 8:
+			r.setTone(i, tracePixel{34, 34, 34})
 		case 9:
 			excluded[i] = true
-		default:
-			classes[i] = classFill
 		}
 	}
-	regions, err := prepareHatchRegions(t.Context(), r, opt, nil, excluded, nil, classes)
+	regions, err := prepareHatchRegions(t.Context(), r, opt, nil, excluded, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,21 +194,21 @@ func TestInkNonFillAndShortHatches(t *testing.T) {
 	if row[4] == row[5] || row[5] != row[8] || !slices.Contains(ids, int(row[5])) || row[9] != 0 || row[10] == 0 || slices.Contains(ids, int(row[10])) {
 		t.Fatalf("labels %v, printed ids %v", row[:r.w], ids)
 	}
-	d := traceDetails{inks: &inkRegions{w: r.w, h: r.h, labels: regions.labels}, inkClasses: classes}
-	scene := sceneFor([]artworkLayer{{id: 1, src: image.NewGray(image.Rect(0, 0, 10, 10)), w: 10, h: 10}})
-	inks, err := d.printableInks(t.Context(), scene, ids)
-	if err != nil || len(inks.source) != 1 || inks.idAt(.2, .5) == 0 || inks.idAt(.6, .5) != 0 || inks.idAt(1, 1) != 0 {
-		t.Fatalf("non-fill or rejected hatch eligible for assignment: %v", err)
+	if regions.rules[row[4]] != 1 || regions.rules[row[5]] != 2 || regions.rules[row[10]] != 1 {
+		t.Fatalf("short stroke filtering changed rule assignments: %v", regions.rules)
 	}
 }
 
 func TestInkShortHatchBoundaries(t *testing.T) {
 	for _, rows := range []int{2, 3} {
 		r, opt := shortHatchFixture(rows)
-		opt.MultiColor = true
+		opt.HSL = &hslPalette{ranges: []hslRange{
+			{HMax: 360, SMax: 100, LMax: 13},
+			{HMax: 360, SMax: 100, LMin: 13, LMax: 100},
+		}}
 		for i := range r.pix {
 			if (i/r.w+14)/30 == 1 {
-				r.pix[i] = tracePixel{107, 0, 0} // Same luma as the gray rows.
+				r.setTone(i, tracePixel{34, 34, 34}) // Too close to split by local contrast.
 			}
 		}
 		paths, _, _, err := regionHatches(t.Context(), r, &opt, nil, nil)
@@ -203,8 +229,11 @@ func TestInkShortHatchBoundaries(t *testing.T) {
 		regions.angles = append(regions.angles, 0)
 		regions.labels[cell] = 2
 		for _, multi := range []bool{false, true} {
-			opt.MultiColor = multi
+			if multi {
+				opt.HSL = emptyHSL
+			}
 			_, ok := hatchMean(r, opt, point{.5, 9.5}, point{3.5, 6.5}, nil, &regions, 1)
+			opt.HSL = nil
 			if ok == multi {
 				t.Fatalf("cell %d: connector allowed=%v in multi-color=%v", cell, ok, multi)
 			}
@@ -215,11 +244,11 @@ func TestInkShortHatchBoundaries(t *testing.T) {
 func TestInkMovedHatchLeg(t *testing.T) {
 	r, opt := shortHatchFixture(2)
 	opt.HatchSpacingMM, opt.HeightMM, opt.WidthMM, opt.MinStrokeMM = .6, .7, .7, 1.6
-	opt.MultiColor = true
+	opt.HSL = &hslPalette{ranges: []hslRange{{HMax: 360, SMax: 100, LMax: 13}}}
 	// Both rows and the intended diagonal are clear. Only the upper leg
 	// would hit this spot after the two-line rescue shifts it by 0.05 mm.
 	for x := 30; x < 50; x++ {
-		r.pix[3*r.w+x] = tracePixel{107, 0, 0}
+		r.setTone(3*r.w+x, tracePixel{34, 34, 34})
 	}
 	paths, _, _, err := regionHatches(t.Context(), r, &opt, nil, nil)
 	if err != nil || len(paths) != 2 || len(filterShortPaths(paths, opt.MinStrokeMM)) != 0 {
@@ -227,31 +256,117 @@ func TestInkMovedHatchLeg(t *testing.T) {
 	}
 }
 
-func TestInkRepresentativeAndFilteredSnapshot(t *testing.T) {
-	img := image.NewNRGBA(image.Rect(0, 0, 7, 5))
-	img.SetNRGBA(3, 1, color.NRGBA{R: 100, A: 255})
-	img.SetNRGBA(3, 2, color.NRGBA{G: 100, A: 255})
-	scene := sceneFor([]artworkLayer{{id: 10, src: img, w: 7, h: 5}})
-	d := traceDetails{inks: &inkRegions{w: 9, h: 7, labels: make([]int32, 63)}, inkClasses: make([]uint8, 63)}
-	for y, row := range []string{"0011100", "0111110", "0111110", "0001000", "0000002"} {
-		for x, label := range row {
-			i := (y+1)*9 + x + 1
-			d.inks.labels[i], d.inkClasses[i] = int32(label-'0'), classFill
+func TestInkAngledPairStaysInsideImage(t *testing.T) {
+	r, opt := shortHatchFixture(2)
+	// On this narrow strip, moving the two legs towards each other
+	// would push opposite ends past the top and bottom edges.
+	opt.WidthMM, opt.HeightMM = 14, .14
+	opt.HatchSpacingMM, opt.HatchAngleDeg = 1, 10
+	opt.HSL = &hslPalette{ranges: []hslRange{{HMax: 360, SMax: 100, LMax: 13}}}
+	paths, _, _, err := regionHatches(t.Context(), r, &opt, nil, nil)
+	if err != nil || len(paths) != 2 || len(filterShortPaths(paths, opt.MinStrokeMM)) != 0 {
+		t.Fatalf("off-image connector rescued short hatches: %v, %v", paths, err)
+	}
+}
+
+func TestInkGradientRanges(t *testing.T) {
+	img := image.NewGray(image.Rect(0, 0, 102, 40))
+	for i := range img.Pix {
+		img.Pix[i] = uint8(51 + i%img.Stride)
+	}
+	for _, mode := range []traceMode{modeAnimeLineHatch, modeAnimeFlow, modeRealisticSketch} {
+		opt := traceTestOptions(mode)
+		opt.WidthMM, opt.HeightMM, opt.HatchAngleDeg = 51, 20, 0
+		opt.Preprocess = preprocessOptions{Brightness: 20}
+		opt.HSL = &hslPalette{ranges: []hslRange{
+			{HMax: 360, SMax: 100, LMin: 20, LMax: 40},
+			{HMax: 360, SMax: 100, LMin: 40, LMax: 50},
+		}}
+		in := traceInput{image: img, options: opt}
+		cache := in.components()
+		var full scaleCache
+		if err := cache.resolve(t.Context(), &full); err != nil {
+			t.Fatal(err)
+		}
+		// Gray 102 starts at 25.5 mm, gray 128 at 38.5 mm. Brighter
+		// pixels have no rule, even when the scan direction reverses.
+		r := cache[0].result
+		var seen [3]bool
+		for i, line := range r.Paths[r.ContourCount:] {
+			rule := r.inks.rules[r.ids[i]]
+			seen[rule] = true
+			for _, p := range line {
+				if p.x >= 38.5 || (p.x < 25.5) != (rule == 1) {
+					t.Fatalf("%s: line %v crosses rule %d", mode, line, rule)
+				}
+			}
+		}
+		if !seen[1] || !seen[2] {
+			t.Fatalf("%s: missing gradient hatches: %v", mode, seen)
+		}
+		in.options.HSL = &hslPalette{ranges: opt.HSL.ranges[1:]}
+		next := in.components()
+		if next.reuse(cache) {
+			t.Fatal("changed ranges reused stale islands")
+		}
+		if err := next.resolve(t.Context(), &full); err != nil {
+			t.Fatal(err)
+		}
+		r = next[0].result
+		if len(r.ids) == 0 {
+			t.Fatalf("%s: remaining rule lost its hatches", mode)
+		}
+		for i, line := range r.Paths[r.ContourCount:] {
+			for _, p := range line {
+				if p.x < 25.5 || p.x >= 38.5 || r.inks.rules[r.ids[i]] != 1 {
+					t.Fatalf("%s: stale rule after deletion: %v", mode, line)
+				}
+			}
 		}
 	}
-	first, err := d.printableInks(t.Context(), scene, []int{1, 2})
-	if err != nil || first.source[1] != (tracePixel{100, 0, 0}) || first.idAt(1, 1) != 0 {
-		t.Fatalf("expected first longest run midpoint, no transparent source: %v", err)
+}
+
+func TestInkHatchesUseOriginalComposite(t *testing.T) {
+	base := image.NewNRGBA(image.Rect(0, 0, 1, 1))
+	base.SetNRGBA(0, 0, color.NRGBA{R: 255, A: 255})
+	fg := image.NewNRGBA(image.Rect(8, 7, 10, 8))
+	fg.SetNRGBA(8, 7, color.NRGBA{G: 255, A: 128})
+	scene := sceneFor([]artworkLayer{
+		{id: 1, src: base, w: 20, h: 40},
+		{id: 2, src: fg, w: 20, h: 40, pre: preprocessOptions{RotateSteps: 1, Invert: true}},
+	})
+	opt := traceTestOptions(modeAnimeLineHatch)
+	opt.HatchAngleDeg = 0
+	// Only the original half-opaque green over red matches, not either
+	// source alone and not the inverted composite used for luminance.
+	opt.HSL = &hslPalette{ranges: []hslRange{{HMin: 60, HMax: 61, SMax: 100, LMin: 25, LMax: 26}}}
+	cache := traceInput{scene: scene, options: opt}.components()
+	if err := cache.resolve(t.Context(), new(scaleCache)); err != nil {
+		t.Fatal(err)
 	}
-	img.SetNRGBA(6, 4, color.NRGBA{B: 100, A: 255})
-	next, err := d.printableInks(t.Context(), scene, []int{2})
-	if err != nil || next.idAt(1, 1) != 2 || next.idAt(1.001, 1) != 0 || next.idAt(.5, .5) != 0 || first.idAt(.5, .5) != 1 || first.idAt(1, 1) != 0 {
-		t.Fatalf("new filtered lookup affected previous preview: %v", err)
+	r := cache[0].result
+	if len(r.ids) == 0 {
+		t.Fatal("lost rotated overlay")
+	}
+	for _, line := range r.Paths[r.ContourCount:] {
+		for _, p := range line {
+			if p.y < 20 {
+				t.Fatalf("hatch under transparent half: %v", line)
+			}
+		}
+	}
+	// Inversion can darken transparent paper but cannot create source ink.
+	opt.Preprocess = preprocessOptions{Invert: true}
+	opt.HSL = &hslPalette{ranges: []hslRange{{HMax: 360, SMax: 100, LMax: 100}}}
+	var n int
+	paths, err := traceWithContourCount(t.Context(), image.NewNRGBA(image.Rect(0, 0, 40, 40)), opt, &n)
+	if err != nil || len(paths) != n {
+		t.Fatalf("transparent source produced hatches: %v (%v)", paths, err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := d.printableInks(ctx, scene, []int{1}); err != context.Canceled {
-		t.Fatalf("canceled lookup returned %v", err)
+	if _, err := prepareHatchRegions(ctx, solidHatchRaster(), opt, nil, nil, nil, scene); err != context.Canceled {
+		t.Fatalf("canceled region preparation returned %v", err)
 	}
 }
 

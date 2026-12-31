@@ -276,7 +276,7 @@ func TestAdaptiveShapeOutputAndClassification(t *testing.T) {
 	if tones[0] < 80 || tones[1] < 140 || a.traceResult.Peek().classes == nil || len(v.PathZ) != len(v.Paths) {
 		t.Fatalf("missing adaptive result: %v", tones)
 	}
-	if !tt.HasText(fmt.Sprintf("1 档 · 灰度 %d", tones[0])) {
+	if !tt.HasText(fmt.Sprintf("1 档 · 灰度 %d", tones[1])) || !tt.HasText(fmt.Sprintf("2 档 · 灰度 %d", tones[0])) {
 		t.Fatal("missing classification legend")
 	}
 	if a.pressureGray[0].Peek() != 0 || a.pressureGray[1].Peek() != 128 {
@@ -507,7 +507,7 @@ func TestCanvasSelectionRectangleAndScan(t *testing.T) {
 	if d.previewWidth != 30 || d.previewHeight != 10 || d.previewY != 45 {
 		t.Fatalf("nonuniform resize: %+v", d)
 	}
-	if err := tt.Click("笔压校准"); err != nil {
+	if err := tt.Click("画纸管理"); err != nil {
 		t.Fatal(err)
 	}
 	settle()

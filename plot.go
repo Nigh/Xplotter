@@ -48,7 +48,7 @@ const (
 
 type traceOptions struct {
 	Adaptive                   bool
-	MultiColor                 bool
+	HSL                        *hslPalette // nil: monochrome; empty: contours only.
 	Pressure                   pressureTones
 	ContourPasses              int
 	StrokeStyle, RegionAngle   string
@@ -76,6 +76,7 @@ const (
 
 type plotConfig struct {
 	inks                        *inkMapping
+	reference                   bool // PathZ encodes shared tones, not a mounted pen's Z.
 	BedSize                     float64
 	CurrentX, CurrentY          float64
 	PaperX, PaperY              float64
@@ -112,11 +113,25 @@ func imageRatios(width, height int) (float64, float64) {
 	return float64(width) / side, float64(height) / side
 }
 
-const outlineExtraZ = 10.0
+const (
+	outlineExtraZ     = 10.0
+	defaultLiftOffset = .5
+	minLiftOffset     = .1
+	maxLiftOffset     = 256 - finalPenLiftMM
+)
 
 func validPenHeights(penDownZ, penUpZ, bedSize float64) bool {
-	return finite(penDownZ) && finite(penUpZ) && finite(bedSize) &&
-		penDownZ >= 0 && penUpZ+1e-10 >= penDownZ+0.5 && penUpZ <= bedSize
+	if !inSettingsRange(penDownZ, 0, bedSize) || !inSettingsRange(penUpZ, 0, bedSize) || !finite(bedSize) {
+		return false
+	}
+	gap := penUpZ - penDownZ
+	if gap+1e-10 < minLiftOffset {
+		return false
+	}
+	// Generated lifts already lie on the command grid. Only a fractional
+	// lift near the limit can round against the drop and lose a micron.
+	return gap >= minLiftOffset+.001 || math.Round(penUpZ*1000)/1000 == penUpZ ||
+		commandZ(penUpZ)+1e-10 >= commandZ(penDownZ)+minLiftOffset
 }
 
 func outlineClearance(currentZ, penUpZ, bedSize float64) (float64, error) {
@@ -254,13 +269,22 @@ func newPlotJob(preview plotPreview, approveClipped bool) (plotJob, error) {
 	if err := validateJob(job); err != nil {
 		return plotJob{}, err
 	}
+	if m := job.Config.inks; m != nil {
+		for _, color := range m.colors {
+			if p, ok := m.profiles[color.Hex]; ok {
+				if err := p.validate(); err != nil {
+					return plotJob{}, fmt.Errorf("%s：%w", color.Name, err)
+				}
+			}
+		}
+	}
 	job.Paths = clonePaths(job.Paths)
 	job.PenIndices = slices.Clone(job.PenIndices)
 	job.PathZ = slices.Clone(job.PathZ)
 	job.ArcPaths = cloneArcPaths(job.ArcPaths)
 	if m := job.Config.inks; m != nil {
 		// Keep the physical pens, not the editor's assignment rules.
-		job.Config.inks = &inkMapping{colors: slices.Clone(m.colors)}
+		job.Config.inks = m.frozen()
 	}
 	return job, nil
 }
@@ -376,7 +400,7 @@ func validatePathZ(c plotConfig, pathZ []float64, count int) error {
 	}
 	for _, z := range pathZ {
 		if !validPenHeights(z, c.PenUpZ, c.BedSize) || z > plotHomeZ {
-			return errors.New("落笔 Z 须在 0 至 90 mm 之间，且低于抬笔 Z 至少 0.5 mm")
+			return errors.New("落笔 Z 须在 0 至 90 mm 之间，且低于抬笔 Z 至少 0.1 mm")
 		}
 	}
 	return nil
@@ -488,7 +512,7 @@ func validateJob(job plotJob) error {
 			for p := range job.leveledPath(i, home) {
 				z := p.z
 				if !validPenHeights(z, job.Config.PenUpZ, job.Config.BedSize) || z > plotHomeZ {
-					return fmt.Errorf("调平后 X%.3f Y%.3f 处落笔 Z%.3f 超出安全范围（0 至 90 mm，且低于抬笔 Z 至少 0.5 mm）", p.x, p.y, z)
+					return fmt.Errorf("调平后 X%.3f Y%.3f 处落笔 Z%.3f 超出安全范围（0 至 90 mm，且低于抬笔 Z 至少 0.1 mm）", p.x, p.y, z)
 				}
 			}
 		}
@@ -709,6 +733,9 @@ func angleOnArc(angle, startAngle, sweep float64) bool {
 }
 
 func writeGCode(w io.Writer, job plotJob) error {
+	if job.Config.reference {
+		return errors.New("请先确认当前画笔的接触 Z")
+	}
 	arcs, err := arcPathsForJob(job)
 	if err != nil {
 		return err

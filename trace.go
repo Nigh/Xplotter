@@ -134,7 +134,7 @@ func (cache *scaleCache) trace(ctx context.Context, src image.Image, opt traceOp
 type traceDetails struct {
 	measure        bool
 	inks           *inkRegions
-	inkClasses     []uint8
+	scene          *canvasScene // Original layers, before the composite's tone adjustments.
 	histogram      hatchHistogram
 	generate       func(context.Context, pressureTones) ([][]point, []int, []uint8, image.Image, error)
 	vectorContours [][]point // Input for hatch clearance only; caller owns these paths.
@@ -246,7 +246,7 @@ func (cache *scaleCache) traceArtwork(ctx context.Context, src image.Image, opt 
 		opt.RegionAngle = "固定" // Per-pixel directions replace the per-island setting.
 	}
 	regional := opt.RegionAngle != "" && opt.RegionAngle != "固定"
-	if opt.MultiColor || regional || opt.ProtectText || opt.OverrideClass != 0 || opt.ShowClasses || opt.StrokeStyle != "" && opt.StrokeStyle != "原样" {
+	if regional || opt.ProtectText || opt.OverrideClass != 0 || opt.ShowClasses || opt.StrokeStyle != "" && opt.StrokeStyle != "原样" {
 		paths, excluded, classes, err = classifyStrokes(ctx, r, opt, paths)
 		if err != nil {
 			return nil, err
@@ -272,10 +272,15 @@ func (cache *scaleCache) traceArtwork(ctx context.Context, src image.Image, opt 
 	adaptive := opt.Adaptive && opt.Pressure.Count > 1
 	measure := adaptive && details != nil && details.measure
 	switch {
-	case hatching && (opt.MultiColor || measure):
-		var inkClasses []uint8
-		if opt.MultiColor {
-			inkClasses = classes
+	case hatching && (opt.HSL != nil || measure):
+		var scene *canvasScene
+		if opt.HSL != nil && len(opt.HSL.ranges) > 0 {
+			if details != nil {
+				scene = details.scene
+			}
+			if scene == nil {
+				scene = sceneFor([]artworkLayer{{src: src, pre: opt.Preprocess, w: opt.WidthMM, h: opt.HeightMM}})
+			}
 		}
 		var histogram *hatchHistogram
 		if measure {
@@ -284,13 +289,20 @@ func (cache *scaleCache) traceArtwork(ctx context.Context, src image.Image, opt 
 		} else if adaptive {
 			histogram = new(hatchHistogram)
 		}
-		regions, prepErr := prepareHatchRegions(ctx, r, opt, contours, excluded, histogram, inkClasses)
+		regions, prepErr := prepareHatchRegions(ctx, r, opt, contours, excluded, histogram, scene)
 		if prepErr != nil {
 			return nil, prepErr
 		}
-		if opt.MultiColor && details != nil {
-			details.inks = &inkRegions{w: r.w, h: r.h, labels: regions.labels}
-			details.inkClasses = classes
+		if opt.HSL != nil && details != nil {
+			details.inks = &inkRegions{rules: regions.rules}
+			if opt.ShowClasses && opt.Pressure.Count > 1 {
+				if excluded == nil {
+					excluded = make([]bool, len(classes))
+				}
+				for i := range excluded {
+					excluded[i] = len(regions.labels) == 0 || regions.labels[i] == 0
+				}
+			}
 		}
 		if measure {
 			details.generate = func(ctx context.Context, tones pressureTones) ([][]point, []int, []uint8, image.Image, error) {

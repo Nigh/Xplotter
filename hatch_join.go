@@ -49,7 +49,7 @@ func (first *shortHatch) join(lines []shortHatch, spacing float64, project func(
 			break
 		}
 		last := &lines[middle.next]
-		if opt.MultiColor && (first.id != middle.id || first.id != last.id) {
+		if opt.HSL != nil && (first.id != middle.id || first.id != last.id) {
 			break
 		}
 		a := line[len(line)-1]
@@ -101,7 +101,7 @@ func (first *shortHatch) join(lines []shortHatch, spacing float64, project func(
 // Rescue two remaining rows by centering a Z between them. Moving the
 // outer legs inward keeps the diagonal within 45° without extending the ink.
 func (first *shortHatch) pair(last *shortHatch, spacing float64, normal point, project func(point) float64, r traceRaster, opt traceOptions, clearance hatchMask, regions *hatchRegions) {
-	if opt.MultiColor && first.id != last.id {
+	if opt.HSL != nil && first.id != last.id {
 		return
 	}
 	gray := (first.gray + last.gray) / 2
@@ -141,7 +141,7 @@ func hatchMean(r traceRaster, opt traceOptions, a, b point, clearance hatchMask,
 	sum, count := 0.0, 0
 	allowed := func(i int) bool {
 		if r.lum[i] >= opt.WhiteThreshold || clearance.at(i) ||
-			regions != nil && (!regions.active(i) || opt.MultiColor && regions.labels[i] != id) {
+			regions != nil && (!regions.active(i) || opt.HSL != nil && regions.labels[i] != id) {
 			return false
 		}
 		sum += r.lum[i]
@@ -149,6 +149,12 @@ func hatchMean(r traceRaster, opt traceOptions, a, b point, clearance hatchMask,
 		return true
 	}
 	w, h := opt.WidthMM, opt.HeightMM
+	// A shifted leg can leave the image. Pixel lookup clamps to the edge,
+	// which would otherwise make the off-image segment appear printable.
+	bounds := rect{0, 0, w, h}
+	if !pointInRect(bounds, a) || !pointInRect(bounds, b) {
+		return 0, false
+	}
 	a.y, b.y = h-a.y, h-b.y
 	i, end := hatchPixelIndex(r, a.x, a.y, w, h), hatchPixelIndex(r, b.x, b.y, w, h)
 	if !allowed(i) {

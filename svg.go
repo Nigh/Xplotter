@@ -918,6 +918,10 @@ func (data svgPathData) flatten(ctx context.Context, m svgMatrix, tolerance floa
 }
 
 func traceSVGPaths(ctx context.Context, art svgArtwork, opt traceOptions, toleranceMM float64) ([][]point, error) {
+	return traceSVGLayer(ctx, art, opt, toleranceMM, nil)
+}
+
+func traceSVGLayer(ctx context.Context, art svgArtwork, opt traceOptions, toleranceMM float64, span *vectorSpan) ([][]point, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -969,12 +973,20 @@ func traceSVGPaths(ctx context.Context, art svgArtwork, opt traceOptions, tolera
 		if err != nil {
 			return nil, err
 		}
-		if len(dst) >= 2 {
-			paths = append(paths, dst)
+		if len(dst) < 2 || !reachesLength(dst, opt.MinStrokeMM) {
+			continue
 		}
-	}
-	if opt.MinStrokeMM > 0 {
-		paths = filterShortPaths(paths, opt.MinStrokeMM)
+		if span != nil && i != len(paths) {
+			// No source table is needed until filtering shifts an index.
+			if span.sources == nil {
+				span.sources = make([]int, len(paths), len(art.Paths))
+				for j := range span.sources {
+					span.sources[j] = j
+				}
+			}
+			span.sources = append(span.sources, i)
+		}
+		paths = append(paths, dst)
 	}
 	return expandContours(ctx, paths, opt)
 }
