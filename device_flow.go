@@ -10,11 +10,12 @@ import (
 )
 
 type colorRun struct {
-	jobs   []plotJob
-	index  int
-	direct bool
-	name   string
-	kind   penKind
+	jobs    []plotJob
+	index   int
+	direct  bool
+	name    string
+	plan    *probeReceipt
+	preview plotPreview
 }
 
 // Device transitions and command admission run on the UI thread. Only the
@@ -23,13 +24,15 @@ type deviceFlow struct {
 	colorRun                              *colorRun
 	waitingForPen, penChangeConfirmed     *ui.Signal[bool]
 	uploadProject                         func(context.Context, string, string, string, []byte, *tls.Config) error
-	sdUploading                           *ui.Signal[bool]
+	sdUploading, sdStartDelayed           *ui.Signal[bool]
+	deviceNotice, sdProblem               *ui.Signal[string]
 	lastReport                            uint64
 	sdAcknowledged, sdFinished, sdUnknown bool
 	stopRequested, uncertain              *ui.Signal[bool]
 	stopQueued, directIssued              bool
 	sdBaseline                            printerSnapshot
-	sdObserved                            bool
+	sdLevel                               levelMap
+	sdObserved                            *ui.Signal[bool]
 	outlineBounds                         *ui.Signal[[5]point]
 }
 
@@ -37,6 +40,23 @@ func (a *appState) initDeviceFlow() {
 	a.waitingForPen = ui.NewSignal(false)
 	a.penChangeConfirmed = ui.NewSignal(false)
 	a.sdUploading = ui.NewSignal(false)
+	a.sdObserved = ui.NewSignal(false)
+	a.sdStartDelayed = ui.NewSignal(false)
+	a.deviceNotice = ui.NewSignal("")
+	a.sdProblem = ui.NewSignal("")
+	// The first reports after project_file can still describe the previous
+	// job. Only offer recovery if a full status interval passes without motion.
+	ui.Watch(func() bool { return a.sdActive.Get() && !a.sdObserved.Get() }, func(waiting, _ bool) {
+		a.sdStartDelayed.Set(false)
+		if waiting {
+			ui.OnCleanup(a.ctx.After(printerStateMaxAge, func() {
+				if !a.uncertain.Peek() && !a.stopRequested.Peek() {
+					a.sdStartDelayed.Set(true)
+					a.status.Set("未收到 SD 任务启动进度，请检查机身，勿重复发送")
+				}
+			}))
+		}
+	})
 	a.uploadProject = uploadProject
 	a.stopRequested = ui.NewSignal(false)
 	a.uncertain = ui.NewSignal(false)
@@ -58,22 +78,67 @@ func (a *appState) initDeviceFlow() {
 		if ready != previous {
 			a.xyClear.Set(false)
 			a.penHeightsConfirmed.Set(false)
+			a.labContact.Set(-1)
+			a.measured.Set(nil)
 		}
 	})
 	ui.Watch(a.pressureSettings, func(values, previous pressureProfile) {
-		if values != previous {
+		if values.Count != previous.Count || values.ExtraZ != previous.ExtraZ {
 			a.penHeightsConfirmed.Set(false)
+			a.measured.Set(nil)
 		}
 	})
-	ui.Watch(func() [2]float64 { return [2]float64{a.penDownZ.Get(), a.penUpZ.Get()} },
-		func(values, previous [2]float64) {
-			if values != previous {
+	ui.Watch(a.changeLift.Get, func(_, _ float64) {
+		if a.changingPen.Peek() {
+			a.invalidateContact()
+			a.measured.Set(nil)
+		}
+	})
+	ui.Watch(a.penKind.Get, func(_, _ penKind) {
+		a.measured.Set(nil)
+		a.penHeightsConfirmed.Set(false)
+	})
+	// Empty frames during tracing and calibration do not represent pen
+	// changes. A newly visible single color can require another pen.
+	var mounted string
+	ui.Watch(func() string {
+		if !a.penHeightsConfirmed.Get() {
+			return ""
+		}
+		if pens := a.previewPens.Get(); !a.scanning.Get() && len(pens) == 1 {
+			return pens[0].color.Hex
+		}
+		return "pending"
+	}, func(hex, _ string) {
+		if hex == "pending" {
+			return
+		}
+		if hex != "" && mounted != "" && hex != mounted {
+			a.penHeightsConfirmed.Set(false)
+		}
+		mounted = hex
+	})
+	// A ladder can extend downward without changing its highest mark.
+	ui.Watch(func() levelMap {
+		if a.scanning.Get() && a.calibrationMode.Get() == drawLadder {
+			m, _ := a.scanRange()
+			return m
+		}
+		return levelMap{}
+	}, func(_, _ levelMap) { a.penHeightsConfirmed.Set(false) })
+	ui.Watch(func() [3]float64 { return [3]float64{a.penDownZ.Get(), a.penUpZ.Get(), a.liftOffset.Get()} },
+		func(values, previous [3]float64) {
+			if values != previous && !a.changingPen.Peek() {
 				a.penHeightsConfirmed.Set(false)
+				a.measured.Set(nil)
 			}
 		})
 }
 
 func (a *appState) forgetPosition() {
+	a.sheetDone.Set(false)
+	a.measured.Set(nil)
+	a.labContact.Set(-1)
 	a.homed.Set(false)
 	a.awaitingHome.Set(false)
 	a.clearBed.Set(false)
@@ -92,7 +157,21 @@ func (a *appState) applyPrinterSnapshot(snapshot printerSnapshot) {
 	previousState := a.deviceState.Peek()
 	a.deviceState.Set(snapshot.State)
 	a.needsStopConfirmation.Set(snapshot.Connected && snapshot.manualStop && !snapshot.confirmed)
-	a.deviceError.Set(snapshot.LastError)
+	problem := snapshot.LastError
+	notice := ""
+	if snapshot.Connected {
+		if problem == "" {
+			problem = snapshot.alarmText()
+		}
+		if job := snapshot.previousJobNotice(); job != "" {
+			notice = job + "（" + snapshot.printError + "）"
+		} else if snapshot.hms.notice != "" {
+			notice = "设备通知：" + snapshot.hms.notice
+		}
+	}
+	a.deviceError.Set(problem)
+	a.deviceNotice.Set(notice)
+	a.sdProblem.Set(snapshot.sdProblem())
 	if a.waitingForPen.Peek() && !snapshot.readyForPen() {
 		a.cancelPenChange("设备状态已变化，已取消剩余颜色，请检查机身")
 	}
@@ -128,6 +207,17 @@ func (a *appState) applyPrinterSnapshot(snapshot printerSnapshot) {
 		}
 		return
 	}
+	// A different job may be running. Its FINISH must not confirm our
+	// scan or advance to the next pen, even if project_file was ACKed.
+	if !a.sdObserved.Peek() && !a.sdUnknown && !a.stopRequested.Peek() &&
+		snapshot.printError == jobConflict && a.sdBaseline.printError != jobConflict {
+		a.sdUnknown = true
+		a.colorRun = nil
+		a.forgetPosition()
+		a.uncertain.Set(true)
+		a.status.Set("SD 启动时设备报告任务冲突（" + jobConflict + "），请检查机身，勿重复发送")
+		return
+	}
 	if !newReport || snapshot.reportNumber <= a.sdBaseline.reportNumber || a.sdUnknown && !a.stopRequested.Peek() {
 		return
 	}
@@ -135,32 +225,30 @@ func (a *appState) applyPrinterSnapshot(snapshot printerSnapshot) {
 	// the new job ran. An unchanged idle report is not a stop confirmation.
 	switch snapshot.State {
 	case "PREPARE", "RUNNING", "PAUSE":
-		if (!a.sdObserved || previousState != snapshot.State) && !a.stopRequested.Peek() && !a.uncertain.Peek() {
+		if (!a.sdObserved.Peek() || previousState != snapshot.State) && !a.stopRequested.Peek() && !a.uncertain.Peek() {
 			a.status.Set(a.colorStatus("SD 卡任务：" + snapshot.State))
 		}
-		a.sdObserved = true
+		a.sdObserved.Set(true)
 		a.sdFinished = false
 		return
 	case "FINISH", "FAILED", "IDLE":
-		if a.colorRun != nil && snapshot.State == "FINISH" && snapshot.readyForPen() && !a.stopRequested.Peek() {
-			a.sdFinished = true
-			a.completeSDColor()
+		if snapshot.State == "FINISH" && snapshot.readyForPen() && !a.stopRequested.Peek() {
+			if a.sdObserved.Peek() {
+				a.sdFinished = true
+				a.completeSDTask()
+			} else if a.colorRun != nil {
+				a.status.Set(a.colorStatus("未确认本色完成，请检查机身"))
+			}
 			return
 		}
-		if !a.sdObserved && snapshot.idle() && (snapshot.State == "IDLE" || snapshot.State == a.sdBaseline.State && a.colorRun == nil) {
+		if !a.sdObserved.Peek() && snapshot.idle() && (snapshot.State != "FAILED" || snapshot.State == a.sdBaseline.State) {
 			return
 		}
 	default:
 		return
 	}
-	stopping := a.stopRequested.Peek()
 	a.colorRun = nil
 	a.endSDTask()
-	if snapshot.State == "FINISH" && snapshot.readyForPen() && !stopping && a.homed.Peek() {
-		a.recordHomePosition()
-		a.status.Set("SD 任务完成，预计已返回 X/Y 128、Z 90")
-		return
-	}
 	a.forgetPosition()
 	if !snapshot.idle() {
 		a.status.Set("SD 任务失败，请检查机身告警和打印头位置")
@@ -171,22 +259,17 @@ func (a *appState) applyPrinterSnapshot(snapshot printerSnapshot) {
 
 // Both callbacks enter here. Neither the command ACK nor a repeated
 // FINISH from a previous file proves that this batch ran.
-func (a *appState) completeSDColor() {
-	if !a.sdFinished {
-		return
-	}
-	if !a.sdObserved {
-		a.status.Set(a.colorStatus("未确认本色完成，请检查机身"))
-		return
-	}
-	if !a.sdAcknowledged || a.stopRequested.Peek() {
+func (a *appState) completeSDTask() {
+	if !a.sdFinished || !a.sdAcknowledged || a.stopRequested.Peek() {
 		return
 	}
 	a.endSDTask()
-	if a.waitForPen() {
+	if a.waitForPen() || !a.homed.Peek() {
 		return
 	}
 	a.recordHomePosition()
+	a.rememberLevel(a.sdLevel)
+	a.finishSheet()
 	a.status.Set("SD 任务完成，预计已返回 X/Y 128、Z 90")
 }
 
@@ -202,7 +285,8 @@ func (a *appState) endSDTask() {
 func (a *appState) beginSDStart(before printerSnapshot) {
 	a.sdBaseline = before
 	a.lastReport = max(a.lastReport, before.reportNumber)
-	a.sdObserved, a.sdAcknowledged, a.sdFinished, a.sdUnknown = false, false, false, false
+	a.sdObserved.Set(false)
+	a.sdAcknowledged, a.sdFinished, a.sdUnknown = false, false, false
 	a.sdUploading.Set(false)
 	a.sdActive.Set(true)
 	a.status.Set(a.colorStatus("正在等待 SD 卡启动指令回执…"))
@@ -214,18 +298,18 @@ func (a *appState) finishSDStart(err error) {
 	}
 	if err == nil {
 		a.sdAcknowledged = true
-		if !a.stopRequested.Peek() && !a.sdObserved {
+		if !a.stopRequested.Peek() && !a.sdObserved.Peek() && !a.sdUnknown {
 			a.status.Set(a.colorStatus("SD 启动指令已确认，等待设备报告进度"))
 		}
-		if a.colorRun != nil {
-			a.completeSDColor()
-		}
+		a.completeSDTask()
 		return
 	}
-	a.sdUnknown = a.colorRun != nil && errors.Is(err, errSDStartUnknown)
+	a.sdUnknown = errors.Is(err, errSDStartUnknown)
 	a.colorRun = nil
-	if errors.Is(err, errSDStartUnknown) {
+	if a.sdUnknown || a.sdObserved.Peek() {
 		a.forgetPosition()
+	}
+	if a.sdUnknown {
 		a.uncertain.Set(true)
 		a.status.Set("SD 启动状态未知，禁止移动，请检查机身")
 	} else {
@@ -243,15 +327,16 @@ func (a *appState) sdControlDisabled() bool {
 	if a.busy.Get() || a.stopRequested.Get() || a.uncertain.Get() || a.waitingForPen.Get() {
 		return true
 	}
-	if a.colorRun != nil {
-		state := a.deviceState.Get()
-		return !a.sdObserved || state != "PREPARE" && state != "RUNNING" && state != "PAUSE"
-	}
-	return false
+	state := a.deviceState.Get()
+	return !a.sdObserved.Get() || state != "PREPARE" && state != "RUNNING" && state != "PAUSE"
 }
 
 func (a *appState) motionBlockedReason() string {
-	if a.waitingForPen.Get() {
+	return a.motionBlock(false)
+}
+
+func (a *appState) motionBlock(probe bool) string {
+	if a.waitingForPen.Get() && (!probe || !a.changingPen.Get() || !a.adjustingContact() || a.penChangeDisabled()) {
 		return "正在等待换笔，请确认换笔或取消剩余颜色"
 	}
 	if !a.connected.Get() {
@@ -273,11 +358,17 @@ func (a *appState) motionBlockedReason() string {
 	if a.needsStopConfirmation.Get() {
 		return "请先确认手动停止"
 	}
+	if problem := a.deviceError.Get(); problem != "" {
+		return problem
+	}
 	snapshot := a.printer.Snapshot()
 	if !snapshot.Connected || state == "" {
 		return "等待设备报告状态"
 	}
 	if !snapshot.idle() && (snapshot.fresh() || state != "RUNNING" && state != "PAUSE" && state != "PREPARE") {
+		if msg := snapshot.alarmText(); msg != "" {
+			return msg
+		}
 		return "打印机未就绪：" + state
 	}
 	return ""
@@ -287,7 +378,7 @@ func (a *appState) pathsUnavailableReason() string {
 	if a.adjustingContact() {
 		return "单点试画请使用换纸调高面板"
 	}
-	if msg := a.calibrationBlocker(); msg != "" {
+	if msg := a.outputCalibrationProblem(); msg != "" {
 		return msg
 	}
 	if a.scanning != nil && a.scanning.Get() && a.calibrationMode.Get() == drawLadder && a.contacts.Get().Count > 0 && a.contacts.Get().Count < 5 {
@@ -317,12 +408,8 @@ func (a *appState) plotUnavailableReason() string {
 		return reason
 	}
 	preview := a.preview.Get()
+	a.outputHeights(&preview)
 	cfg := preview.Config
-	cfg.PenUpZ = a.penUpZ.Get()
-	if a.scanning == nil || !a.scanning.Get() {
-		cfg.PenDownZ = a.penDownZ.Get()
-		a.applyPressure(&cfg)
-	}
 	if err := validateDrawingHeights(cfg); err != nil {
 		return err.Error()
 	}
@@ -330,6 +417,19 @@ func (a *appState) plotUnavailableReason() string {
 		return err.Error()
 	}
 	return ""
+}
+
+func (a *appState) outlineLift() float64 {
+	if a.needsPenProbe() {
+		if m := a.measured.Get(); m != nil {
+			_, up, _ := m.heights()
+			return up
+		}
+	}
+	if a.inPressureLab() {
+		return liftAbove(a.labContact.Get(), a.liftOffset.Get())
+	}
+	return a.penUpZ.Get()
 }
 
 func (a *appState) outlineUnavailableReason() string {
@@ -342,7 +442,7 @@ func (a *appState) outlineUnavailableReason() string {
 	if a.outlineBounds.Get() == ([5]point{}) {
 		return "笔迹无法围成巡检边框"
 	}
-	if _, err := outlineClearance(a.machineZ.Get(), a.penUpZ.Get(), a.preview.Get().Config.BedSize); err != nil {
+	if _, err := outlineClearance(a.machineZ.Get(), a.outlineLift(), a.preview.Get().Config.BedSize); err != nil {
 		return "巡检需要抬笔 Z 上方至少 10 mm 净空"
 	}
 	return ""
@@ -352,8 +452,8 @@ func (a *appState) refreshDevice() {
 	if a.busy.Peek() || a.waitingForPen.Peek() || !a.connected.Peek() || a.needsStopConfirmation.Peek() {
 		return
 	}
-	if a.sdActive.Peek() && a.colorRun != nil {
-		if !a.uncertain.Peek() && !a.printer.Snapshot().idle() {
+	if a.sdActive.Peek() {
+		if !a.uncertain.Peek() && (!a.sdStartDelayed.Peek() || !a.printer.Snapshot().idle()) {
 			return
 		}
 		// Manual review abandons the run before pushall can post a FINISH.
@@ -384,6 +484,9 @@ func (a *appState) refreshDevice() {
 
 func (a *appState) stopPlot() {
 	if a.waitingForPen.Peek() {
+		if a.busy.Peek() {
+			return
+		}
 		a.cancelPenChange("已取消剩余颜色，需重新确认位置")
 		return
 	}
@@ -398,7 +501,7 @@ func (a *appState) stopPlot() {
 	}
 	a.forgetPosition()
 	a.stopQueued = true
-	if a.sdUploading.Peek() || a.busy.Peek() && !a.sdAcknowledged && !a.sdObserved && !a.uncertain.Peek() {
+	if a.sdUploading.Peek() || a.busy.Peek() && !a.sdAcknowledged && !a.sdObserved.Peek() && !a.uncertain.Peek() {
 		// If project_file already left the process, its completion keeps
 		// the lease and dispatches the queued stop instead.
 		a.taskCancel()
@@ -470,6 +573,7 @@ func (a *appState) finishDirect(err error) {
 	if a.waitForPen() {
 		return
 	}
+	a.finishSheet()
 	a.homed.Set(false)
 	a.xyClear.Set(false)
 	a.awaitingHome.Set(true)
