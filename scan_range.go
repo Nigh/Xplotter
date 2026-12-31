@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-
-	"github.com/egoist/mygo/ui"
 )
 
 const (
@@ -95,7 +93,7 @@ func (a *appState) scanDescription() string {
 }
 
 // A bilinear cell reaches its maximum at a corner. Include extrapolated edges
-// so the lightest pressure retains 0.5 mm clearance anywhere on the paper.
+// so the pen clears first contact everywhere, even between strokes.
 func (m *levelMap) peakCorrection() float64 {
 	if m.W == 0 {
 		return 0
@@ -124,63 +122,26 @@ func (m *levelMap) heightRange(bounds rect) (float64, float64) {
 	return lo, hi
 }
 
-func liftAbove(z float64) float64 { return math.Ceil((z+.5)*1000-1e-8) / 1000 }
+// Round toward safety at the printer's three-decimal command precision.
+func liftAbove(z, offset float64) float64 {
+	return math.Ceil((z+offset)*1000-1e-8) / 1000
+}
 
-func (a *appState) watchLift() {
-	type heights struct {
-		Z     [4]float64
-		Map   levelMap
-		Count int
-		Kind  penKind
+func (a *appState) drawingLift() float64 {
+	offset := a.liftOffset.Get()
+	if a.scanning.Get() && a.calibrationMode.Get() == drawLadder {
+		m, _ := a.scanRange()
+		return liftAbove(m.BaseZ+m.span(), offset)
 	}
-	activeHeights := func() heights {
-		h := heights{Count: a.pressureLevels(), Map: a.level.Get(), Kind: a.penKind.Get()}
-		h.Z[0] = a.penDownZ.Get()
-		for i := 1; i < h.Count; i++ {
-			h.Z[i] = a.extraZ[i-1].Get()
+	base := a.centerContactZ.Get()
+	if base < 0 {
+		// Legacy manual heights have no measured contact. Use their highest
+		// active stroke, never the temporary scrap-paper contact.
+		base = a.penDownZ.Get()
+		for i := 1; i < a.pressureLevels(); i++ {
+			base = max(base, a.extraZ[i-1].Get())
 		}
-		return h
 	}
-	ui.Watch(activeHeights, func(h, prev heights) {
-		if prev.Count == 0 || a.updatingPen.Peek() {
-			return
-		}
-		up := liftAbove(slices.Max(h.Z[:h.Count]) + h.Map.peakCorrection())
-		if h.Kind != prev.Kind {
-			up = max(up, a.penUpZ.Peek())
-		}
-		a.penUpZ.Set(up)
-	})
-	type scan struct {
-		Active    bool
-		Low, High float64
-		Complete  bool
-		Kind      penKind
-	}
-	ui.Watch(func() scan {
-		if !a.scanning.Get() || a.calibrationMode.Get() != drawLadder {
-			return scan{}
-		}
-		m, msg := a.scanRange()
-		if msg != "" {
-			return scan{}
-		}
-		return scan{true, m.BaseZ, m.BaseZ + m.span(), a.contacts.Get().Count == 5, a.penKind.Get()}
-	}, func(v, prev scan) {
-		if a.updatingPen.Peek() {
-			return
-		}
-		if !v.Active {
-			if prev.Active && (!a.scanning.Peek() || a.calibrationMode.Peek() != drawLadder) {
-				h := activeHeights()
-				a.penUpZ.Set(max(a.penUpZ.Peek(), liftAbove(slices.Max(h.Z[:h.Count])+h.Map.peakCorrection())))
-			}
-			return
-		}
-		up := liftAbove(v.High)
-		if prev.Active && prev.Kind == v.Kind || v.Complete || up > a.penUpZ.Peek() {
-			a.penUpZ.Set(up)
-		}
-		a.penHeightsConfirmed.Set(false)
-	})
+	m := a.level.Get()
+	return liftAbove(base+m.peakCorrection(), offset)
 }

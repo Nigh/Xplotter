@@ -80,7 +80,7 @@ func TestAdaptiveCanvasPressureGeneration(t *testing.T) {
 			}
 		}
 		cfg := defaultPlotConfig()
-		cfg.Pressure = pressureProfile{tones, [3]float64{.1, .2, .3}}
+		cfg.Pressure = pressureProfile{pressureTones: tones, ExtraZ: [3]float64{.1, .2, .3}}
 		preview, err := prepareRegions(ctx, lines, 0, cfg, ids, levels, true)
 		if err != nil || len(preview.PathZ) == 0 {
 			t.Fatalf("pressure output: %v", err)

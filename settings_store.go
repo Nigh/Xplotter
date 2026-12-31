@@ -24,20 +24,20 @@ type savedCalibration struct {
 	Cleared             bool           `json:"cleared"`
 	Estimated           bool           `json:"estimated,omitempty"`
 	RelativeOnly        bool           `json:"relative_only,omitempty"`
-	MigratedUp          *float64       `json:"-"` // Original lift on the first startup only.
 }
 
 type penSettings struct {
 	PenWidth    float64         `json:"pen_width"`
 	PenDownZ    float64         `json:"pen_down_z"`
-	PenUpZ      float64         `json:"pen_up_z"`
 	Pressure    pressureProfile `json:"pressure"`
 	Adaptive    bool            `json:"adaptive_pressure"`
 	ZResolution float64         `json:"z_resolution"`
+	Strip       pressureStrip   `json:"pressure_strip"`
 }
 
 func defaultPenSettings(kind penKind) penSettings {
-	p := penSettings{PenWidth: .35, PenUpZ: 4, ZResolution: .025,
+	p := penSettings{PenWidth: .35, ZResolution: .025,
+		Strip:    pressureStrip{Step: .025, Spacing: 2, Lines: 9},
 		Pressure: pressureProfile{pressureTones: pressureTones{Count: 1, Gray: [4]int{0, 64, 128, 192}}}}
 	if kind == brush {
 		p.ZResolution = .1
@@ -50,8 +50,11 @@ func (p penSettings) validate(kind penKind) error {
 		return errors.New("笔型或笔压档数无效")
 	}
 	if !inSettingsRange(p.PenWidth, .1, 2) || !inSettingsRange(p.ZResolution, .005, .1) ||
-		!inSettingsRange(p.PenDownZ, 0, 256) || !inSettingsRange(p.PenUpZ, 0, 256) {
+		!inSettingsRange(p.PenDownZ, 0, 256) {
 		return errors.New("笔宽、笔高或 Z 分辨率无效")
+	}
+	if err := p.Strip.validate(); err != nil {
+		return err
 	}
 	return p.Pressure.validate(p.PenDownZ, 256)
 }
@@ -61,6 +64,7 @@ type appSettings struct {
 	PenKind              penKind     `json:"pen_kind"`
 	OtherPen             penSettings `json:"other_pen"`
 	ScanOffset           float64     `json:"scan_offset"`
+	LiftOffset           float64     `json:"lift_offset"`
 	ContourPasses        int         `json:"contour_passes"`
 	StrokeStyle          string      `json:"stroke_style"`
 	RegionAngle          string      `json:"region_angle"`
@@ -95,8 +99,8 @@ func defaultAppSettings() appSettings {
 	pre := defaultPreprocessOptions()
 	return appSettings{
 		PenKind: gel, penSettings: defaultPenSettings(gel), OtherPen: defaultPenSettings(brush),
-		ScanOffset: .2,
-		Mode:       traceModeOptions[0].Label, Contrast: pre.Contrast, Gamma: pre.Gamma,
+		ScanOffset: .2, LiftOffset: defaultLiftOffset,
+		Mode: traceModeOptions[0].Label, Contrast: pre.Contrast, Gamma: pre.Gamma,
 		StrokeStyle: strokeStyles[0], RegionAngle: regionAngles[0],
 		ContourPasses: 1,
 		Denoise:       pre.Denoise, Sharpen: pre.Sharpen, RotateSteps: pre.RotateSteps, ProtectBW: pre.ProtectBW,
@@ -108,7 +112,17 @@ func defaultAppSettings() appSettings {
 	}
 }
 
+func validateLiftOffset(offset float64) error {
+	if !inSettingsRange(offset, minLiftOffset, maxLiftOffset) {
+		return errors.New("抬笔偏移须在 0.1–236 mm 之间")
+	}
+	return nil
+}
+
 func (s appSettings) validate() error {
+	if err := validateLiftOffset(s.LiftOffset); err != nil {
+		return err
+	}
 	if !inSettingsRange(s.ScanOffset, 0, 1) {
 		return errors.New("试画偏移无效")
 	}
@@ -152,11 +166,12 @@ func (a *appState) settingsSnapshot() appSettings {
 	return appSettings{
 		PenKind: a.penKind.Get(), OtherPen: a.otherPen.Get(),
 		penSettings: penSettings{
-			PenWidth: a.penWidth.Get(), PenDownZ: a.penDownZ.Get(), PenUpZ: a.penUpZ.Get(),
+			PenWidth: a.penWidth.Get(), PenDownZ: a.penDownZ.Get(),
 			Pressure: a.pressureSettings(), Adaptive: a.adaptivePressure.Get(), ZResolution: a.zResolution.Get(),
+			Strip: a.labSettings(),
 		},
-		ScanOffset: a.contactOffset.Get(),
-		Mode:       a.mode.Get(), RotateSteps: a.rotateSteps.Get(),
+		ScanOffset: a.contactOffset.Get(), LiftOffset: a.liftOffset.Get(),
+		Mode: a.mode.Get(), RotateSteps: a.rotateSteps.Get(),
 		StrokeStyle: a.strokeStyle.Get(), RegionAngle: a.regionAngle.Get(), ProtectText: a.protectText.Get(), ByRegion: a.byRegion.Get(),
 		ContourPasses: int(a.contourPasses.Get()),
 		Brightness:    a.brightness.Get(), Contrast: a.contrast.Get(), Gamma: a.gamma.Get(),
@@ -372,12 +387,15 @@ func saveCalibration(c savedCalibration) error {
 	if err != nil {
 		return err
 	}
+	// Explicit flags distinguish deliberate omissions from damaged older files.
+	noSurface := !c.Cleared && c.Level == (levelMap{})
+	initial := c.CenterContactZ != nil && c.Depths == (depthSelection{}) && !c.NeedsSelection
 	if c.Cleared {
 		if c != (savedCalibration{Cleared: true}) {
 			return errors.New("清除标志与校准数据冲突")
 		}
 	} else {
-		if !c.Level.valid() {
+		if noSurface && c.CenterContactZ == nil && c.Depths.Count == 0 && c.OtherDepths.Count == 0 || !noSurface && !c.Level.valid() {
 			return errors.New("调平数据无效")
 		}
 		if c.DepthKind == "" {
@@ -389,7 +407,7 @@ func saveCalibration(c savedCalibration) error {
 		base := plotHomeZ
 		if c.CenterContactZ != nil {
 			base = *c.CenterContactZ
-			if !inSettingsRange(base, 0, plotHomeZ) || c.Depths.Count == 0 && !c.NeedsSelection {
+			if !inSettingsRange(base, 0, plotHomeZ) {
 				return errors.New("中心接触 Z 或笔压无效")
 			}
 		}
@@ -401,12 +419,17 @@ func saveCalibration(c savedCalibration) error {
 			if profile.NeedsSelection || profile.Depths.Count > kind.maxLevels() {
 				return errors.New("笔压档数与笔型不符")
 			}
-			if _, err := profile.Depths.heights(c.Level, base); err != nil {
+			if _, err := profile.Depths.heights(base); err != nil {
 				return err
 			}
 		}
 	}
-	if err := writeSettingsData(path, c); err != nil {
+	record := struct {
+		savedCalibration
+		NoSurface bool `json:"no_surface,omitempty"`
+		Initial   bool `json:"initial_pressure,omitempty"`
+	}{c, noSurface, initial}
+	if err := writeSettingsData(path, record); err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
 	return nil
@@ -454,6 +477,8 @@ func decodeCalibration(data []byte, legacy bool) (savedCalibration, error) {
 		Cleared             bool            `json:"cleared"`
 		Estimated           bool            `json:"estimated"`
 		RelativeOnly        bool            `json:"relative_only"`
+		NoSurface           bool            `json:"no_surface"`
+		Initial             bool            `json:"initial_pressure"`
 	}
 	var target any = &raw
 	if legacy {
@@ -481,12 +506,12 @@ func decodeCalibration(data []byte, legacy bool) (savedCalibration, error) {
 	if legacy && m == (levelMap{}) {
 		return savedCalibration{}, nil
 	}
-	if !m.valid() || len(raw.Level.Counts) == 0 {
+	if raw.NoSurface && m != (levelMap{}) || !raw.NoSurface && !m.valid() || len(raw.Level.Counts) == 0 {
 		return savedCalibration{}, errors.New("调平数据无效")
 	}
 
 	c := savedCalibration{Level: m, RelativeOnly: raw.RelativeOnly}
-	d, ok := decodeDepths(raw.Depths, m)
+	d, ok := decodeDepths(raw.Depths)
 	c.DepthKind = kindForLevels(d.Count)
 	if raw.DepthKind != nil {
 		var kind penKind
@@ -502,7 +527,7 @@ func decodeCalibration(data []byte, legacy bool) (savedCalibration, error) {
 		if json.Unmarshal(raw.Up, &up) == nil && up != nil {
 			if z, ok := inferredPenDownZ(m, *up); ok {
 				c.Depths.Count = 1
-				c.CenterContactZ, c.Estimated, c.MigratedUp = &z, true, up
+				c.CenterContactZ, c.Estimated = &z, true
 			}
 		}
 		return c, nil
@@ -514,8 +539,9 @@ func decodeCalibration(data []byte, legacy bool) (savedCalibration, error) {
 	} else if json.Unmarshal(raw.CenterContactZ, &base) != nil || base == nil || !inSettingsRange(*base, 0, plotHomeZ) {
 		base = nil
 	}
+	initial := raw.Initial && base != nil && raw.DepthKind != nil && raw.Depths != nil
 	c.NeedsSelection = c.NeedsSelection || raw.NeedsSelection || !ok || d.Count > c.DepthKind.maxLevels() ||
-		d.Count == 0 && (base != nil || !c.RelativeOnly)
+		d.Count == 0 && !initial && (base != nil || !c.RelativeOnly)
 	if !c.NeedsSelection {
 		c.Depths = d
 	}
@@ -524,7 +550,7 @@ func decodeCalibration(data []byte, legacy bool) (savedCalibration, error) {
 		base = nil
 	}
 	if base != nil && c.Depths.Count != 0 {
-		if _, err := c.Depths.heights(m, *base); err != nil {
+		if _, err := c.Depths.heights(*base); err != nil {
 			if raw.DepthKind == nil {
 				base = nil
 			} else {
@@ -535,11 +561,11 @@ func decodeCalibration(data []byte, legacy bool) (savedCalibration, error) {
 	if base != nil {
 		c.CenterContactZ, c.Estimated = base, raw.Estimated
 	}
-	other, ok := decodeDepths(raw.OtherDepths, m)
+	other, ok := decodeDepths(raw.OtherDepths)
 	c.OtherNeedsSelection = c.OtherNeedsSelection || raw.OtherNeedsSelection || !ok || other.Count > c.DepthKind.other().maxLevels()
 	if !c.OtherNeedsSelection && other.Count != 0 {
 		if base != nil {
-			_, err := other.heights(m, *base)
+			_, err := other.heights(*base)
 			c.OtherNeedsSelection = err != nil
 		}
 		if !c.OtherNeedsSelection {
@@ -549,7 +575,7 @@ func decodeCalibration(data []byte, legacy bool) (savedCalibration, error) {
 	return c, nil
 }
 
-func decodeDepths(data json.RawMessage, m levelMap) (depthSelection, bool) {
+func decodeDepths(data json.RawMessage) (depthSelection, bool) {
 	var d depthSelection
 	if data == nil {
 		return d, true
@@ -573,7 +599,7 @@ func decodeDepths(data json.RawMessage, m levelMap) (depthSelection, bool) {
 		return d, true
 	}
 	// Check the depth selection independently of the possibly missing base.
-	_, err := d.heights(m, plotHomeZ)
+	_, err := d.heights(plotHomeZ)
 	return d, err == nil
 }
 
@@ -598,10 +624,16 @@ func inferredPenDownZ(m levelMap, up float64) (float64, bool) {
 }
 
 func (c savedCalibration) restore(s *penSettings) {
-	if c.CenterContactZ == nil || c.NeedsSelection {
+	if c.NeedsSelection || c.Depths.Count == 0 {
 		return
 	}
-	z, err := c.Depths.heights(c.Level, *c.CenterContactZ)
+	// Without a paper contact the preview still needs distinct relative Zs.
+	// Never substitute the scrap-paper contact; calibrationBlocker gates output.
+	base := c.Depths.previewBase(s.PenDownZ)
+	if c.CenterContactZ != nil {
+		base = *c.CenterContactZ
+	}
+	z, err := c.Depths.heights(base)
 	if err != nil {
 		return
 	}
@@ -614,10 +646,4 @@ func (c savedCalibration) restore(s *penSettings) {
 	}
 	s.PenDownZ = z[0]
 	copy(s.Pressure.ExtraZ[:], z[1:n])
-	up := liftAbove(z[n-1] + c.Level.peakCorrection())
-	if c.MigratedUp != nil {
-		s.PenUpZ = *c.MigratedUp
-	} else if !inSettingsRange(s.PenUpZ, up, 256-finalPenLiftMM) {
-		s.PenUpZ = up
-	}
 }

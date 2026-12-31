@@ -114,7 +114,7 @@ func TestLevelPatternAndExtrapolation(t *testing.T) {
 		}
 	}
 	m := levelMap{X: 25, Y: 30, W: 106, H: 112.8}
-	cfg.PenUpZ = .89
+	cfg.PenUpZ = .499
 	if _, err := levelPreview(cfg, m); err == nil {
 		t.Fatal("insufficient ladder clearance")
 	}
@@ -149,7 +149,9 @@ func TestLevelPanel(t *testing.T) {
 		}
 		tt.Frame()
 	}
-	click("笔压校准")
+	click("画纸管理")
+	// Leave room for negative correction beyond the zero-ink corner.
+	a.calibrationZ.Set(1)
 	run := a.scanSnapshot()
 	if !run.valid() {
 		t.Fatal("missing calibration frame")
@@ -164,7 +166,7 @@ func TestLevelPanel(t *testing.T) {
 	a.levelCounts[0].Set("0")
 	a.levelCounts[24].Set("18")
 	tt.Frame()
-	if btn, ok := tt.AccessByRole(ui.RoleButton, "应用调平与笔压"); !ok || !btn.Disabled {
+	if btn, ok := tt.AccessByRole(ui.RoleButton, "仅应用等高线"); !ok || !btn.Disabled {
 		t.Fatal("invalid count accepted")
 	}
 	field, ok := tt.AccessByRole(ui.RoleTextField, "第 5 行第 5 列可见线数")
@@ -175,7 +177,7 @@ func TestLevelPanel(t *testing.T) {
 	tt.Key(ui.Ctrl, ui.KeyA)
 	tt.Type("17")
 	tt.Frame()
-	click("应用调平与笔压")
+	click("仅应用等高线")
 	want := run
 	for i := range want.Counts {
 		want.Counts[i] = 8
@@ -193,12 +195,12 @@ func TestLevelPanel(t *testing.T) {
 	}
 	a.levelCounts[12].Set("9")
 	tt.Frame()
-	click("应用调平与笔压")
+	click("仅应用等高线")
 	checkMap(want)
 	click("取消")
 	checkMap(want)
-	click("应用调平与笔压")
-	click("确认替换原底图")
+	click("仅应用等高线")
+	click("确认只替换底图")
 	want.Counts[12] = 9
 	checkMap(want)
 	down := a.penDownZ.Peek()
@@ -210,10 +212,10 @@ func TestLevelPanel(t *testing.T) {
 		click("清除校准数据")
 		bottom()
 		checkMap(want)
-		if !tt.HasText("将永久清除调平底图和笔压档位") || tt.HasText("清除校准数据") {
+		if !tt.HasText("将永久清除调平底图和接触高度") || tt.HasText("清除校准数据") {
 			t.Fatal("clear must switch to an explicit warning and confirmation")
 		}
-		btn, ok := tt.AccessByRole(ui.RoleButton, "确认清除底图和笔压")
+		btn, ok := tt.AccessByRole(ui.RoleButton, "确认清除画纸校准")
 		p := btn.Bounds.Center()
 		if !ok || btn.Disabled || btn.Bounds.Empty() || !image.Pt(int(p.X), int(p.Y)).In(tt.Image().Bounds()) {
 			t.Fatalf("clear confirmation inaccessible at %v", size)
@@ -233,7 +235,7 @@ func TestLevelPanel(t *testing.T) {
 	a.busy.Set(false)
 	a.waitingForPen.Set(true)
 	tt.Frame()
-	if tab, ok := tt.AccessByRole(ui.RoleTab, "笔压校准"); !ok || !tab.Disabled {
+	if tab, ok := tt.AccessByRole(ui.RoleTab, "画纸管理"); !ok || !tab.Disabled {
 		t.Fatal("calibration tab available while waiting for pen")
 	}
 	for _, label := range []string{"换纸调高", "验证笔压", "绘制图样", "清除校准数据"} {
@@ -247,8 +249,8 @@ func TestLevelPanel(t *testing.T) {
 	tt.Frame()
 	click("清除校准数据")
 	click("图像处理")
-	click("笔压校准")
-	if _, ok := tt.AccessByRole(ui.RoleButton, "确认清除底图和笔压"); ok {
+	click("画纸管理")
+	if _, ok := tt.AccessByRole(ui.RoleButton, "确认清除画纸校准"); ok {
 		t.Fatal("pending clear survived leaving calibration")
 	}
 	checkMap(want)
@@ -265,7 +267,7 @@ func TestLevelPanel(t *testing.T) {
 	}
 	a.penHeightsConfirmed.Set(true)
 	click("清除校准数据")
-	click("确认清除底图和笔压")
+	click("确认清除画纸校准")
 	if a.levelActive() || a.centerContactZ.Peek() >= 0 || a.penDownZ.Peek() != down || a.penHeightsConfirmed.Peek() || !a.arcFitting.Peek() {
 		t.Fatal("clear did not restore unlevelled output")
 	}
@@ -318,19 +320,17 @@ func TestContactPanel(t *testing.T) {
 				tt.Type(value)
 				tt.Frame()
 			}
-			click("笔压校准")
+			click("画纸管理")
 			for _, mode := range []string{"绘制图样", "验证笔压", "换纸调高"} {
 				click(mode)
-				for _, label := range []string{"连接 Bambu Lab A1", "归零并移至中心", "画纸已固定且画笔已安装", "抬笔 Z 高度 mm", "Z− 靠近纸面", "落笔和抬笔高度已确认", "上传 SD 卡并绘制"} {
+				for _, label := range []string{"连接 Bambu Lab A1", "归零并移至中心", "画纸已固定且画笔已安装", "抬笔偏移 mm", "Z− 靠近纸面", "落笔和抬笔高度已确认", "上传 SD 卡并绘制"} {
 					if tt.HasText(label) {
 						t.Fatalf("%s duplicates device control %s", mode, label)
 					}
 				}
 			}
-			probe, hasProbe := tt.AccessByRole(ui.RoleButton, "下降一级并试画正方形")
-			apply, hasApply := tt.AccessByRole(ui.RoleButton, "应用中心接触 Z")
-			if !hasProbe || !hasApply || apply.Bounds.Y <= probe.Bounds.Y {
-				t.Fatal("manual confirmation must follow the square trial")
+			if _, ok := tt.AccessByRole(ui.RoleButton, "下降一级并试画正方形"); ok {
+				t.Fatal("motor controls must stay in the device panel")
 			}
 			if !tt.HasText(adjustContactTitle) || a.editorStatus.Get() != adjustContactTitle || a.plotUnavailableReason() != "单点试画请使用换纸调高面板" || len(a.preview.Get().Paths) != 0 || a.scanSnapshot() != (levelMap{}) || tt.HasText("上传 SD 卡并绘制") {
 				t.Fatal("adjustment exposed drawing controls or output", tt.Texts())
@@ -344,6 +344,13 @@ func TestContactPanel(t *testing.T) {
 			if a.centerContactZ.Get() != base {
 				t.Fatal("input applied before confirmation")
 			}
+			a.calibrationLoadError.Set("无法读取等高线底图")
+			tt.Frame()
+			if btn, ok := tt.AccessByRole(ui.RoleButton, "应用中心接触 Z"); !ok || !btn.Disabled || !tt.HasText("无法读取等高线底图") {
+				t.Fatal("offered a manual height that cannot be saved")
+			}
+			a.calibrationLoadError.Set("")
+			tt.Frame()
 			click("应用中心接触 Z")
 			if a.centerContactZ.Get() != 1.35 || a.penDownZ.Get() != 1.25 || a.busy.Get() || a.homed.Get() {
 				t.Fatal("offline application failed", a.errorText.Get())
@@ -399,11 +406,11 @@ func TestContactPanel(t *testing.T) {
 			tt.Scroll(ui.Point{X: 160, Y: 400}, 0, 2000)
 			click("清除校准数据")
 			tt.Scroll(ui.Point{X: 160, Y: 400}, 0, 2000)
-			if !tt.HasText("确认清除底图和笔压") || a.level.Get() != m {
+			if !tt.HasText("确认清除画纸校准") || a.level.Get() != m {
 				t.Fatal("missing clear confirmation")
 			}
 			click("取消")
-			if a.level.Get() != m || tt.HasText("确认清除底图和笔压") {
+			if a.level.Get() != m || tt.HasText("确认清除画纸校准") {
 				t.Fatal("clear cancellation")
 			}
 		})
@@ -524,7 +531,7 @@ func TestContactBaseOutput(t *testing.T) {
 	a.applyContactBase(1.35)
 	settle()
 	if a.centerContactZ.Peek() != 1.35 || a.contactDraft.Peek() != 1.35 || math.Abs(a.penDownZ.Peek()-1.25) > 1e-12 ||
-		math.Abs(a.extraZ[0].Peek()-1.325) > 1e-12 || a.penUpZ.Peek() != 1.954 || math.Abs(a.trialZ()-1.3) > 1e-12 {
+		math.Abs(a.extraZ[0].Peek()-1.325) > 1e-12 || a.penUpZ.Peek() != 1.979 || math.Abs(a.trialZ()-1.3) > 1e-12 {
 		t.Fatalf("wrong heights: %+v, trial %g", a.settingsSnapshot(), a.trialZ())
 	}
 	if a.contactZ.Peek() >= 0 || a.penHeightsConfirmed.Peek() {
@@ -590,8 +597,8 @@ func TestContactBaseOutput(t *testing.T) {
 func TestContactBaseRejected(t *testing.T) {
 	a, tt, _, settle := previewEditor(t)
 	a.applyContactBase(2)
-	if a.levelActive() || a.centerContactZ.Peek() >= 0 || a.trialZ() != 1 {
-		t.Fatal("manual height replaced without a map")
+	if a.levelActive() || a.centerContactZ.Peek() != 2 || a.trialZ() != 2 {
+		t.Fatal("standalone contact must work without a map")
 	}
 	a.switchPen(brush)
 	settle()
@@ -676,7 +683,7 @@ func TestLevelPressureRegistration(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := readAppSettingsFile(file)
-	if err != nil || got.Pressure != settings.Pressure || got.PenDownZ != settings.PenDownZ || got.PenUpZ != settings.PenUpZ {
+	if err != nil || got.Pressure != settings.Pressure || got.PenDownZ != settings.PenDownZ || got.LiftOffset != settings.LiftOffset {
 		t.Fatalf("lost pressure settings: %+v %v", got, err)
 	}
 	a.calibrationMode.Set(verifyPressure)
