@@ -33,6 +33,9 @@ func TestPressureScanOrderAndLabels(t *testing.T) {
 			z := cfg.pressureZ(circle)
 			if line[0].y <= 9 {
 				labels[circle]++
+				if len(line) != len(scanDigits[n-circle]) || line[0] != (point{cx - 1 + scanDigits[n-circle][0].x, 5 + scanDigits[n-circle][0].y}) {
+					t.Fatalf("wrong printed level for circle %d, want %d", circle, n-circle)
+				}
 				z = cfg.PenDownZ
 			} else {
 				if len(line) == 2 {
@@ -57,7 +60,7 @@ func TestPressureScanOrderAndLabels(t *testing.T) {
 			}
 		}
 	}
-	cfg.PenUpZ = 1.6
+	cfg.PenUpZ = 1.229
 	if _, err := pressureScan(cfg, 0, 0); err == nil {
 		t.Fatal("insufficient clearance")
 	}
@@ -75,11 +78,11 @@ func TestCalibrationDepthLimits(t *testing.T) {
 	}
 	center := m.contact(point{plotHomeX, plotHomeY})
 	for _, d := range []depthSelection{{}, {Count: 5}, {Count: 1, Ticks: [4]int{-1}}, {Count: 2, Ticks: [4]int{1, 1}}, {Count: 1, Ticks: [4]int{6}}} {
-		if _, err := d.heights(m, center); err == nil {
+		if _, err := d.heights(center); err == nil {
 			t.Fatalf("unsafe or invalid depths: %+v", d)
 		}
 	}
-	z, err := (depthSelection{Count: 2, Ticks: [4]int{5, 0}}).heights(m, center)
+	z, err := (depthSelection{Count: 2, Ticks: [4]int{5, 0}}).heights(center)
 	if err != nil || z[0] != 0 || z[1] != .025 {
 		t.Fatalf("first continuous mark: %v %v", z, err)
 	}
@@ -103,7 +106,7 @@ func TestCalibrationAdjustedLimits(t *testing.T) {
 		}
 	}
 	for _, base := range []float64{low - 1e-6, high + 1e-6} {
-		if _, err := d.heights(m, base); err != nil {
+		if _, err := d.heights(base); err != nil {
 			t.Fatalf("base %g safe at center: %v", base, err)
 		}
 		if _, err := d.adjustedHeights(m, base); err == nil || err.Error() != "调平后落笔 Z 超出 0–90 mm，请调整中心接触 Z 或笔压" {
@@ -112,7 +115,7 @@ func TestCalibrationAdjustedLimits(t *testing.T) {
 	}
 	single := depthSelection{Count: 1, Ticks: [4]int{20}}
 	for _, base := range []float64{math.NaN(), math.Inf(-1), math.Inf(1), -.01, .099, 90.001} {
-		if _, err := single.heights(m, base); err == nil {
+		if _, err := single.heights(base); err == nil {
 			t.Fatalf("accepted invalid center contact %g", base)
 		}
 	}
