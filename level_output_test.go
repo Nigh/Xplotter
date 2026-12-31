@@ -59,7 +59,7 @@ func TestLevelOutputRejectsUnsafeJobsBeforeWriting(t *testing.T) {
 		{"drop below zero", 2, .05, 4, 88, 128},
 		{"endpoint above home", 15, 89.95, 92, 128, 88},
 		{"interior below zero", 2, .05, 4, 30, 128},
-		{"interior too close to lift", 15, 1, 1.55, 30, 128},
+		{"interior too close to lift", 15, 1, 1.25, 30, 128},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := outputTestLevel()

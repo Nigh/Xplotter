@@ -16,7 +16,11 @@ func TestPressurePreviewWidths(t *testing.T) {
 	cfg := defaultPlotConfig()
 	cfg.ImageScale = 256
 	cfg.PenWidth = 2
-	cfg.Pressure = pressureProfile{pressureTones{Count: 4, Gray: [4]int{0, 64, 128, 192}}, [3]float64{.1, .2, .3}}
+	cfg.Pressure = pressureProfile{
+		pressureTones: pressureTones{Count: 4, Gray: [4]int{0, 64, 128, 192}},
+		ExtraZ:        [3]float64{.1, .2, .3},
+		Widths:        [4]float64{.35, 1.7, .55, .95},
+	}
 	var lines [][]point
 	for _, y := range []float64{80, 110, 140, 170} {
 		lines = append(lines, []point{{40, y}, {210, y}})
@@ -33,7 +37,7 @@ func TestPressurePreviewWidths(t *testing.T) {
 		a.preview.Set(v)
 		a.finalPreview.Set(true)
 		a.previewZoom.Set(2)
-		a.previewPanX, a.previewPanY = -490, -490
+		a.previewPanX, a.previewPanY = -128, -128
 		a.canvas = ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Draw(func(p *ui.Painter, r ui.Rect) { drawPlotPreview(a, p, r) })
 		watchPreviewRepaint(a)
 	}, 1024, 1024)
@@ -57,7 +61,7 @@ func TestPressurePreviewWidths(t *testing.T) {
 				r := img.RGBAAt(int(pos[0]), int(pos[1])+dy).R
 				pixels += float64(255-r) / float64(255-ink)
 			}
-			want := 2 * float64(bed.scale) * float64(255-i*64) / 255
+			want := cfg.Pressure.Widths[i] * float64(bed.scale)
 			if math.Abs(pixels-want) > 1 {
 				t.Fatalf("lengths=%v gray %d: %.2f pixels, want %.2f", lengths, i*64, pixels, want)
 			}
@@ -80,6 +84,18 @@ func TestLengthPreviewArcAndLayers(t *testing.T) {
 		t.Fatal("arc or hidden layer counted incorrectly")
 	}
 }
+
+func TestLengthPreviewVectorPenVisibility(t *testing.T) {
+	paths := [][]point{{{0, 0}, {2, 0}}, {{0, 1}, {2, 1}}}
+	v := plotPreview{Paths: paths, ContourPaths: paths, PenIndices: []int{1, 0}}
+	if g := groupLengths(v, 0, false, true, false); len(g[1].paths) != 0 {
+		t.Fatal("hidden vector contours counted as hatches without region IDs")
+	}
+	if g := groupLengths(v, 0, true, false, false); len(g[1].paths) != 2 || len(g[1].pens) != 2 || g[1].pens[0] != 1 || g[1].pens[1] != 0 {
+		t.Fatal("visible vector contours lost their pens")
+	}
+}
+
 func TestLengthPreviewDoesNotChangeJob(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("APPDATA", dir)

@@ -33,6 +33,7 @@ type localGeometry struct {
 	arcs     [][]fittedArc
 	reversed []bool
 	contours int
+	sources  []int // original contour index per fragment; nil for identity
 	ids      []int
 	levels   []uint8
 	isolated []bool
@@ -62,39 +63,111 @@ func (g placedGeometry) matches(part plotComponent) bool {
 	return g.trace == part.trace && math.Abs(prev.ImageWidth-part.frame.w) <= 1e-9 && math.Abs(prev.ImageHeight-part.frame.h) <= 1e-9
 }
 
-// Two imports may share their trace but have different block overrides.
+// Two imports may share their trace but have different local pen overrides.
 // For a reused trace the local geometry already matches, so compare IDs only.
 func (g placedGeometry) sameInkLayers(part plotComponent, m *inkMapping) bool {
-	if g.scene == part.scene || m == nil || len(m.overrides) == 0 || part.trace.inks == nil {
+	if g.scene == part.scene || m == nil || len(m.contours) == 0 {
 		return true
 	}
 	return g.scene != nil && part.scene != nil && slices.EqualFunc(g.scene.layers, part.scene.layers,
 		func(a, b artworkLayer) bool { return a.id == b.id })
 }
 
-func (l *localGeometry) penIndices(part plotComponent, m *inkMapping) ([]int, error) {
-	if m == nil || part.trace.inks == nil || len(l.ids) == 0 {
-		return nil, nil
+func (l *localGeometry) sourceContour(i int) int {
+	if l.sources != nil {
+		return l.sources[i]
 	}
-	byID := m.resolve(part)
-	if len(byID) == 0 {
-		return nil, nil
-	}
+	return i
+}
+
+func (l *localGeometry) pathInks(part plotComponent, cfg plotConfig) ([]int, []float64, error) {
+	m, bands := cfg.inks, cfg.Pressure.Count
 	var pens []int
-	for i, id := range l.ids {
-		pen := byID[int32(id)]
-		if pen == 0 {
-			continue
+	var heights []float64
+	assign := func(i, pen, level int) {
+		if pen != 0 {
+			if pens == nil {
+				pens = make([]int, len(l.paths))
+			}
+			pens[i] = pen
 		}
-		if pen < 0 || pen >= len(m.colors) {
-			return nil, errPenAssignment
+		if level != 0 || len(l.levels) != 0 {
+			if heights == nil {
+				heights = make([]float64, len(l.paths))
+				for j := range heights {
+					heights[j] = cfg.PenDownZ
+				}
+			}
+			heights[i] = cfg.pressureZ(level)
 		}
-		if pens == nil {
-			pens = make([]int, len(l.paths))
-		}
-		pens[l.contours+i] = pen
 	}
-	return pens, nil
+	if m != nil && l.contours > 0 && (m.contourHex != "" || len(m.contours) != 0) {
+		type stroke struct{ pen, band int }
+		contour := func(hex string, level int) stroke {
+			if hex == "" {
+				return stroke{}
+			}
+			n := m.levelCount(hex)
+			if level < 0 || level > n || n > bands {
+				return stroke{pen: -1}
+			}
+			if level == 0 {
+				level = n
+			}
+			return stroke{m.index(hex), penLevel(n-level, n, bands)}
+		}
+		base := contour(m.contourHex, m.contourLevel)
+		byContour := make(map[int]stroke)
+		for _, o := range m.contours {
+			if i := o.contour(part, cfg.PenWidth); i >= 0 {
+				byContour[i] = contour(o.hex, o.level)
+			}
+		}
+		for i := range l.contours {
+			s, ok := byContour[l.sourceContour(i)]
+			if !ok {
+				s = base
+			}
+			if s.pen < 0 {
+				return nil, nil, errPenAssignment
+			}
+			assign(i, s.pen, s.band)
+		}
+	}
+	inks := part.trace.inks
+	if m == nil || inks == nil || len(l.paths) == l.contours {
+		for i, level := range l.levels {
+			assign(l.contours+i, 0, int(level))
+		}
+		return pens, heights, nil
+	}
+	if len(l.ids) != len(l.paths)-l.contours {
+		return nil, nil, errPenAssignment
+	}
+	type hatch struct {
+		pen    int
+		levels [4]int
+	}
+	byRule := make([]hatch, len(m.rules))
+	for i, rule := range m.rules {
+		pen, n := m.index(rule.hex), m.levelCount(rule.hex)
+		if pen < 0 || n > bands || rule.levels == 0 || rule.levels>>n != 0 {
+			return nil, nil, errPenAssignment
+		}
+		byRule[i] = hatch{pen, rule.pressureMap(n, bands)}
+	}
+	for i, id := range l.ids {
+		if id <= 0 || id >= len(inks.rules) || inks.rules[id] <= 0 || inks.rules[id] > len(byRule) {
+			return nil, nil, errPenAssignment
+		}
+		r := byRule[inks.rules[id]-1]
+		var band uint8
+		if len(l.levels) != 0 {
+			band = l.levels[i]
+		}
+		assign(l.contours+i, r.pen, r.levels[band])
+	}
+	return pens, heights, nil
 }
 
 // The UI may publish a placement synchronously only if no group needs
@@ -137,6 +210,7 @@ func prepareComponents(ctx context.Context, parts []plotComponent, cfg plotConfi
 	old := previous.Config
 	cached, keepOrder := previous.reusableGroups(cfg, bounds, len(parts), byRegion)
 	moved := cfg.CurrentX != old.CurrentX || cfg.CurrentY != old.CurrentY
+	sameHeights := old.PenDownZ == cfg.PenDownZ && old.Pressure.ExtraZ == cfg.Pressure.ExtraZ
 	reclipped, changedCounts := false, false
 	base := 0
 	offset := cfg.placementOffset()
@@ -187,12 +261,12 @@ func prepareComponents(ctx context.Context, parts []plotComponent, cfg plotConfi
 		}
 		group.scene = part.scene
 		l := group.local
-		if !samePens {
-			pens, err := l.penIndices(part, cfg.inks)
+		if !samePens || !sameHeights {
+			pens, heights, err := l.pathInks(part, cfg)
 			if err != nil {
 				return plotPreview{}, err
 			}
-			group.preview.PenIndices = pens
+			group.preview.PenIndices, group.preview.PathZ = pens, heights
 		}
 		if len(l.ids) > 0 && (group.preview.RegionIDs == nil || !keepOrder) {
 			group.preview.RegionIDs = make([]int, len(l.paths))
@@ -207,16 +281,6 @@ func prepareComponents(ctx context.Context, parts []plotComponent, cfg plotConfi
 		group.preview.Config = cfg
 		group.preview.Config.ImageX, group.preview.Config.ImageY = f.x, f.y
 		group.preview.Config.ImageWidth, group.preview.Config.ImageHeight, group.preview.Config.ImageScale = f.w, f.h, max(f.w, f.h)
-		if len(group.local.levels) > 0 && (group.preview.PathZ == nil || old.PenDownZ != cfg.PenDownZ || old.Pressure.ExtraZ != cfg.Pressure.ExtraZ) {
-			z := make([]float64, len(group.local.paths))
-			for i := range group.local.contours {
-				z[i] = cfg.PenDownZ
-			}
-			for i, level := range group.local.levels {
-				z[group.local.contours+i] = cfg.pressureZ(int(level))
-			}
-			group.preview.PathZ = z
-		}
 	}
 	if keepOrder {
 		geometry.order = previous.geometry.order
@@ -232,7 +296,7 @@ func prepareComponents(ctx context.Context, parts []plotComponent, cfg plotConfi
 			}
 			return geometry.applyOrder(ctx, cfg, true)
 		}
-		if old.PenDownZ == cfg.PenDownZ && old.Pressure.ExtraZ == cfg.Pressure.ExtraZ {
+		if sameHeights {
 			if !moved {
 				previous.geometry, previous.Config = geometry, cfg
 				return previous, nil
@@ -340,6 +404,15 @@ func (g *placedGeometry) prepare(ctx context.Context, frame artworkLayer, cfg pl
 			l.paths = append(l.paths, stroke)
 			g.preview.SegmentsBefore += len(stroke) - 1
 			if i < t.ContourCount {
+				if l.sources == nil && l.contours != i {
+					l.sources = make([]int, l.contours, t.ContourCount)
+					for j := range l.sources {
+						l.sources[j] = j
+					}
+				}
+				if l.sources != nil {
+					l.sources = append(l.sources, i)
+				}
 				l.contours++
 				continue
 			}
@@ -626,6 +699,7 @@ func (g *plotGeometry) preview(ctx context.Context, cfg plotConfig, dirty bool, 
 				if pens == nil {
 					pens = make([]int, n)
 				}
+				copy(pens[c:], p.PenIndices[:len(p.ContourPaths)])
 				copy(pens[contours+h:], p.PenIndices[len(p.ContourPaths):])
 			}
 		}
@@ -636,6 +710,7 @@ func (g *plotGeometry) preview(ctx context.Context, cfg plotConfig, dirty bool, 
 					heights[i] = cfg.PenDownZ
 				}
 			}
+			copy(heights[c:], p.PathZ[:len(p.ContourPaths)])
 			copy(heights[contours+h:], p.PathZ[len(p.ContourPaths):])
 		}
 		v.OutOfBoundsContours = append(v.OutOfBoundsContours, p.OutOfBoundsContours...)

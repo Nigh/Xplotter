@@ -23,7 +23,7 @@ func TestAppSettingsStoreRoundTrip(t *testing.T) {
 	want.HatchSpacing, want.HatchMaxSpacing = 1.15, 12.75
 	want.HatchInsetMultiplier = 1.75
 	want.PenDownZ = 90
-	want.PenUpZ = 94
+	want.LiftOffset = .1
 	want.OutlineFirst = true
 	want.Adaptive = true
 	want.ContourPasses = 3
@@ -56,6 +56,10 @@ func TestPenSettingsMigration(t *testing.T) {
 		{`{"pen_kind":"gel","pressure":{"count":2,"gray":[0,128],"extra_z":[0.2]}}`, 0, ""},
 		{`{"pen_kind":"brush","other_pen":{"pressure":{"count":2,"gray":[0,128],"extra_z":[0.2]}}}`, 0, ""},
 		{`{"pen_kind":"gel","other_pen":{"z_resolution":0.101}}`, 0, ""},
+		{`{"pressure_strip":{"step":0.011}}`, 0, ""},
+		{`{"pressure_strip":{"lines":2.5}}`, 0, ""},
+		{`{"pressure_strip":{"spacing":0}}`, 0, ""},
+		{`{"other_pen":{"pressure":{"widths":[0,-0.2]}}}`, 0, ""},
 	} {
 		s, err := decodeAppSettings([]byte(tc.data), tc.calibrated)
 		if tc.kind == "" {
@@ -105,6 +109,82 @@ func TestPenDamagedCalibrationProfiles(t *testing.T) {
 	}
 }
 
+func TestPenLegacyDefaultUsesNamedSlot(t *testing.T) {
+	settings, _ := calibrationStorePaths(t)
+	base := 1.5
+	brushDepths := depthSelection{Count: 2, Ticks: [4]int{50, 10}}
+	if err := saveCalibration(savedCalibration{
+		CenterContactZ: &base, DepthKind: gel, Depths: depthSelection{Count: 1}, OtherDepths: brushDepths,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(filepath.Dir(settings), "colors.json")
+	if err := os.WriteFile(path, []byte(`[{"name":"红","hex":"#FF0000","kind":"brush"}]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	withStoredCalibration(t, func(a *appState, _ *ui.Tester) {
+		cfg := a.plotConfig()
+		if a.contactDepths() != brushDepths || cfg.Pressure.Count != 2 || cfg.PenDownZ != 1.25 || cfg.pressureZ(1) != 1.45 {
+			t.Fatalf("default brush used active gel pressure: %+v", cfg.Pressure)
+		}
+	})
+}
+
+func TestPenDamagedSelectionSurvivesPaletteSave(t *testing.T) {
+	calibrationStorePaths(t)
+	base := 1.5
+	if err := saveCalibration(savedCalibration{CenterContactZ: &base, DepthKind: gel, NeedsSelection: true}); err != nil {
+		t.Fatal(err)
+	}
+	p := penProfile{Depths: depthSelection{Count: 1}}
+	withStoredCalibration(t, func(a *appState, _ *ui.Tester) {
+		if err := a.savePen("新增", penColor{"绿", "#008000"}, p); err != nil {
+			t.Fatal(err)
+		}
+	})
+	withStoredCalibration(t, func(a *appState, tt *ui.Tester) {
+		if a.pressureProblem() != reselectPressure {
+			t.Fatal("unrelated palette save authorized damaged pressure")
+		}
+		if err := a.savePen("保存修改", initialColors[0], p); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		if a.pressureProblem() != "" {
+			t.Fatal("explicit pressure selection did not repair default", a.pressureProblem())
+		}
+		a.multiColor.Set(true)
+		a.preview.Set(plotPreview{Config: a.plotConfig(), Paths: [][]point{{{10, 10}, {20, 20}}}, PenIndices: []int{1}})
+		if !strings.Contains(a.outputCalibrationProblem(), reselectPressure) {
+			t.Fatal("repairing the default silently repaired another pen")
+		}
+	})
+}
+
+func TestPenDamagedLibraryBlocksFallbackOutput(t *testing.T) {
+	settings, _ := calibrationStorePaths(t)
+	if err := saveAppSettings(defaultAppSettings()); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(filepath.Dir(settings), "colors.json")
+	if err := os.WriteFile(path, []byte(`[{`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	withStoredCalibration(t, func(a *appState, _ *ui.Tester) {
+		for _, multi := range []bool{false, true} {
+			a.multiColor.Set(multi)
+			v := plotPreview{Config: a.plotConfig(), Paths: [][]point{{{10, 10}, {20, 20}}}}
+			if multi {
+				v.PenIndices = []int{1}
+			}
+			a.preview.Set(v)
+			if _, err := a.currentJob(); err == nil || !strings.Contains(err.Error(), path) {
+				t.Fatalf("temporary fallback pen reached output: %v", err)
+			}
+		}
+	})
+}
+
 func TestAppSettingsMigrateRemovedModes(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "settings.json")
 	for _, tc := range []struct {
@@ -124,7 +204,7 @@ func TestAppSettingsMigrateRemovedModes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if selectedMode(got.Mode) != tc.want || got.HatchAngle != -30 || got.PenDownZ != 90 || got.PenUpZ != 94 {
+		if selectedMode(got.Mode) != tc.want || got.HatchAngle != -30 || got.PenDownZ != 90 || got.LiftOffset != .5 {
 			t.Fatalf("migration from %q lost settings: %+v", tc.mode, got)
 		}
 	}
@@ -246,7 +326,7 @@ func TestAppSettingsRestoreIntoSignals(t *testing.T) {
 	want.HatchSpacing, want.HatchMaxSpacing = .65, 2.85
 	want.HatchInsetMultiplier = 1.5
 	want.PenDownZ = 89.5
-	want.PenUpZ = 94.5
+	want.LiftOffset = .325
 	path, err := userAppFilePath("settings.json")
 	if err != nil {
 		t.Fatal(err)
@@ -280,7 +360,7 @@ func TestAppSettingsRestoreIntoSignals(t *testing.T) {
 		state.denoise.Peek() != want.Denoise || state.arcTolerance.Peek() != want.ArcTolerance ||
 		state.hatchSpacing.Peek() != want.HatchSpacing || state.hatchMaxSpacing.Peek() != want.HatchMaxSpacing ||
 		state.hatchInsetMultiplier.Peek() != want.HatchInsetMultiplier ||
-		state.penDownZ.Peek() != want.PenDownZ || state.penUpZ.Peek() != want.PenUpZ {
+		state.penDownZ.Peek() != want.PenDownZ || state.liftOffset.Peek() != want.LiftOffset || state.penUpZ.Peek() != 89.825 {
 		t.Fatalf("restored values: mode=%q brightness=%v denoise=%v arc-tolerance=%v hatch-inset=%v pen-down=%v pen-up=%v",
 			state.mode.Peek(), state.brightness.Peek(), state.denoise.Peek(), state.arcTolerance.Peek(),
 			state.hatchInsetMultiplier.Peek(), state.penDownZ.Peek(), state.penUpZ.Peek())
@@ -355,7 +435,7 @@ func TestCalibrationLegacyLift(t *testing.T) {
 				if got := a.trialZ(); math.Abs(tc.up-got-.5) > 1e-12 {
 					t.Fatalf("extrapolated Z %g lacks expected clearance below %g", got, tc.up)
 				}
-				a.penUpZ.Set(5)
+				a.liftOffset.Set(.2)
 				a.penHeightsConfirmed.Set(true)
 				tt.Frame()
 				if err := saveAppSettings(a.settingsSnapshot()); err != nil {
@@ -364,7 +444,7 @@ func TestCalibrationLegacyLift(t *testing.T) {
 			})
 			withStoredCalibration(t, func(a *appState, tt *ui.Tester) {
 				base := a.centerContactZ.Peek()
-				if math.Abs(base-tc.want) > 1e-12 || a.penUpZ.Peek() != 5 || !tt.HasText(warning) || a.penHeightsConfirmed.Peek() {
+				if math.Abs(base-tc.want) > 1e-12 || math.Abs(a.penUpZ.Peek()-(tc.up-.3)) > 1e-12 || !tt.HasText(warning) || a.penHeightsConfirmed.Peek() {
 					t.Fatalf("re-estimated after restart: %g, up %g", base, a.penUpZ.Peek())
 				}
 				if tc.slope {
@@ -380,7 +460,7 @@ func TestCalibrationLegacyLift(t *testing.T) {
 				tt.Frame()
 				c, err := loadCalibration()
 				if err != nil || c.CenterContactZ == nil || *c.CenterContactZ != base || c.Level != m ||
-					c.Estimated || c.MigratedUp != nil || !c.RelativeOnly || a.estimatedContact.Peek() || tt.HasText(warning) {
+					c.Estimated || !c.RelativeOnly || a.estimatedContact.Peek() || tt.HasText(warning) {
 					t.Fatalf("manual confirmation lost the map or kept the estimate: %+v %v", c, err)
 				}
 			})
@@ -448,10 +528,9 @@ func TestCalibrationLegacyDepths(t *testing.T) {
 		t.Fatalf("absolute scan was reinterpreted: %+v %v", c, err)
 	}
 	s := defaultAppSettings()
-	s.PenUpZ = .5
 	c.restore(&s.penSettings)
-	if math.Abs(s.PenDownZ-.1) > 1e-12 || math.Abs(s.Pressure.ExtraZ[0]-.175) > 1e-12 || s.PenUpZ != .778 {
-		t.Fatalf("incorrect pressure or extrapolated lift: %+v", s)
+	if math.Abs(s.PenDownZ-.1) > 1e-12 || math.Abs(s.Pressure.ExtraZ[0]-.175) > 1e-12 {
+		t.Fatalf("incorrect pressure: %+v", s)
 	}
 }
 
@@ -513,7 +592,7 @@ func TestCalibrationRestart(t *testing.T) {
 		a.applyContactBase(1.35)
 		tt.Frame()
 		a.pressureGray[1].Set(101)
-		a.penUpZ.Set(6)
+		a.liftOffset.Set(.1)
 		draft := m
 		draft.BaseZ = 3
 		a.rememberLevel(draft)
@@ -522,7 +601,7 @@ func TestCalibrationRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 		data, err := os.ReadFile(settings)
-		if err != nil || strings.Contains(string(data), "drawing_level") || strings.Contains(string(data), "pressure_depths") {
+		if err != nil || strings.Contains(string(data), "drawing_level") || strings.Contains(string(data), "pressure_depths") || strings.Contains(string(data), "pen_up_z") {
 			t.Fatalf("ordinary settings still contain calibration: %s %v", data, err)
 		}
 	})
@@ -538,8 +617,8 @@ func TestCalibrationRestart(t *testing.T) {
 				a.centerContactZ.Peek() != 1.35 || a.penDownZ.Peek() != 1.25 || math.Abs(a.extraZ[0].Peek()-1.325) > 1e-12 {
 				t.Fatalf("lost calibration after restart, corrupt=%v: %+v", corrupt, a.settingsSnapshot())
 			}
-			if !corrupt && (a.pressureGray[1].Peek() != 101 || a.penUpZ.Peek() != 6) {
-				t.Fatal("restore overwrote matching gray anchors or a higher manual lift")
+			if !corrupt && (a.pressureGray[1].Peek() != 101 || a.penUpZ.Peek() != 1.579) || corrupt && a.penUpZ.Peek() != 1.979 {
+				t.Fatal("restore did not apply the offset above the highest contact", a.penUpZ.Peek())
 			}
 			line := []point{{176, 128}, {176, 129}}
 			cfg := a.plotConfig()

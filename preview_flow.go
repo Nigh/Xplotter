@@ -16,6 +16,8 @@ import (
 )
 
 type previewFlow struct {
+	hslEdit          *ui.Signal[*hslEditor]
+	hslSource        *ui.Memo[*hslSource]
 	preprocessPinned *ui.Signal[bool]
 	lastColorParts   []plotComponent
 	thumbnails       map[image.Image]*previewThumbnail
@@ -29,6 +31,27 @@ type previewFlow struct {
 }
 
 func (a *appState) initPreviewFlow() {
+	a.hslEdit = ui.NewSignal[*hslEditor](nil)
+	a.hslSource = ui.NewMemo(a.originalHSLSource)
+	ui.Watch(a.hslSource.Get, func(src, prev *hslSource) {
+		if d := a.hslEdit.Peek(); d != nil && prev != nil {
+			d.forgetSamples()
+			d.picker.hover.Set(hslSwatch{})
+		}
+		if a.canvas.Valid() {
+			a.canvas.Repaint()
+		}
+	})
+	// A range draft belongs to this palette and editor. Contour edits alone
+	// don't change the palette, so they don't discard a draft.
+	ui.Watch(func() *hslPalette { return a.inks.Get().palette }, func(_, _ *hslPalette) { a.hslEdit.Set(nil) })
+	ui.Watch(func() bool {
+		return a.editorTab.Get() == 0 && a.openInks.Get() && a.multiColor.Get()
+	}, func(visible, _ bool) {
+		if !visible {
+			a.hslEdit.Set(nil)
+		}
+	})
 	a.preprocessPinned = ui.NewSignal(false)
 	ui.WatchFunc(a.canPreviewColor, func(available, _ bool) {
 		if !available && !a.updatingLayers {
@@ -39,7 +62,7 @@ func (a *appState) initPreviewFlow() {
 	a.showLengths = ui.NewSignal(false)
 	a.showSurface = ui.NewSignal(false)
 	a.surface = ui.NewMemo(func() surfacePreview {
-		if !a.showSurface.Get() || a.finalPreview.Get() || !a.levelActive() {
+		if !a.showSurface.Get() || a.finalPreview.Get() || a.testingSquare() || a.selectingHSL() || !a.levelActive() {
 			return surfacePreview{}
 		}
 		return makeSurfacePreview(a.level.Get())
@@ -52,7 +75,7 @@ func (a *appState) initPreviewFlow() {
 	a.playing = ui.NewSignal(false)
 	a.playEnd = ui.NewSignal(0)
 	a.lengths = ui.NewMemo(func() *lengthGroups {
-		if !a.showLengths.Get() || a.finalPreview.Get() || a.previewBusy.Get() || a.colorPreviewActive() {
+		if !a.showLengths.Get() || a.finalPreview.Get() || a.testingSquare() || a.previewBusy.Get() || a.colorPreviewActive() {
 			return nil
 		}
 		return groupLengths(a.displayPreview(), a.playEnd.Get(), a.showContours.Get(), a.showHatches.Get(), a.arcFitting.Get())
@@ -70,8 +93,12 @@ func (a *appState) canPreviewColor() bool {
 	return src != nil && svgArtworkFromImage(src) == nil && (len(a.layers) == 0 || !a.layers[a.selected.Get()].hidden)
 }
 
+func (a *appState) selectingHSL() bool {
+	return a.hslEdit != nil && a.hslEdit.Get() != nil
+}
+
 func (a *appState) colorPreviewActive() bool {
-	return a.canPreviewColor() && (a.preprocessHeld != nil && a.preprocessHeld.Get() || a.preprocessPinned != nil && a.preprocessPinned.Get())
+	return a.selectingHSL() || a.canPreviewColor() && (a.preprocessHeld != nil && a.preprocessHeld.Get() || a.preprocessPinned != nil && a.preprocessPinned.Get())
 }
 
 func (a *appState) clearColorFrames() {
@@ -94,6 +121,9 @@ func sameColorLayout(x, y traceInput) bool {
 }
 
 func (a *appState) displayPreview() plotPreview {
+	if a.changingPen != nil && a.changingPen.Get() && a.colorRun != nil {
+		return a.colorRun.preview
+	}
 	if a.adjustingContact() {
 		return a.editGeometry
 	}
@@ -309,10 +339,10 @@ func (a *appState) pruneThumbnails() {
 }
 
 func (a *appState) finishImport(version uint64, path string, img image.Image, err error) {
-	a.publishImport(version, path, img, nil, err)
+	a.publishImport(version, path, img, nil, err, false)
 }
 
-func (a *appState) publishImport(version uint64, path string, img image.Image, thumbnail *previewThumbnail, err error) {
+func (a *appState) publishImport(version uint64, path string, img image.Image, thumbnail *previewThumbnail, err error, replace bool) {
 	if version != a.importVersion || a.scanning.Peek() {
 		return
 	}
@@ -321,10 +351,29 @@ func (a *appState) publishImport(version uint64, path string, img image.Image, t
 		a.editorStatus.Set("导入图片失败")
 		return
 	}
-	a.thumbnail(img, thumbnail)
 	a.finishImageDrag(false)
-	a.saveLayer()
 	a.updatingLayers = true
+	a.sheetDone.Set(false)
+	if replace {
+		a.layers = nil
+		a.selection = nil
+		a.thumbnails = nil
+		a.correction.Set(imageCorrection{})
+		a.correctionTool.Set(correctionTools[0])
+		a.placementXY.Set(point{plotHomeX, plotHomeY})
+		a.inkTool.Set(inkTools[0])
+		a.clearInks()
+		if m := a.measured.Peek(); m != nil && len(m.pens) > 1 {
+			a.measured.Set(nil)
+		}
+		a.finalPreview.Set(false)
+		a.preprocessPinned.Set(false)
+		a.showContours.Set(true)
+		a.showHatches.Set(true)
+	} else {
+		a.saveLayer()
+	}
+	a.thumbnail(img, thumbnail)
 	if a.image.Peek() != nil {
 		a.rotateSteps.Set(0)
 		a.resetPreprocess()
@@ -407,8 +456,24 @@ func (c plotConfig) inkColor(index int, fallback s.Color) s.Color {
 	return s.Hex(c.inks.pen(index).Hex)
 }
 
+type inkView struct {
+	band  *s.Color
+	focus string
+}
+
+func (v *plotPreview) pathVisible(i int, contours, hatches bool) bool {
+	if contours == hatches {
+		return contours
+	}
+	contour := i < len(v.ContourPaths)
+	if len(v.RegionIDs) != 0 {
+		contour = v.RegionIDs[i] == 0
+	}
+	return contour == contours
+}
+
 // Component previews are in local path order, not necessarily grouped by pen.
-func drawInkPaths(p *ui.Painter, v plotPreview, bed previewBedLayout, x, y, scale float64, contours, hatches, fit bool, width float32, fallback s.Color) {
+func drawInkPaths(p *ui.Painter, v plotPreview, bed previewBedLayout, x, y, scale float64, contours, hatches, fit bool, width float32, view inkView) {
 	cfg := v.Config
 	n := 1
 	if len(v.PenIndices) != 0 {
@@ -416,11 +481,7 @@ func drawInkPaths(p *ui.Painter, v plotPreview, bed previewBedLayout, x, y, scal
 	}
 	batches := make([][4][][2]float32, n)
 	for i := range v.Paths {
-		contour := i < len(v.ContourPaths)
-		if len(v.RegionIDs) > 0 {
-			contour = v.RegionIDs[i] == 0
-		}
-		if contour && !contours || !contour && !hatches {
+		if !v.pathVisible(i, contours, hatches) {
 			continue
 		}
 		level := 0
@@ -436,16 +497,28 @@ func drawInkPaths(p *ui.Painter, v plotPreview, bed previewBedLayout, x, y, scal
 		batch := &batches[v.penIndex(i)][level]
 		*batch = appendPreviewPaths(*batch, v.Paths[i:i+1], arcs, cfg, x, y, scale, bed)
 	}
-	for index, levels := range batches {
-		for level, points := range levels {
+	// Draw the mounted pen last so a later color cannot cover its outline.
+	focus := -1
+	if view.focus != "" && cfg.inks != nil {
+		focus = cfg.inks.index(view.focus)
+	}
+	for i := range batches {
+		index := i
+		if focus >= 0 {
+			index = passSlot(focus, len(batches)-1-i)
+		}
+		for level, points := range batches[index] {
 			if len(points) == 0 {
 				continue
 			}
-			w := width
-			if cfg.Pressure.Count > 1 {
-				w *= float32(255-cfg.Pressure.Gray[level]) / 255
+			w := cfg.strokeWidth(index, level, width, bed.scale)
+			ink := cfg.inkColor(index, s.Hex("#173143"))
+			if view.band != nil {
+				ink = *view.band
+			} else if focus >= 0 && index != focus {
+				ink = s.Hex("#d6dce1")
 			}
-			p.StrokePolyline(points, w, cfg.inkColor(index, fallback))
+			p.StrokePolyline(points, w, ink)
 		}
 	}
 }
@@ -491,6 +564,19 @@ func previewControls(a *appState) {
 		}
 	})
 	info := func() string {
+		if d := a.hslEdit.Get(); d != nil {
+			if _, problem := d.readBounds(); problem != "" {
+				return "范围无效，暂时显示原图"
+			}
+			switch d.mode.Get() {
+			case hslMask:
+				return "白色为选区，黑色为未选区域"
+			case hslOriginal:
+				return "合成原图 · 不受图像前处理影响"
+			default:
+				return "选区保留原色，其余变暗 · 保存后更新排线"
+			}
+		}
 		if msg := a.previewError.Get(); msg != "" {
 			return msg
 		}
@@ -505,14 +591,33 @@ func previewControls(a *appState) {
 			return "正在计算最终路径… 当前预览不用于输出"
 		}
 		if a.scanning.Get() {
+			if a.inPressureLab() {
+				if a.labContact.Get() >= 0 {
+					return "从上到下 · 点击样线选档，绿色为已选"
+				}
+				return "笔压扫描 · 点击选起点，拖动方框调整位置"
+			}
 			if a.calibrationMode.Get() == adjustContact {
+				if a.changingPen.Get() {
+					return fmt.Sprintf("第 %d 框 · 位置已锁定，画纸保持原位", a.probeSlot.Get()+1)
+				}
 				return adjustContactTitle
 			}
 			if a.calibrationMode.Get() == verifyPressure {
-				return fmt.Sprintf("验证笔压 · %.0f 档 · 已调平", a.pressureCount.Get())
+				surface := "平面"
+				if a.levelActive() {
+					surface = "已调平"
+				}
+				return fmt.Sprintf("验证笔压 · %d 档 · %s", a.pressureLevels(), surface)
 			}
 			m := a.levelFrame()
-			return fmt.Sprintf("笔压校准 · 5 × 5 · %.1f × %.1f mm", m.W, m.H)
+			return fmt.Sprintf("画纸调平 · 5 × 5 · %.1f × %.1f mm", m.W, m.H)
+		}
+		if a.multiColor.Get() && a.inkTool.Get() != inkTools[0] && !a.finalPreview.Get() {
+			if info := a.inkInfo.Get(); info != "" {
+				return info
+			}
+			return a.inkTool.Get() + " · " + a.inkTarget.Get()
 		}
 		if a.image.Get() == nil {
 			return "工作区 256 × 256 mm · 安全边距 5 mm"
@@ -534,13 +639,20 @@ func previewControls(a *appState) {
 	}
 	ui.Row().Style(s.Height(22), s.NoShrink(true), s.Align(s.Center), s.Gap(8)).Children(func() {
 		ui.Text(info).Style(s.FontSize(13), s.MinWidth(0), s.Grow(1), s.MaxLines(1), s.Ellipsis("…"), s.TextColor(func() s.Color {
-			if a.previewError.Get() != "" || !a.colorPreviewActive() && !a.previewBusy.Get() && a.preview.Get().OutSegments > 0 {
+			if !a.selectingHSL() && (a.previewError.Get() != "" || !a.colorPreviewActive() && !a.previewBusy.Get() && a.preview.Get().OutSegments > 0) {
 				return s.Palette.Danger
 			}
 			return s.Palette.Text
 		})).Tooltip(info)
-		ui.Show(func() bool { return !a.colorPreviewActive() && !a.previewBusy.Get() && len(a.preview.Get().Paths) > 0 }, func() {
-			ui.Text(func() string {
+		ui.Show(func() bool {
+			return !a.scanning.Get() && a.multiColor.Get() && a.inkTool.Get() != inkTools[0] && !a.finalPreview.Get() && !a.colorPreviewActive()
+		}, func() {
+			ui.Button("退出分配").Style(s.Height(22), s.Padding(1, 6), s.FontSize(12)).Tooltip("恢复拖动与缩放图片，保留分配").OnClick(func() { a.inkTool.Set(inkTools[0]) })
+		})
+		ui.Show(func() bool {
+			return !a.colorPreviewActive() && !a.previewBusy.Get() && !a.testingSquare() && (!a.multiColor.Get() || a.inkTool.Get() == inkTools[0] || a.finalPreview.Get()) && len(a.preview.Get().Paths) > 0
+		}, func() {
+			strokes := ui.NewMemo(func() string {
 				v := a.preview.Get()
 				var arcs [][]fittedArc
 				if a.arcFitting.Get() {
@@ -548,7 +660,10 @@ func previewControls(a *appState) {
 				}
 				segments, _ := segmentCountWithArcs(context.Background(), v.ContourPaths, arcs)
 				return fmt.Sprintf("轮廓 %d 笔 / %d 段 · 排线 %d 笔", len(v.ContourPaths), segments, len(v.HatchPaths))
-			}).Style(hintStyle, s.Grow(1), s.MinWidth(0), s.MaxLines(1), s.Ellipsis("…")).Tooltip("每笔从落笔到抬笔。圆弧拟合可减少运动段数，不合并独立笔迹。")
+			})
+			ui.Text(strokes).Style(hintStyle, s.Grow(1), s.MinWidth(0), s.MaxLines(1), s.Ellipsis("…")).Tooltip(func() string {
+				return strokes.Get() + "\n每笔从落笔到抬笔。圆弧拟合可减少运动段数，不合并独立笔迹。"
+			})
 			ui.Text(func() string {
 				if a.preview.Get().orderDirty {
 					return "空驶更新中"
@@ -559,12 +674,16 @@ func previewControls(a *appState) {
 		})
 	})
 	ui.Row().Style(s.Height(36), s.NoShrink(true), s.Align(s.Center), s.Gap(6)).Children(func() {
-		ui.Show(a.colorPreviewActive, func() {
+		ui.Show(a.selectingHSL, func() {
+			ui.Text("Ctrl + 拖动平移 · Ctrl + 滚轮缩放").Style(hintStyle, s.Grow(1), s.MinWidth(0), s.MaxLines(1), s.Ellipsis("…"))
+			ui.Button("定位到色谱").OnClick(func() { a.hslEdit.Peek().panel.ScrollIntoView(ui.ScrollIntoViewOptions{Align: s.Start}) })
+		})
+		ui.Show(func() bool { return !a.selectingHSL() && a.colorPreviewActive() }, func() {
 			ui.Text("拖动平移 · Ctrl + 滚轮缩放").Style(hintStyle, s.Grow(1), s.MinWidth(0), s.MaxLines(1), s.Ellipsis("…"))
 			ui.Show(a.preprocessPinned, func() { ui.Button("返回路径").OnClick(func() { a.preprocessPinned.Set(false) }) })
 		})
 		ui.Show(func() bool { return !a.colorPreviewActive() }, func() {
-			legend := func() bool { return a.showLengths.Get() && !a.finalPreview.Get() }
+			legend := func() bool { return a.showLengths.Get() && !a.finalPreview.Get() && !a.testingSquare() }
 			ui.Show(func() bool { return !legend() }, func() {
 				ui.Text("Ctrl + 滚轮缩放 · Ctrl + 拖动平移").Style(hintStyle, s.Grow(1), s.MinWidth(0), s.MaxLines(1), s.Ellipsis("…"))
 			})
@@ -582,7 +701,7 @@ func previewControls(a *appState) {
 					})
 				}
 			})
-			regions := func() bool { return !a.previewBusy.Get() && len(a.preview.Get().RegionIDs) > 0 }
+			regions := func() bool { return !a.scanning.Get() && !a.previewBusy.Get() && len(a.preview.Get().RegionIDs) > 0 }
 			ui.Show(func() bool { return !regions() && !legend() }, func() {
 				ui.Text("预览开关不影响输出").Style(hintStyle)
 			})
@@ -630,6 +749,7 @@ var lengthBands = [...]struct {
 
 type lengthGroups [len(lengthBands)]struct {
 	z     []float64
+	pens  []int
 	paths [][]point
 	arcs  [][]fittedArc
 }
@@ -637,9 +757,9 @@ type lengthGroups [len(lengthBands)]struct {
 // Retain references to the visible clipped strokes, never change output order.
 func groupLengths(v plotPreview, end int, contours, hatches, fit bool) *lengthGroups {
 	g := new(lengthGroups)
-	add := func(paths [][]point, arcs [][]fittedArc, ids []int) {
+	add := func(paths [][]point, arcs [][]fittedArc, ordered bool) {
 		for i, line := range paths {
-			if ids != nil && (ids[i] == 0 && !contours || ids[i] != 0 && !hatches) {
+			if ordered && !v.pathVisible(i, contours, hatches) {
 				continue
 			}
 			var fitted []fittedArc
@@ -658,6 +778,9 @@ func groupLengths(v plotPreview, end int, contours, hatches, fit bool) *lengthGr
 			}
 			group := &g[index]
 			group.paths = append(group.paths, line)
+			if len(v.PenIndices) != 0 {
+				group.pens = append(group.pens, v.PenIndices[i])
+			}
 			if v.Config.Pressure.Count > 1 && len(v.PathZ) > 0 {
 				group.z = append(group.z, v.PathZ[i])
 			}
@@ -666,17 +789,17 @@ func groupLengths(v plotPreview, end int, contours, hatches, fit bool) *lengthGr
 			}
 		}
 	}
-	if end > 0 && end < len(v.Paths) || v.Config.Pressure.Count > 1 && len(v.PathZ) > 0 {
+	if end > 0 && end < len(v.Paths) || v.Config.Pressure.Count > 1 && len(v.PathZ) > 0 || len(v.PenIndices) != 0 {
 		if end <= 0 || end > len(v.Paths) {
 			end = len(v.Paths)
 		}
-		add(v.Paths[:end], v.ArcPaths, v.RegionIDs)
+		add(v.Paths[:end], v.ArcPaths, true)
 	} else {
 		if contours {
-			add(v.ContourPaths, v.ContourArcPaths, nil)
+			add(v.ContourPaths, v.ContourArcPaths, false)
 		}
 		if hatches {
-			add(v.HatchPaths, v.HatchArcPaths, nil)
+			add(v.HatchPaths, v.HatchArcPaths, false)
 		}
 	}
 	return g

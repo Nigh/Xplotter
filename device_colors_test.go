@@ -4,12 +4,15 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/md5"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
 	"io/fs"
+	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -26,16 +29,18 @@ type colorDevice struct {
 	uploads, names        []string
 	packets               strings.Builder
 	freshState            string
+	uploadHost, uploadMD5 string
 	onCommand             func(context.Context, string, string) error
 }
 
-func newColorDevice(t *testing.T) *colorDevice {
-	t.Helper()
-	a, tt := deviceTestState(t)
+func captureDevice(a *appState, tt *ui.Tester) *colorDevice {
 	d := &colorDevice{appState: a, tt: tt, freshState: "IDLE"}
+	a.host.Set("192.0.2.10")
 	a.printer.onChange = func(s printerSnapshot) { a.ctx.Post(func() { a.applyPrinterSnapshot(s) }) }
 	a.printer.publish = d.publish
-	a.uploadProject = func(_ context.Context, _, _, filename string, data []byte, _ *tls.Config) error {
+	a.uploadProject = func(_ context.Context, host, _, filename string, data []byte, _ *tls.Config) error {
+		d.uploadHost = host
+		d.uploadMD5 = fmt.Sprintf("%x", md5.Sum(data))
 		z, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 		if err != nil {
 			return err
@@ -48,9 +53,16 @@ func newColorDevice(t *testing.T) *colorDevice {
 		d.names = append(d.names, filename)
 		return nil
 	}
+	return d
+}
+
+func newColorDevice(t *testing.T) *colorDevice {
+	t.Helper()
+	a, tt := deviceTestState(t)
+	d := captureDevice(a, tt)
 	a.confirmHome()
 	a.surfaceReady.Set(true)
-	a.penUpZ.Set(9)
+	a.liftOffset.Set(7.5)
 	a.drawFeed.Set(1200)
 	a.travelFeed.Set(3000)
 	a.placementXY.Set(point{140, 130})
@@ -63,18 +75,59 @@ func newColorDevice(t *testing.T) *colorDevice {
 	a.preview.Set(v)
 	tt.Frame()
 	a.penHeightsConfirmed.Set(true)
+	if a.drawingUnavailableReason() == "" {
+		t.Fatal("single-pen height confirmation bypassed multi-pen probe")
+	}
+	d.acceptFirst(t)
 	if reason := a.drawingUnavailableReason(); reason != "" {
 		t.Fatal(reason)
 	}
 	return d
 }
 
+// Transport tests start at the last completed square. TestFourPenSheet
+// exercises the positioning, physical stroke and confirmation gates together.
+func (d *colorDevice) acceptSquare(t *testing.T) {
+	t.Helper()
+	d.tt.Frame()
+	p := d.probePoint()
+	d.machineX.Set(p.x)
+	d.machineY.Set(p.y)
+	d.machineZ.Set(d.trialLift(1.5))
+	d.contactZ.Set(1.5)
+	d.confirmProbe()
+	d.tt.Frame()
+	if d.measured.Peek() == nil {
+		t.Fatalf("square not confirmed: %s / %s", d.contactReady(), d.errorText.Peek())
+	}
+}
+
+func (d *colorDevice) acceptFirst(t *testing.T) {
+	t.Helper()
+	d.reviewContact()
+	d.tt.Frame()
+	d.probeSlot.Set(0)
+	d.acceptSquare(t)
+}
+
+func (d *colorDevice) acceptChange(t *testing.T) {
+	t.Helper()
+	d.penChangeConfirmed.Set(true)
+	d.beginPenProbe()
+	d.continuePenChange()
+	if d.busy.Peek() || !d.waitingForPen.Peek() || !d.changingPen.Peek() || !d.resumeDisabled() {
+		t.Fatal("replacement pen started without a local square")
+	}
+	d.acceptSquare(t)
+}
+
 func (d *colorDevice) publish(ctx context.Context, _ string, body []byte) error {
 	var msg struct {
 		Pushing struct{ Command string }
 		Print   struct {
-			Command, Param, File string
-			ID                   string `json:"sequence_id"`
+			Command, Param, File, URL, MD5 string
+			ID                             string `json:"sequence_id"`
+			Name                           string `json:"subtask_name"`
 		}
 	}
 	if err := json.Unmarshal(body, &msg); err != nil {
@@ -90,8 +143,10 @@ func (d *colorDevice) publish(ctx context.Context, _ string, body []byte) error 
 	case "gcode_line":
 		d.packets.WriteString(strings.ReplaceAll(p.Param, " \n", "\n"))
 	case "project_file":
-		if len(d.names) <= d.starts || p.File != "/"+d.names[d.starts] || p.Param != projectGCodePath {
-			return fmt.Errorf("wrong project %s / %s", p.File, p.Param)
+		u, err := url.Parse(p.URL)
+		if err != nil || u.Scheme != "ftp" || u.Hostname() != d.uploadHost || u.User != nil || u.Path != p.File ||
+			len(d.names) <= d.starts || p.File != "/"+d.names[d.starts] || p.Param != projectGCodePath || p.Name != "Xplotter" || p.MD5 != d.uploadMD5 {
+			return fmt.Errorf("wrong project %s / %s / %s", p.URL, p.File, p.Param)
 		}
 		d.starts++
 	case "stop":
@@ -130,8 +185,11 @@ func TestMultiColorDeviceBatches(t *testing.T) {
 	for _, direct := range []bool{true, false} {
 		t.Run(fmt.Sprintf("direct=%t", direct), func(t *testing.T) {
 			d := newColorDevice(t)
-			if got := d.drawingOrder(); got != "首支笔：黑 #000000\n随后：红 #FF0000\n随后：蓝 #0000FF" {
-				t.Fatal(got)
+			order := strings.Split(d.drawingOrder(), "\n")
+			for i, pen := range []string{"首支笔：黑 #000000", "随后：红 #FF0000", "随后：蓝 #0000FF"} {
+				if len(order) != 3 || !strings.HasPrefix(order[i], pen) || !strings.HasSuffix(order[i], fmt.Sprintf("第 %d 框", i+1)) {
+					t.Fatal(order)
+				}
 			}
 			if direct {
 				d.startDirect()
@@ -140,7 +198,7 @@ func TestMultiColorDeviceBatches(t *testing.T) {
 			}
 			for i, hex := range []string{"#000000", "#FF0000", "#0000FF"} {
 				if i > 0 {
-					d.penChangeConfirmed.Set(true)
+					d.acceptChange(t)
 					d.continuePenChange()
 					d.continuePenChange()
 					if d.waitingForPen.Peek() || d.penChangeConfirmed.Peek() || d.penHeightsConfirmed.Peek() || !d.homed.Peek() || d.placementXY.Peek() != (point{140, 130}) {
@@ -162,7 +220,7 @@ func TestMultiColorDeviceBatches(t *testing.T) {
 					if d.starts != i+1 || len(d.uploads) != i+1 || !d.printer.activeTask || !d.sdActive.Peek() || d.waitingForPen.Peek() || !strings.Contains(d.progress.Peek(), hex) {
 						t.Fatalf("wrong SD dispatch or premature change: %v / %s", d.names, d.progress.Peek())
 					}
-					if !strings.HasPrefix(d.names[i], "xplotter-") || !strings.HasSuffix(d.names[i], fmt.Sprintf("-%d.gcode.3mf", i+1)) {
+					if !strings.HasSuffix(d.names[i], ".gcode.3mf") || slices.Contains(d.names[:i], d.names[i]) {
 						t.Fatal(d.names)
 					}
 					code = d.uploads[i]
@@ -202,7 +260,7 @@ func TestMultiColorDeviceBatches(t *testing.T) {
 					d.inks.Set(&inkMapping{colors: []penColor{{"黄", "#FFFF00"}}})
 					d.preview.Set(plotPreview{})
 					d.drawFeed.Set(2400)
-					d.penUpZ.Set(12)
+					d.liftOffset.Set(12)
 				}
 			}
 		})
@@ -238,7 +296,7 @@ func TestMultiColorSDProof(t *testing.T) {
 	if !d.waitingForPen.Peek() {
 		t.Fatal("missing wait after confirmed run")
 	}
-	d.penChangeConfirmed.Set(true)
+	d.acceptChange(t)
 	d.continuePenChange()
 	d.drain(t)
 	d.applyPrinterSnapshot(old)
@@ -247,6 +305,7 @@ func TestMultiColorSDProof(t *testing.T) {
 	if d.waitingForPen.Peek() || !d.sdActive.Peek() {
 		t.Fatal("previous terminal unlocked next file")
 	}
+	d.tt.Advance(printerStateMaxAge)
 	d.refreshDevice()
 	d.drain(t)
 	if d.colorRun != nil || d.waitingForPen.Peek() || d.homed.Peek() || d.sdActive.Peek() || d.printer.activeTask || d.starts != 2 {
@@ -342,7 +401,7 @@ func TestMultiColorWaitInvalidation(t *testing.T) {
 			if !d.waitingForPen.Peek() {
 				t.Fatal(d.status.Peek())
 			}
-			d.penChangeConfirmed.Set(true)
+			d.acceptChange(t)
 			switch reason {
 			case "cancel":
 				d.stopPlot()
@@ -375,7 +434,7 @@ func TestMultiColorFreshIdleRequired(t *testing.T) {
 		}
 		d.freshState = "RUNNING"
 		d.packets.Reset()
-		d.penChangeConfirmed.Set(true)
+		d.acceptChange(t)
 		d.continuePenChange()
 		d.drain(t)
 		if d.pushes != 2 || d.starts > 1 || d.packets.Len() != 0 || d.colorRun != nil || d.printer.motion || d.homed.Peek() || d.errorText.Peek() == "" {
@@ -446,9 +505,13 @@ func TestMultiColorEmptyFirstAndSingle(t *testing.T) {
 	v := d.preview.Peek()
 	v.PenIndices = []int{1, 1, 2}
 	d.preview.Set(v)
-	if got := d.drawingOrder(); got != "首支笔：红 #FF0000\n随后：蓝 #0000FF" {
+	if got := d.drawingOrder(); !strings.HasPrefix(got, "首支笔：红 #FF0000") || !strings.Contains(got, "第 1 框\n随后：蓝 #0000FF") || !strings.HasSuffix(got, "第 2 框") {
 		t.Fatal(got)
 	}
+	if d.drawingUnavailableReason() == "" {
+		t.Fatal("stale black pen measurement accepted")
+	}
+	d.acceptFirst(t)
 	d.uploadAndStart()
 	d.drain(t)
 	d.finishSD()
@@ -471,6 +534,7 @@ func TestMultiColorEmptyFirstAndSingle(t *testing.T) {
 
 func TestMultiColorCalibration(t *testing.T) {
 	d := newColorDevice(t)
+	d.calibrationMode.Set(drawLadder)
 	d.editorTab.Set(1)
 	d.tt.Frame()
 	v, err := d.scanPreview(defaultPlotConfig())
@@ -479,10 +543,14 @@ func TestMultiColorCalibration(t *testing.T) {
 	}
 	d.preview.Set(v)
 	d.penHeightsConfirmed.Set(true)
+	d.levelCounts[0].Set("7")
 	d.uploadAndStart()
 	d.drain(t)
+	if d.calibrationMode.Peek() != drawLadder || d.levelCounts[0].Peek() != "7" {
+		t.Fatal("start acknowledgement alone discarded calibration entries")
+	}
 	d.finishSD()
-	if d.colorRun != nil || d.waitingForPen.Peek() || d.lastLevel.Peek().W == 0 || d.starts != 1 || len(d.uploads) != 1 {
+	if d.colorRun != nil || d.waitingForPen.Peek() || d.lastLevel.Peek().W == 0 || d.starts != 1 || len(d.uploads) != 1 || d.calibrationMode.Peek() != readLadder || d.levelCounts[0].Peek() != "" {
 		t.Fatalf("calibration split or lost: %s / %s", d.status.Peek(), d.errorText.Peek())
 	}
 }
@@ -537,7 +605,6 @@ func TestMultiColorFirstPenChangedByFinalOutput(t *testing.T) {
 	a.rectWidth.Set(10)
 	a.rectHeight.Set(10)
 	settle()
-	a.penHeightsConfirmed.Set(true)
 	// The editing preview advertises only red. Merging the rectangle
 	// produces default-pen strokes; the first click must not dispatch them.
 	v := a.preview.Peek()
@@ -549,6 +616,8 @@ func TestMultiColorFirstPenChangedByFinalOutput(t *testing.T) {
 		v.PenIndices[i] = 1
 	}
 	a.preview.Set(v)
+	pens := a.previewPens.Peek()
+	a.measured.Set(&probeReceipt{pens: pens, base: 1.5, level: a.level.Peek(), depths: pens[0].profile.Depths, liftOffset: a.liftOffset.Peek()})
 	if reason := a.drawingUnavailableReason(); reason != "" {
 		t.Fatal(reason)
 	}
@@ -557,13 +626,113 @@ func TestMultiColorFirstPenChangedByFinalOutput(t *testing.T) {
 	a.startDirect()
 	settle()
 	d.drain(t)
-	if !strings.Contains(a.status.Peek(), "再次点击") || d.pushes != 0 || d.packets.Len() > 0 || firstPreviewPen(a.preview.Peek()).Hex != "#000000" {
+	if !strings.Contains(a.status.Peek(), "再次点击") || d.pushes != 0 || d.packets.Len() > 0 || a.previewPens.Peek()[0].color.Hex != "#000000" {
 		t.Fatalf("changed first pen dispatched without review: %s / %s", a.status.Peek(), a.errorText.Peek())
+	}
+	if a.needsPenProbe() {
+		d.acceptFirst(t)
+		settle()
+	} else {
+		a.penHeightsConfirmed.Set(true)
 	}
 	a.startDirect()
 	d.drain(t)
 	if d.pushes != 1 || d.packets.Len() == 0 {
 		t.Fatalf("reviewed start not accepted: %s / %s", a.status.Peek(), a.errorText.Peek())
+	}
+}
+
+func TestMultiColorFrozenPenPressures(t *testing.T) {
+	d := newColorDevice(t)
+	red := penProfile{Depths: depthSelection{Count: 3, Ticks: [4]int{40, 30, 20}}, Widths: [4]float64{.8, .5, .2}}
+	blue := penProfile{Depths: depthSelection{Count: 4, Ticks: [4]int{50, 35, 10, 5}}}
+	m := &inkMapping{colors: initialColors, profiles: map[string]penProfile{
+		"#000000": {Depths: depthSelection{Count: 1}, Widths: [4]float64{1}},
+		"#FF0000": red, "#0000FF": blue,
+	}}
+	d.inks.Set(m)
+	cfg := d.plotConfig()
+	if cfg.Pressure.Count != 4 {
+		t.Fatalf("reference tones: %+v", cfg.Pressure)
+	}
+	v := plotPreview{Config: cfg, PenIndices: []int{1, 1, 1, 1, 2, 2}}
+	for i, level := range []int{0, 1, 2, 3, 0, 3} {
+		x := float64(100 + i*5)
+		v.Paths = append(v.Paths, []point{{x, 110}, {x + 1, 110}})
+		v.PathZ = append(v.PathZ, cfg.pressureZ(level))
+	}
+	for i, want := range []float32{8, 5, 5, 2} {
+		if got := cfg.strokeWidth(1, i, 3, 10); got != want || cfg.strokeWidth(2, i, 3, 10) != 3 {
+			t.Fatalf("tone %d: red width %g, want %g; unmeasured blue must use global width", i, got, want)
+		}
+	}
+	d.preview.Set(v)
+	d.acceptFirst(t)
+	d.uploadAndStart()
+	d.drain(t)
+	if d.starts != 1 {
+		t.Fatal(d.errorText.Peek(), d.status.Peek())
+	}
+	for i, want := range []string{"1.300", "1.350", "1.350", "1.400"} {
+		if !strings.Contains(d.uploads[0], fmt.Sprintf("X%d.000 Y110.000 F3000\nG1 Z%s ", 100+i*5, want)) {
+			t.Fatalf("red stroke %d: %s", i, d.uploads[0])
+		}
+	}
+	d.finishSD()
+	// The editor no longer describes the sheet in the printer.
+	m.profiles["#0000FF"] = red
+	d.acceptChange(t)
+	if got := d.measured.Peek().depths; got != blue.Depths {
+		t.Fatalf("replacement pen measured with edited settings: %+v", got)
+	}
+	d.continuePenChange()
+	d.drain(t)
+	if d.starts != 2 || !strings.Contains(d.uploads[1], "G1 Z1.250 ") || !strings.Contains(d.uploads[1], "G1 Z1.475 ") {
+		t.Fatalf("wrong frozen blue heights: %v / %s", d.uploads, d.errorText.Peek())
+	}
+	d.finishSD()
+}
+
+func TestMultiColorOnlyOnePenUsed(t *testing.T) {
+	d := newColorDevice(t)
+	black := penProfile{Depths: depthSelection{Count: 2, Ticks: [4]int{20, 0}}}
+	red := penProfile{Depths: depthSelection{Count: 4, Ticks: [4]int{30, 20, 10, 0}}}
+	m := &inkMapping{colors: initialColors[:2], profiles: map[string]penProfile{"#000000": black, "#FF0000": red}}
+	d.inks.Set(m)
+	d.centerContactZ.Set(1.5)
+	d.activateProfile(black)
+	d.tt.Frame()
+	cfg := d.plotConfig()
+	v := plotPreview{Config: cfg, Paths: [][]point{{{10, 10}, {20, 10}}, {{10, 20}, {20, 20}}}, PathZ: []float64{cfg.pressureZ(1), cfg.pressureZ(2)}}
+	d.preview.Set(v)
+	job, err := d.currentJob()
+	if err != nil || job.downZ(0) != 1.4 || job.downZ(1) != 1.5 || v.PathZ[0] != cfg.pressureZ(1) {
+		t.Fatalf("unused pen changed default output or preview: %v / %v", job.PathZ, err)
+	}
+	v.PenIndices = []int{1, 1}
+	d.preview.Set(v)
+	d.penHeightsConfirmed.Set(true)
+	if !d.needsPenProbe() || d.drawingUnavailableReason() == "" {
+		t.Fatal("single non-default pen reused the default measurement")
+	}
+	d.acceptFirst(t)
+	if d.measured.Peek().depths != red.Depths {
+		t.Fatal("wrong single pen measured")
+	}
+	job, err = d.currentJob()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var code strings.Builder
+	if writeGCode(&code, job) == nil || code.Len() != 0 {
+		t.Fatal("unresolved tonal keys reached the device")
+	}
+	m2 := *m
+	m2.profiles = map[string]penProfile{"#000000": black, "#FF0000": black}
+	v.Config.inks = &m2
+	d.preview.Set(v)
+	if d.receiptProblem() == "" {
+		t.Fatal("different depths with the same pen color reused a stale confirmation")
 	}
 }
 

@@ -50,6 +50,12 @@ func TestAdaptiveScanRange(t *testing.T) {
 			}
 		}
 	}
+	a.penHeightsConfirmed.Set(true)
+	a.contacts.Set(contactSeries{Count: 5, Z: [5]float64{1.2, .9, 1.2, 1, 1}})
+	settle()
+	if a.penHeightsConfirmed.Peek() || a.penUpZ.Peek() != 1.9 {
+		t.Fatal("changing only the bottom of a ladder kept an outdated height confirmation")
+	}
 	a.contacts.Set(contactSeries{Count: 5, Z: [5]float64{0, 1, 1, 1, 1}})
 	tt.Frame()
 	if a.plotUnavailableReason() == "" {
@@ -83,28 +89,33 @@ func TestAutomaticPenLift(t *testing.T) {
 	if a.penUpZ.Peek() != 2.085 {
 		t.Fatal(a.penUpZ.Peek())
 	}
-	a.penUpZ.Set(8)
+	a.liftOffset.Set(.1)
 	a.pressureGray[1].Set(90)
 	tt.Frame()
-	if a.penUpZ.Peek() != 8 {
+	if a.penUpZ.Peek() != 1.685 {
 		t.Fatal("gray edit reset lift")
 	}
 	a.penDownZ.Set(.1)
 	tt.Frame()
-	if a.penUpZ.Peek() != 2.085 {
+	if a.penUpZ.Peek() != 1.685 {
 		t.Fatal("lower pressure ignored highest level")
 	}
 	a.pressureCount.Set(1)
 	tt.Frame()
-	if a.penUpZ.Peek() != .6 {
+	if a.penUpZ.Peek() != .2 {
 		t.Fatal("inactive pressure included")
 	}
 	a.editorTab.Set(1)
 	tt.Frame()
 	a.calibrationZ.Set(.5)
 	tt.Frame()
-	if a.penUpZ.Peek() != 1.4 {
+	if a.penUpZ.Peek() != 1 {
 		t.Fatal("scan highest mark not used")
+	}
+	a.editorTab.Set(0)
+	tt.Frame()
+	if a.penUpZ.Peek() != .2 || a.settingsSnapshot().LiftOffset != .1 {
+		t.Fatal("scan replaced the manual offset or drawing height")
 	}
 }
 
@@ -149,7 +160,7 @@ func TestContactSquareClearanceAndPreview(t *testing.T) {
 	a.editorTab.Set(1)
 	for _, kind := range []penKind{gel, brush} {
 		a.switchPen(kind)
-		a.levelBox.Set(levelMap{X: 5, Y: 5, W: 68, H: 140})
+		a.levelBox.Set(levelMap{X: 5, Y: 5, W: 68, H: 140, Wide: kind == brush})
 		a.calibrationZ.Set(1)
 		settle()
 		m := a.scanSnapshot()
@@ -189,7 +200,7 @@ func TestPenWideScanQuantization(t *testing.T) {
 	a, tt, _, settle := previewEditor(t)
 	a.switchPen(brush)
 	a.editorTab.Set(1)
-	a.levelBox.Set(levelMap{X: 5, Y: 5, W: 40, H: 140})
+	a.levelBox.Set(levelMap{X: 5, Y: 5, W: 40, H: 140, Wide: true})
 	settle()
 	points := contactSeries{Count: 5, Z: [5]float64{1, 1.1, 1.2, 3.5, 1.3}}
 	a.contacts.Set(points)

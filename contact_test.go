@@ -15,10 +15,10 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-func checkProbePacket(t *testing.T, code string, m levelMap, start point, z float64) {
+func checkProbePacket(t *testing.T, code string, m levelMap, start point, z, up float64) {
 	t.Helper()
 	lines := strings.Split(strings.TrimSpace(code), "\n")
-	if len(code) > 800 || len(lines) != 16 || strings.TrimSpace(lines[0]) != "G90" || strings.TrimSpace(lines[1]) != fmt.Sprintf("G1 Z%.3f F120", z) || strings.TrimSpace(lines[14]) != "G0 Z2.100 F1200" || lines[15] != "M400" {
+	if len(code) > 800 || len(lines) != 16 || strings.TrimSpace(lines[0]) != "G90" || strings.TrimSpace(lines[1]) != fmt.Sprintf("G1 Z%.3f F120", z) || strings.TrimSpace(lines[14]) != fmt.Sprintf("G0 Z%.3f F1200", up) || lines[15] != "M400" {
 		t.Fatalf("unexpected packet: %q", code)
 	}
 	p := start
@@ -65,6 +65,168 @@ func checkProbePacket(t *testing.T, code string, m levelMap, start point, z floa
 	}
 }
 
+func TestPressureLabTrialAtAnyDrawingHeight(t *testing.T) {
+	const trial = "下降一级并试画正方形"
+	const confirm = "确认试画接触 Z"
+	for _, tc := range []struct{ start, want float64 }{
+		{90, 89.975}, {35.75, 35.725}, {4, 3.975}, {1.525, 1.5}, {.01, 0}, {0, 0},
+	} {
+		t.Run(fmt.Sprint(tc.start), func(t *testing.T) {
+			var code string
+			a, tt, click := contactTester(t, nil, func(packet string) error { code = packet; return nil })
+			click("画笔管理")
+			click("试画与扫描")
+			click("确认已归零（不移动）")
+			click("画纸已固定且画笔已安装")
+			a.drawFeed.Set(4800)
+			a.machineZ.Set(tc.start)
+			tt.Frame()
+			if _, ok := tt.AccessByRole(ui.RoleButton, confirm); ok {
+				t.Fatal("contact offered before first square")
+			}
+			if b, ok := tt.AccessByRole(ui.RoleButton, trial); !ok || b.Disabled {
+				t.Fatal("trial requires an unnecessary jog", a.contactProblem())
+			}
+			click(trial)
+			checkProbePacket(t, code, levelMap{}, point{128, 128}, tc.want, tc.want+.5)
+			if a.contactZ.Peek() != tc.want || a.machineZ.Peek() != tc.want+.5 {
+				t.Fatal("lost square height after automatic lift", a.contactZ.Peek(), a.machineZ.Peek())
+			}
+			click("Z+ 远离纸面")
+			if !tt.HasText(fmt.Sprintf("最近试画 Z %.3f mm", tc.want)) {
+				t.Fatal("manual jog lost the square")
+			}
+			code = ""
+			click(confirm)
+			if a.labContact.Peek() != tc.want || code != "" {
+				t.Fatalf("wrong contact or unexpected motion: %.3f %s", a.labContact.Peek(), code)
+			}
+		})
+	}
+}
+
+func TestPressureLabJogBelowTravelLift(t *testing.T) {
+	var packets []string
+	a, tt, click := contactTester(t, nil, func(code string) error {
+		packets = append(packets, strings.Join(strings.Fields(code), " "))
+		return nil
+	})
+	click("画笔管理")
+	click("试画与扫描")
+	click("确认已归零（不移动）")
+	click("画纸已固定且画笔已安装")
+	a.machineZ.Set(4)
+	a.jogStep.Set("1")
+	tt.Frame()
+	for _, want := range []float64{3, 2, 1} {
+		click("Z− 靠近纸面")
+		if a.machineZ.Peek() != want || a.errorText.Peek() != "" || packets[len(packets)-1] != fmt.Sprintf("G90 G1 Z%.3f F120 M400", want) {
+			t.Fatal("manual approach blocked or too fast", packets, a.errorText.Peek())
+		}
+	}
+	a.machineZ.Set(.1)
+	tt.Frame()
+	click("Z− 靠近纸面")
+	if len(packets) != 3 || !strings.Contains(a.errorText.Peek(), "超出行程") {
+		t.Fatal("negative target not rejected", packets, a.errorText.Peek())
+	}
+	a.jogStep.Set("0.1")
+	tt.Frame()
+	click("Z− 靠近纸面")
+	if a.machineZ.Peek() != 0 || len(packets) != 4 {
+		t.Fatal("could not reach Z 0", packets)
+	}
+	click("Z− 靠近纸面")
+	if len(packets) != 4 || !strings.Contains(a.errorText.Peek(), "已到 Z 0") {
+		t.Fatal("negative Z not rejected", packets, a.errorText.Peek())
+	}
+	a.machineZ.Set(12)
+	a.jogStep.Set("10")
+	tt.Frame()
+	click("Z− 靠近纸面")
+	if len(packets) != 4 || !strings.Contains(a.errorText.Peek(), "改用") {
+		t.Fatal("large jump into contact area allowed", packets, a.errorText.Peek())
+	}
+}
+
+func TestPressureLabRepeatedTrialAndJog(t *testing.T) {
+	var code string
+	a, tt, click := contactTester(t, nil, func(packet string) error { code = packet; return nil })
+	click("画笔管理")
+	click("试画与扫描")
+	click("确认已归零（不移动）")
+	click("画纸已固定且画笔已安装")
+	a.machineX.Set(127)
+	a.machineZ.Set(4)
+	tt.Frame()
+	if a.contactProblem() == "" {
+		t.Fatal("trial allowed away from start")
+	}
+	click("抬笔并定位到试画起点")
+	click("下降一级并试画正方形")
+	click("下降一级并试画正方形")
+	if a.contactZ.Peek() != 4.45 || a.machineZ.Peek() != 4.95 {
+		t.Fatal("second descent started from automatic lift", code)
+	}
+	a.jogStep.Set("1")
+	click("Z+ 远离纸面")
+	click("下降一级并试画正方形")
+	if a.contactZ.Peek() != 5.925 {
+		t.Fatal("trial ignored manual jog", code)
+	}
+	a.machineX.Set(130)
+	tt.Frame()
+	a.confirmLabContact()
+	if a.labContact.Peek() >= 0 {
+		t.Fatal("confirmed a square away from the trial point")
+	}
+	a.machineX.Set(128)
+	a.labX.Set(140)
+	tt.Frame()
+	a.confirmLabContact()
+	if a.labContact.Peek() >= 0 || tt.HasText("确认试画接触 Z") {
+		t.Fatal("different point reused square")
+	}
+}
+
+func TestContactManualJogKeepsLastSquare(t *testing.T) {
+	var packets int
+	a, tt, click := contactTester(t, nil, func(string) error { packets++; return nil })
+	click("换纸调高")
+	click("确认已归零（不移动）")
+	click("画纸已固定且画笔已安装")
+	a.machineZ.Set(1.525)
+	a.jogStep.Set("1")
+	tt.Frame()
+	click("下降一级并试画正方形")
+	click("Z+ 远离纸面")
+	if !a.canConfirmProbe() || a.contactZ.Peek() != 1.5 || a.contactTarget() != 2.975 {
+		t.Fatal("jog must only change the next descent", a.contactZ.Peek(), a.contactTarget())
+	}
+	click("下降一级并试画正方形")
+	click("Z− 靠近纸面")
+	click("确认接触并应用")
+	if a.centerContactZ.Peek() != 2.975 || packets != 4 {
+		t.Fatal("confirmation did not use the latest successful square", a.centerContactZ.Peek(), packets)
+	}
+}
+
+func TestContactRowChangeRequiresNewSquare(t *testing.T) {
+	d := newColorDevice(t)
+	for _, field := range []*ui.Signal[float64]{d.probeX, d.probeY, d.probeGap} {
+		d.reviewContact()
+		d.tt.Frame()
+		field.Set(field.Peek() + 1)
+		d.tt.Frame()
+		d.backToDrawing()
+		d.tt.Frame()
+		if d.drawingUnavailableReason() == "" || d.packets.Len() != 0 {
+			t.Fatal("changed row reused a confirmed square or sent motion")
+		}
+		d.acceptFirst(t)
+	}
+}
+
 func TestContactSingleProbe(t *testing.T) {
 	m := contactTestMap()
 	base := 1.2
@@ -89,7 +251,7 @@ func TestContactSingleProbe(t *testing.T) {
 	a.probeX.Set(p.x)
 	a.machineX.Set(175)
 	a.machineZ.Set(1.8)
-	a.penUpZ.Set(2.1)
+	a.liftOffset.Set(.3)
 	a.drawFeed.Set(4800)
 	five := contactSeries{Count: 5, Z: [5]float64{1.1, 1.2, 1.3, 1.4, 1.5}}
 	a.contacts.Set(five)
@@ -99,18 +261,16 @@ func TestContactSingleProbe(t *testing.T) {
 		t.Fatal("drawing away from corner")
 	}
 	click("抬笔并定位到试画起点")
-	if len(packets) != 1 || strings.Join(strings.Fields(packets[0]), " ") != "G90 G0 Z2.100 F1200 G0 X176.000 Y128.000 F3000 M400" || a.contactProblem() == "" {
+	if len(packets) != 1 || strings.Join(strings.Fields(packets[0]), " ") != "G90 G0 Z2.100 F1200 G0 X176.000 Y128.000 F3000 M400" || a.contactProblem() != "" {
 		t.Fatal("positioning", packets)
 	}
-	a.jog("Z", -1)
-	if a.busy.Get() {
-		t.Fatal("coarse jog crossed existing limit")
-	}
-	for range 6 {
-		click("Z− 靠近纸面")
-	}
-	a.jogStep.Set("0.05")
+	a.machineZ.Set(2.45)
+	a.jogStep.Set("1")
+	tt.Frame()
 	click("Z− 靠近纸面")
+	if len(packets) != 2 || strings.Join(strings.Fields(packets[1]), " ") != "G90 G1 Z1.450 F120 M400" {
+		t.Fatal("1 mm approach must use slow feed", packets, a.errorText.Peek())
+	}
 	if a.machineZ.Get() != 1.45 || !tt.HasText("下一次试画 Z 1.425 mm") {
 		t.Fatal("approach", a.machineZ.Get(), a.contactProblem())
 	}
@@ -119,10 +279,11 @@ func TestContactSingleProbe(t *testing.T) {
 	for i, z := range []float64{1.425, 1.400} {
 		packets = nil
 		click("下降一级并试画正方形")
-		if len(packets) != 1 || a.contactZ.Get() != z || a.machineZ.Get() != 2.1 || !a.atContactStart() || a.centerContactZ.Get() != base || a.penHeightsConfirmed.Get() || a.xyClear.Get() {
+		up := []float64{1.804, 1.779}[i]
+		if len(packets) != 1 || a.contactZ.Get() != z || a.machineZ.Get() != up || !a.atContactStart() || a.centerContactZ.Get() != base || a.penHeightsConfirmed.Get() || a.xyClear.Get() {
 			t.Fatalf("trial %d: %d packets, Z %g %s", i, len(packets), a.contactZ.Get(), a.errorText.Get())
 		}
-		checkProbePacket(t, packets[0], m, p, z)
+		checkProbePacket(t, packets[0], m, p, z, up)
 		if i == 0 {
 			a.probeStep.Set(.05)
 			if a.contactTarget() != 1.375 {
@@ -163,7 +324,6 @@ func TestContactSingleProbe(t *testing.T) {
 		t.Fatal("confirmed moved probe")
 	}
 	a.probeX.Set(176)
-	a.penUpZ.Set(2.1)
 	a.machineZ.Set(1.45)
 	tt.Frame()
 	a.busy.Set(true)
@@ -210,14 +370,13 @@ func TestPenContactReview(t *testing.T) {
 	}
 	// Skip review, then open it explicitly. Neither operation may move the head.
 	click("图像处理")
-	click("笔压校准")
+	click("画纸管理")
 	click("换纸调高")
 	click("确认已归零（不移动）")
 	click("画纸已固定且画笔已安装")
 	a.probeX.Set(176)
 	a.machineX.Set(176)
 	a.machineZ.Set(1.425)
-	a.penUpZ.Set(2.1)
 	tt.Frame()
 	if len(packets) != 0 || a.centerContactZ.Peek() != base || a.contactProblem() != "" {
 		t.Fatalf("unexpected motion or blocked trial: %v %s", packets, a.contactProblem())
@@ -264,7 +423,6 @@ func TestContactEstimatedProbe(t *testing.T) {
 	click("确认已归零（不移动）")
 	click("画纸已固定且画笔已安装")
 	a.drawFeed.Set(4800)
-	a.penUpZ.Set(2.1)
 	a.machineZ.Set(1.525)
 	a.probeX.Set(129)
 	tt.Frame()
@@ -283,10 +441,10 @@ func TestContactEstimatedProbe(t *testing.T) {
 	if a.centerContactZ.Get() != want || a.estimatedContact.Get() || !a.relativeOnly.Get() || packets != 1 || tt.HasText("落笔 Z 由旧抬笔高度估算") {
 		t.Fatal("confirmed probe lost precision or kept estimate", a.centerContactZ.Get())
 	}
-	a.penUpZ.Set(1)
+	a.liftOffset.Set(.1)
 	tt.Frame()
 	click("应用中心接触 Z")
-	if a.centerContactZ.Get() != want || a.penUpZ.Get() != liftAbove(want+m.peakCorrection()) || packets != 1 {
+	if a.centerContactZ.Get() != want || a.penUpZ.Get() != liftAbove(want+m.peakCorrection(), .1) || packets != 1 {
 		t.Fatal("reapplying displayed value lost precision or clearance")
 	}
 	a.contactZ.Set(.01)
@@ -295,7 +453,7 @@ func TestContactEstimatedProbe(t *testing.T) {
 	}
 	a.contactZ.Set(1.5)
 	click("图像处理")
-	click("笔压校准")
+	click("画纸管理")
 	if a.contactZ.Get() >= 0 || a.canConfirmProbe() {
 		t.Fatal("probe survived page change")
 	}
@@ -306,7 +464,7 @@ func TestContactProbeSafety(t *testing.T) {
 	b, _ := plotBounds(defaultPlotConfig())
 	box, _ := probeRectangle(point{176, 128}, b)
 	for _, tc := range []struct{ z, up, feed float64 }{
-		{1.4, 1.9, 1200}, {1.4, 2, 59}, {1.4, 2, maxDrawFeed + 1}, {1.4, 2, math.NaN()}, {math.NaN(), 2, 1200}, {1.4, math.Inf(1), 1200}, {-.001, 2, 1200}, {90, 91, 1200},
+		{1.4, 1.5, 1200}, {1.4, 2, 59}, {1.4, 2, maxDrawFeed + 1}, {1.4, 2, math.NaN()}, {math.NaN(), 2, 1200}, {1.4, math.Inf(1), 1200}, {-.001, 2, 1200}, {90, 91, 1200},
 	} {
 		if code, _, err := probeGCode(m, box, tc.z, tc.up, tc.feed); err == nil || code != "" {
 			t.Fatalf("unsafe probe %+v", tc)
@@ -323,8 +481,8 @@ func TestContactProbeSafety(t *testing.T) {
 	for i := range m.Counts {
 		m.Counts[i] = 9
 	}
-	if code, _, err := probeGCode(m, box, 1.000500000001, 1.500499999999, 1200); err == nil || code != "" {
-		t.Fatal("rounded commands leave only 0.499 mm clearance")
+	if code, _, err := probeGCode(m, box, 1.000500000001, 1.100499999999, 1200); err == nil || code != "" {
+		t.Fatal("rounded commands leave only 0.099 mm clearance")
 	}
 	saved := savedCalibration{Level: m, RelativeOnly: true}
 	var packets []string
@@ -335,17 +493,23 @@ func TestContactProbeSafety(t *testing.T) {
 	}
 	click("确认已归零（不移动）")
 	click("画纸已固定且画笔已安装")
-	a.penUpZ.Set(2.1)
+	a.liftOffset.Set(.1)
 	a.drawFeed.Set(4800)
-	a.machineZ.Set(3.1)
+	a.machineZ.Set(5)
 	a.jog("Z", -1)
 	drainDeviceTask(t, a, tt)
-	if len(packets) != 1 || a.machineZ.Get() != 2.1 {
+	if len(packets) != 1 || a.machineZ.Get() != 4 {
 		t.Fatal("coarse approach to lift blocked")
 	}
 	a.jog("Z", -1)
-	if a.busy.Get() {
-		t.Fatal("coarse approach below unknown baseline")
+	drainDeviceTask(t, a, tt)
+	if len(packets) != 2 || a.machineZ.Get() != 3 || !strings.Contains(packets[1], "G1 Z3.000 F120 ") {
+		t.Fatal("1 mm approach below travel lift", packets)
+	}
+	a.machineZ.Set(12)
+	a.jog("Z", -10)
+	if a.busy.Get() || !strings.Contains(a.errorText.Get(), "1 mm") {
+		t.Fatal("10 mm jump crossed travel lift")
 	}
 	a.machineZ.Set(.075)
 	a.jog("Z", -.05)
@@ -369,12 +533,12 @@ func TestContactProbeSafety(t *testing.T) {
 	a.probeStep.Set(.025)
 	tt.Frame()
 	click("下降一级并试画正方形")
-	if a.contactZ.Get() != 0 || a.contactProblem() == "" || !a.canConfirmProbe() {
+	if a.contactZ.Get() != 0 || a.machineZ.Get() != .1 || a.contactProblem() == "" || !a.canConfirmProbe() {
 		t.Fatal("zero result not confirmable", a.errorText.Get())
 	}
 	a.moveContact(true)
 	click("确认接触并应用")
-	if a.centerContactZ.Get() != 0 || a.appliedDepths.Get() != (depthSelection{Count: 1}) || a.depths.Get() != a.appliedDepths.Get() || len(packets) != 3 || !a.relativeOnly.Get() {
+	if a.centerContactZ.Get() != 0 || a.appliedDepths.Get() != (depthSelection{Count: 1}) || a.depths.Get() != a.appliedDepths.Get() || len(packets) != 4 || !a.relativeOnly.Get() {
 		t.Fatal("failed relative recovery", a.centerContactZ.Get(), a.appliedDepths.Get(), len(packets))
 	}
 	a.contactZ.Set(.1)
@@ -453,7 +617,7 @@ func contactTester(t *testing.T, saved *savedCalibration, publish func(string) e
 		drainDeviceTask(t, a, tt)
 		tt.Frame()
 	}
-	click("笔压校准")
+	click("画纸管理")
 	return a, tt, click
 }
 
@@ -473,7 +637,6 @@ func TestContactRectangle(t *testing.T) {
 	click("确认已归零（不移动）")
 	click("画纸已固定且画笔已安装")
 	a.machineZ.Set(1.2)
-	a.penUpZ.Set(1.8)
 	a.drawFeed.Set(4800)
 	a.levelBox.Set(levelMap{X: 110, Y: 100, W: 67.99, H: 70})
 	tt.Frame()
@@ -492,12 +655,19 @@ func TestContactRectangle(t *testing.T) {
 			t.Fatalf("point %d: got %v, want %v", i, got, p)
 		}
 		click("抬笔并定位到试画起点")
-		want := fmt.Sprintf("G90 G0 Z1.800 F1200 G0 X%.3f Y%.3f F3000 M400", p.x, p.y)
+		want := fmt.Sprintf("G90 G0 Z4.000 F1200 G0 X%.3f Y%.3f F3000 M400", p.x, p.y)
 		if len(commands) != 1 || commands[0] != want || a.contactProblem() == "" {
 			t.Fatalf("unsafe approach %v %s", commands, a.errorText.Peek())
 		}
 		commands = nil
 		if i == 0 {
+			a.jogStep.Set("1")
+			click("Z− 靠近纸面")
+			if len(commands) != 1 || commands[0] != "G90 G1 Z3.000 F120 M400" {
+				t.Fatal("five-point approach", commands)
+			}
+			commands = nil
+			a.machineZ.Set(1.8)
 			a.jogStep.Set("0.1")
 			for range 6 {
 				click("Z− 靠近纸面")
@@ -517,8 +687,8 @@ func TestContactRectangle(t *testing.T) {
 		for trial := range trials {
 			click("下降 0.1 mm 并试画正方形")
 			z := float64(1100+i*25-trial*100) / 1000
-			want = fmt.Sprintf("G90 G1 Z%.3f F120 G1 X%.3f F2500 G1 Y%.3f G1 X%.3f G1 Y%.3f G0 Z1.800 F1200 M400", z, p.x+5, p.y+5, p.x, p.y)
-			if len(commands) != 1 || commands[0] != want || a.machineZ.Peek() != 1.8 || a.contactZ.Peek() != z {
+			want = fmt.Sprintf("G90 G1 Z%.3f F120 G1 X%.3f F2500 G1 Y%.3f G1 X%.3f G1 Y%.3f G0 Z%.3f F1200 M400", z, p.x+5, p.y+5, p.x, p.y, z+.5)
+			if len(commands) != 1 || commands[0] != want || math.Abs(a.machineZ.Peek()-z-.5) > 1e-9 || a.contactZ.Peek() != z {
 				t.Fatalf("point %d trial %d: %v %v %s", i, trial, commands, a.contactZ.Peek(), a.errorText.Peek())
 			}
 			commands = nil

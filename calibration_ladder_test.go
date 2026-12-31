@@ -48,7 +48,7 @@ func TestCalibrationLadder(t *testing.T) {
 	click("第 8 条线")
 	click("第 10 条线")
 	wantDepths(10, 0)
-	disabled("第 2 档减压")
+	disabled("第 1 档减压")
 	a.sampleIndex.Set(0)
 	tt.Frame()
 	if !tt.Checked("第 10 条线") || !tt.Checked("第 12 条线") || tt.Checked("第 8 条线") {
@@ -61,23 +61,23 @@ func TestCalibrationLadder(t *testing.T) {
 	click("第 6 条线")
 	wantDepths(50, 30, 15, 0)
 	disabled("第 1 条线")
-	click("移除第 2 档")
-	click("第 3 档加压")
+	click("移除第 3 档")
+	click("第 1 档加压")
 	wantDepths(50, 15, 1)
 	if tt.Checked("第 12 条线") {
 		t.Fatal("fine adjustment still indicates the printed zero line")
 	}
 	click("第 12 条线")
 	wantDepths(50, 15, 1, 0)
-	disabled("第 3 档减压")
-	disabled("第 4 档加压")
+	disabled("第 2 档减压")
+	disabled("第 1 档加压")
 	click("第 2 条线")
 	a.levelCounts[0].Set("17")
 	tt.Frame()
 	click("第 1 条线")
 	wantDepths(80, 15, 1, 0)
-	disabled("第 1 档加压")
-	click("第 1 档减压")
+	disabled("第 4 档加压")
+	click("第 4 档减压")
 	wantDepths(79, 15, 1, 0)
 	if !tt.HasText("0.395 mm") {
 		t.Fatal("adjusted depth not shown in mm")
@@ -173,9 +173,6 @@ func TestPenLadderSelection(t *testing.T) {
 			t.Fatalf("%q should be disabled: %+v", label, b)
 		}
 	}
-	if a.penKind.Peek() != gel {
-		t.Fatalf("new profile is %s", a.penKind.Peek())
-	}
 	m := a.levelFrame()
 	m.BaseZ = 1
 	a.rememberLevel(m)
@@ -185,10 +182,11 @@ func TestPenLadderSelection(t *testing.T) {
 	tt.Frame()
 	click("第 8 条线")
 	click("第 5 条线")
-	if d := a.depths.Peek(); d != (depthSelection{Count: 1, Ticks: [4]int{25}}) || !tt.Checked("第 5 条线") || tt.Checked("第 8 条线") || a.calibrationProblem() != "" {
-		t.Fatalf("second gel selection did not replace first: %+v", d)
+	if d := a.depths.Peek(); d != (depthSelection{Count: 2, Ticks: [4]int{25, 10}}) || !tt.Checked("第 5 条线") || !tt.Checked("第 8 条线") {
+		t.Fatalf("second selection lost first: %+v", d)
 	}
 	click("第 5 条线")
+	click("第 8 条线")
 	a.applyCalibration()
 	if a.depths.Peek().Count != 0 || a.calibrationProblem() == "" || a.levelActive() {
 		t.Fatal("canceled selection applied")
@@ -214,10 +212,10 @@ func TestPenLadderSelection(t *testing.T) {
 		t.Fatalf("brush levels: %+v", d)
 	}
 	disabled("第 4 条线")
-	disabled("第 1 档加压")
-	disabled("第 2 档减压")
+	disabled("第 4 档加压")
+	disabled("第 3 档减压")
 	click("第 3 条线")
-	click("第 3 档加压")
+	click("第 1 档加压")
 	if d := a.depths.Peek(); d != (depthSelection{Count: 3, Ticks: [4]int{80, 60, 20}}) {
 		t.Fatalf("brush adjustment ignored printed resolution: %+v", d)
 	}

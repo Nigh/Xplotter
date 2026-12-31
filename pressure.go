@@ -16,13 +16,6 @@ const (
 	brush penKind = "brush"
 )
 
-func (kind penKind) label() string {
-	if kind == brush {
-		return "秀丽笔"
-	}
-	return "中性笔"
-}
-
 func (kind penKind) maxLevels() int {
 	if kind == brush {
 		return 4
@@ -55,6 +48,7 @@ type pressureTones struct {
 type pressureProfile struct {
 	pressureTones
 	ExtraZ [3]float64 `json:"extra_z"` // Level 1 is the existing contour PenDownZ.
+	Widths [4]float64 `json:"widths"`  // Measured mm, zero uses PenWidth.
 }
 
 func pressureGrayAt(i, count int) float64 {
@@ -67,7 +61,7 @@ func (t pressureTones) validate() error {
 	}
 	for i, gray := range t.Gray {
 		if gray < 0 || gray >= 255 || i > 0 && i < t.Count && gray <= t.Gray[i-1] {
-			return errors.New("灰度须在 0 至 254 之间，并按档位严格递增")
+			return errors.New("灰度须在 0 至 254 之间，并按档位严格递减")
 		}
 	}
 	return nil
@@ -102,10 +96,15 @@ func (p pressureProfile) validate(first, bedSize float64) error {
 	if err := p.pressureTones.validate(); err != nil {
 		return err
 	}
+	for _, width := range p.Widths {
+		if !inSettingsRange(width, 0, maxPressureWidth) {
+			return errors.New("笔压线宽须在 0–5 mm 之间，0 表示使用笔尖线宽")
+		}
+	}
 	previous := first
 	for i, z := range p.ExtraZ {
 		if !inSettingsRange(z, 0, bedSize) || i+1 < p.Count && math.Round(z*1000) <= math.Round(previous*1000) {
-			return errors.New("落笔 Z 须按档位严格递增，越深的灰度使用越低的 Z")
+			return errors.New("落笔 Z 须按档位严格递减，越深的灰度使用越低的 Z")
 		}
 		previous = z
 	}
@@ -124,13 +123,14 @@ func (c plotConfig) checkPressure() error {
 		return err
 	}
 	if !validPenHeights(c.PenDownZ, c.PenUpZ, c.BedSize) || !validPenHeights(c.pressureZ(c.Pressure.Count-1), c.PenUpZ, c.BedSize) {
-		return errors.New("抬笔 Z 必须比所有落笔 Z 至少高 0.5 mm")
+		return errors.New("抬笔 Z 必须比所有落笔 Z 至少高 0.1 mm")
 	}
 	return nil
 }
 
 type pressureState struct {
-	penKind, pendingPen                          *ui.Signal[penKind]
+	pressureLabState
+	penKind                                      *ui.Signal[penKind]
 	updatingPen, needsSelection, initialPressure *ui.Signal[bool]
 	otherPen                                     *ui.Signal[penSettings]
 	beforeSwitch                                 appSettings
@@ -139,19 +139,21 @@ type pressureState struct {
 	adaptivePressure                             *ui.Signal[bool]
 	pressureCount                                *ui.Signal[float64]
 	pressureGray                                 [4]*ui.Signal[float64]
+	pressureWidth                                [4]*ui.Signal[float64]
 	extraZ                                       [3]*ui.Signal[float64]
 }
 
 func (a *appState) initPressure(settings appSettings) {
 	a.penKind = ui.NewSignal(settings.PenKind)
-	a.pendingPen = ui.NewSignal(penKind(""))
 	a.updatingPen = ui.NewSignal(false)
 	a.otherPen = ui.NewSignal(settings.OtherPen)
+	a.initPressureLab(settings.Strip)
 	p := settings.Pressure
 	a.adaptivePressure = ui.NewSignal(settings.Adaptive)
 	a.pressureCount = ui.NewSignal(float64(p.Count))
 	for i, gray := range p.Gray {
 		a.pressureGray[i] = ui.NewSignal(float64(gray))
+		a.pressureWidth[i] = ui.NewSignal(p.Widths[i])
 	}
 	for i, z := range p.ExtraZ {
 		a.extraZ[i] = ui.NewSignal(z)
@@ -163,7 +165,7 @@ func (a *appState) initPressure(settings appSettings) {
 	ui.Watch(func() levels {
 		return levels{a.penKind.Get(), a.pressureLevels()}
 	}, func(now, prev levels) {
-		if a.updatingPen.Peek() || now.kind != prev.kind || a.levelActive() {
+		if a.updatingPen.Peek() || now.kind != prev.kind || a.calibratedPressure() {
 			return
 		}
 		// Preserve custom anchors when changing the number of levels.
@@ -188,7 +190,7 @@ func (a *appState) initPressure(settings appSettings) {
 }
 
 func (a *appState) pressureLevels() int {
-	return min(int(a.pressureCount.Get()), a.penKind.Get().maxLevels())
+	return int(a.pressureCount.Get())
 }
 
 func (a *appState) pressureSettings() pressureProfile {
@@ -196,6 +198,7 @@ func (a *appState) pressureSettings() pressureProfile {
 	p.Count = a.pressureLevels()
 	for i, gray := range a.pressureGray {
 		p.Gray[i] = int(gray.Get())
+		p.Widths[i] = a.pressureWidth[i].Get()
 	}
 	for i, z := range a.extraZ {
 		p.ExtraZ[i] = z.Get()
@@ -222,6 +225,12 @@ func (a *appState) pressureTones() pressureTones {
 
 func (a *appState) applyPressure(c *plotConfig) {
 	c.Pressure = pressureProfile{pressureTones: a.pressureTones()}
+	if a.pressureCount == nil {
+		return
+	}
+	for i := range c.Pressure.Count {
+		c.Pressure.Widths[i] = a.pressureWidth[i].Get()
+	}
 	if c.Pressure.Count > 1 {
 		c.PenDownZ = a.penDownZ.Get()
 		for i, z := range a.extraZ {
@@ -233,7 +242,7 @@ func (a *appState) applyPressure(c *plotConfig) {
 }
 
 func (a *appState) pressureProblem() string {
-	if msg := a.calibrationBlocker(); msg != "" {
+	if msg := a.calibrationBlocker(); msg != "" || a.inPressureLab() {
 		return msg
 	}
 	c := defaultPlotConfig()
@@ -253,56 +262,50 @@ func (a *appState) pressureProblem() string {
 }
 
 func estimatedContactWarning(a *appState) {
-	ui.Show(a.estimatedContact, func() {
+	ui.Show(func() bool { return !a.inPressureLab() && a.estimatedContact.Get() }, func() {
 		ui.Text("落笔 Z 由旧抬笔高度估算，未实测；请先核对纸笔高度").Role(ui.RoleAlert).Style(hintStyle, s.TextColor(s.Palette.Danger))
 	})
 }
 
+const maxPressureWidth = 5
+
+func (a *appState) calibratedPressure() bool {
+	return a.levelActive() || a.centerContactZ.Get() >= 0 || a.appliedDepths.Get().Count > 0 || a.needsSelection.Get()
+}
+
 func pressureControls(a *appState) {
-	ui.Show(func() bool { return !a.scanning.Get() && !a.levelActive() }, func() {
-		ui.Show(func() bool { return a.penKind.Get() == brush }, func() {
-			labeledNumber("笔压档数", a.pressureCount, 1, 4, 1, "单档使用统一落笔高度，多档按灰度选择排线笔压", nil)
-			labeledNumber("落笔 Z 高度 mm", a.penDownZ, 0, 256, .005, "第 1 档笔压最大，用于轮廓和最深排线", nil)
-		}, func() {
-			labeledNumber("绘制笔压（落笔 Z mm）", a.penDownZ, 0, 256, .005, "轮廓和排线使用同一落笔高度", nil)
-		})
-	})
 	estimatedContactWarning(a)
-	ui.Show(func() bool { return a.levelActive() && a.centerContactZ.Get() >= 0 && !a.needsSelection.Get() }, func() {
+	ui.Show(func() bool { return !a.inPressureLab() && a.centerContactZ.Get() >= 0 && !a.needsSelection.Get() }, func() {
 		ui.Text(func() string {
 			if a.initialPressure.Get() {
-				return fmt.Sprintf("共用底图 · 初始下压 0 mm · 中心落笔 Z %.3f mm", a.penDownZ.Get())
+				return fmt.Sprintf("初始下压 0 mm · 中心落笔 Z %.3f mm", a.penDownZ.Get())
 			}
-			return fmt.Sprintf("已校准 %d 档 · 中心接触 Z %.3f mm · 最重档 Z %.3f mm\n笔压校准 · 换纸调高", a.appliedDepths.Get().Count, a.centerContactZ.Get(), a.penDownZ.Get())
+			return fmt.Sprintf("已校准 %d 档 · 中心接触 Z %.3f mm · 最重档 Z %.3f mm", a.appliedDepths.Get().Count, a.centerContactZ.Get(), a.penDownZ.Get())
 		}).Style(hintStyle)
 	})
 	ui.Show(func() bool { return !a.scanning.Get() && a.pressureLevels() > 1 }, func() {
-		ui.Text("轮廓用第 1 档。排线按最接近的灰度选档。Z 越低，笔压越大，颜色越深。").Style(hintStyle)
+		ui.Text("第 1 挡最轻，轮廓默认用最高挡。灰度越小，排线笔压越重。多色绘制时只使用各范围选中的挡位。").Style(hintStyle)
 		ui.Switch(a.adaptivePressure, "自适应笔压灰度").Tooltip("按当前画布的排线灰度分布自动选档，不改变落笔高度")
-		for i, gray := range a.pressureGray {
-			ui.Show(func() bool { return i < a.pressureLevels() }, func() {
-				if i > 0 {
-					ui.Show(func() bool { return !a.levelActive() }, func() {
-						labeledNumber(fmt.Sprintf("第 %d 档落笔 Z mm", i+1), a.extraZ[i-1], 0, 256, .005, "比上一档的 Z 高，笔压更轻", nil)
-					})
-				}
+		ui.DynamicOn(a.pressureLevels, func(n int) {
+			for level := 1; level <= n; level++ {
+				i := n - level
 				ui.Show(func() bool { return !a.adaptivePressure.Get() }, func() {
-					labeledNumber(fmt.Sprintf("第 %d 档灰度", i+1), gray, 0, 254, 1, "0 为黑色，纯白不落笔。灰度越高，预览线条越细。", nil)
+					labeledNumber(fmt.Sprintf("第 %d 档灰度", level), a.pressureGray[i], 0, 254, 1, "0 为黑色，纯白不落笔。灰度只决定选档，线宽按实测值预览。", nil)
 				})
 				ui.Show(a.adaptivePressure, func() {
 					ui.Text(func() string {
 						t := a.preview.Get().Config.Pressure
-						if a.previewBusy.Get() || i >= t.Count {
-							return fmt.Sprintf("第 %d 档灰度 · 等待预览", i+1)
+						if a.previewBusy.Get() || n != t.Count {
+							return fmt.Sprintf("第 %d 档灰度 · 等待预览", level)
 						}
 						if !t.used(i) {
-							return fmt.Sprintf("第 %d 档灰度 · 未用", i+1)
+							return fmt.Sprintf("第 %d 档灰度 · 未用", level)
 						}
-						return fmt.Sprintf("第 %d 档灰度 · %d（自动）", i+1, t.Gray[i])
+						return fmt.Sprintf("第 %d 档灰度 · %d（自动）", level, t.Gray[i])
 					}).Style(hintStyle)
 				})
-			})
-		}
+			}
+		})
 	})
 	ui.Show(func() bool { return a.pressureProblem() != "" }, func() {
 		ui.Text(a.pressureProblem).Role(ui.RoleAlert).Style(hintStyle, s.TextColor(s.Palette.Danger))

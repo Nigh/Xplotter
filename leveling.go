@@ -54,6 +54,9 @@ func (m *levelMap) sample(i int) point {
 // Continue the boundary slope outside the samples. At corners use the tangent
 // plane, not a bilinear cross term that grows quadratically with distance.
 func (m *levelMap) height(p point) float64 {
+	if m.W == 0 {
+		return 0
+	}
 	first := m.sample(0)
 	w, h := m.inset()
 	x := 4 * (p.x - first.x) / (m.W - 2*w)

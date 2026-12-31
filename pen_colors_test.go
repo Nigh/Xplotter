@@ -29,6 +29,17 @@ func inkClick(a *appState, tt *ui.Tester, u, v float32) {
 	tt.ClickAt(ui.Point{X: b.X + b.W*u, Y: b.Y + b.H*v})
 }
 
+func setHatchRules(t *testing.T, a *appState, rules ...hatchRule) {
+	t.Helper()
+	next := *a.inks.Peek()
+	for _, rule := range rules {
+		if err := next.setRule(-1, rule); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.inks.Set(&next)
+}
+
 func TestInkCanvasRulesAndFinalShapes(t *testing.T) {
 	a, tt, stats, settle := previewEditor(t)
 	a.multiColor.Set(true)
@@ -38,16 +49,14 @@ func TestInkCanvasRulesAndFinalShapes(t *testing.T) {
 	a.imageY.Set(75)
 	a.placementXY.Set(point{136, 134})
 	settle()
-	*stats = geometryStats{}
-	version := a.traceVersion
 	check := func(want [3]int) {
 		t.Helper()
 		settle()
 		v := a.preview.Peek()
-		var present [3]bool
+		got := [3]int{-1, -1, -1}
 		for i, path := range v.Paths {
 			pen := v.penIndex(i)
-			if v.RegionIDs[i] == 0 {
+			if len(v.RegionIDs) == 0 || v.RegionIDs[i] == 0 {
 				if pen != 0 {
 					t.Fatal("contour assigned to non-default pen")
 				}
@@ -57,55 +66,54 @@ func TestInkCanvasRulesAndFinalShapes(t *testing.T) {
 			if j < 0 || j > 2 || pen != want[j] {
 				t.Fatalf("stroke %v uses pen %d, want %v", path, pen, want)
 			}
-			present[j] = true
+			got[j] = pen
 		}
-		if present != [3]bool{true, true, true} {
-			t.Fatalf("missing hatch: %v", present)
-		}
-	}
-	assign := func(tool, hex string, u float32) {
-		t.Helper()
-		a.inkTarget.Set(hex)
-		a.inkTool.Set(tool)
-		inkClick(a, tt, u, .5)
-		if !strings.Contains(a.inkInfo.Peek(), "原色 #FF0000") {
-			t.Fatal(a.inkInfo.Peek())
+		if got != want || len(v.ContourPaths) == 0 {
+			t.Fatalf("hatches %v, want %v; contours %d", got, want, len(v.ContourPaths))
 		}
 	}
-	check([3]int{})
-	assign("指定同原色", "#0000FF", 1.0/6)
-	check([3]int{2, 2, 0})
-	assign("指定单块", "#FF0000", .5)
-	check([3]int{2, 1, 0})
-	assign("指定同原色", "#000000", 1.0/6)
-	check([3]int{0, 1, 0})
-	assign("指定同原色", "#0000FF", .5)
-	check([3]int{2, 1, 0})
-	assign("清除单块", "#FF0000", .5)
-	check([3]int{2, 2, 0})
-	assign("指定单块", "#000000", 1.0/6)
-	check([3]int{0, 2, 0})
-	assign("清除同原色", "#0000FF", .5)
-	check([3]int{})
-	assign("指定同原色", "#0000FF", 1.0/6)
-	check([3]int{0, 2, 0})
-	assign("指定单块", "#FF0000", 1.0/6)
-	check([3]int{1, 2, 0})
+	check([3]int{-1, -1, -1})
+	a.inkTool.Set("查看分配")
+	inkClick(a, tt, .5, .5)
+	if !strings.Contains(a.inkInfo.Peek(), "HSL 0° 100% 50%") || !strings.Contains(a.inkInfo.Peek(), "未覆盖") {
+		t.Fatal(a.inkInfo.Peek())
+	}
+	red := hatchRule{hslRange{350, 10, 50, 100, 0, 100}, "#0000FF", 1}
+	setHatchRules(t, a, red)
+	check([3]int{2, 2, -1})
+	inkClick(a, tt, .5, .5)
+	if !strings.Contains(a.inkInfo.Peek(), "蓝 #0000FF") {
+		t.Fatal(a.inkInfo.Peek())
+	}
+	setHatchRules(t, a, hatchRule{hslRange{90, 150, 50, 100, 0, 100}, "#0000FF", 1})
+	check([3]int{2, 2, 2})
+	job, err := a.currentJob()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if batches, err := job.colorBatches(); err != nil || len(batches) != 2 {
+		t.Fatalf("two ranges using the same pen should share a batch, got %d %v", len(batches), err)
+	}
+	*stats = geometryStats{}
+	version := a.traceVersion
+	next := *a.inks.Peek()
+	red.hex = "#FF0000"
+	if err := next.setRule(0, red); err != nil {
+		t.Fatal(err)
+	}
+	a.inks.Set(&next)
+	check([3]int{1, 1, 2})
 	if version != a.traceVersion || stats.trace != 0 || stats.clip != 0 {
-		t.Fatalf("mapping recalculated geometry: %+v", stats)
+		t.Fatalf("pen reassignment recalculated geometry: %+v", stats)
 	}
 	before := a.inks.Peek()
-	inkClick(a, tt, 1.0/3, .5)
-	if a.inks.Peek() != before || a.inkInfo.Peek() != "此处没有可绘制的色块" {
-		t.Fatal("blank click changed assignment")
-	}
 	a.preprocessPinned.Set(true)
 	inkClick(a, tt, .5, .5)
 	a.preprocessPinned.Set(false)
 	a.multiColor.Set(false)
 	check([3]int{})
 	a.multiColor.Set(true)
-	check([3]int{1, 2, 0})
+	check([3]int{1, 1, 2})
 	if a.inks.Peek() != before {
 		t.Fatal("preview or color toggle discarded rules")
 	}
@@ -116,11 +124,11 @@ func TestInkCanvasRulesAndFinalShapes(t *testing.T) {
 	a.rectHeight.Set(18)
 	settle()
 	a.finalPreview.Set(true)
-	check([3]int{1, 2, 0})
+	check([3]int{1, 1, 2})
 	if len(a.outputParts) == 0 {
 		t.Fatal("missing final composition")
 	}
-	job, err := a.currentJob()
+	job, err = a.currentJob()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,22 +145,17 @@ func TestInkCanvasRulesAndFinalShapes(t *testing.T) {
 	a.imageY.Set(40)
 	settle()
 	if !slices.Contains(a.preview.Peek().PenIndices, 1) {
-		t.Fatal("override lost after rotation and placement")
-	}
-	assign("清除单块", "#FF0000", .5)
-	settle()
-	if !slices.Contains(a.preview.Peek().PenIndices, 1) {
-		t.Fatal("clearing another island removed override")
+		t.Fatal("HSL rule lost after rotation and placement")
 	}
 	a.deleteLayer()
 	settle()
-	if len(a.inks.Peek().bySource)+len(a.inks.Peek().overrides) != 0 {
+	if len(a.inks.Peek().rules) != 0 {
 		t.Fatal("empty canvas retained rules")
 	}
 }
 
-func TestInkLayerOwnership(t *testing.T) {
-	a, tt, _, settle := previewEditor(t)
+func TestInkRulesApplyToAllLayers(t *testing.T) {
+	a, _, _, settle := previewEditor(t)
 	a.multiColor.Set(true)
 	img := colorArtwork()
 	add := func() {
@@ -163,31 +166,21 @@ func TestInkLayerOwnership(t *testing.T) {
 		settle()
 	}
 	add()
-	a.inkTool.Set("指定单块")
-	a.inkTarget.Set("#FF0000")
-	inkClick(a, tt, .5, .5)
-	settle()
-	check := func(want bool) {
-		t.Helper()
-		settle()
-		if slices.Contains(a.preview.Peek().PenIndices, 1) != want {
-			t.Fatalf("wrong assignment with %d layers, want red=%v", len(a.layers), want)
-		}
-	}
-	check(true)
+	setHatchRules(t, a, hatchRule{hslRange{350, 10, 50, 100, 0, 100}, "#FF0000", 1})
 	add()
-	check(false)
 	a.toggleHidden(1)
-	check(true)
+	settle()
+	if !slices.Contains(a.preview.Peek().PenIndices, 1) {
+		t.Fatal("hidden copy hid the original assignment")
+	}
 	a.toggleHidden(1)
-	check(false)
 	a.imageX.Set(130)
-	check(true)
+	settle()
 	a.selectLayer(0)
 	a.deleteLayer()
-	check(false)
-	if len(a.inks.Peek().overrides) != 0 {
-		t.Fatal("deleted layer retained an override")
+	settle()
+	if !slices.Contains(a.preview.Peek().PenIndices, 1) {
+		t.Fatal("deleting original removed the rule from its copy")
 	}
 }
 
@@ -199,9 +192,8 @@ func TestInkMixedSVGAndBitmap(t *testing.T) {
 	a.imageY.Set(50)
 	a.imageScale.Set(90)
 	settle()
-	a.inkTool.Set("指定同原色")
-	a.inkTarget.Set("#0000FF")
-	inkClick(a, tt, .5, .5)
+	a.inkTool.Set("查看分配")
+	setHatchRules(t, a, hatchRule{hslRange{350, 10, 50, 100, 0, 100}, "#0000FF", 1})
 	settle()
 	m := a.inks.Peek()
 	art := svgArtwork{Width: 10, Height: 10, Paths: [][]point{{{0, 0}, {10, 10}}}}
@@ -231,88 +223,85 @@ func TestInkMixedSVGAndBitmap(t *testing.T) {
 	}
 }
 
-func TestInkMergedRegionClearAndPriority(t *testing.T) {
-	a, tt, _, settle := previewEditor(t)
-	a.multiColor.Set(true)
-	img := image.NewGray(image.Rect(0, 0, 100, 60))
-	for i := range img.Pix {
-		img.Pix[i] = 90
-	}
-	a.finishImport(0, "合并.png", img, nil)
-	a.imageScale.Set(90)
-	a.imageX.Set(70)
-	a.imageY.Set(50)
-	settle()
-	id := a.activeLayer().id
-	// Two existing anchors now fall inside a single printable fill.
-	m := &inkMapping{colors: initialColors, bySource: map[tracePixel]string{{90, 90, 90}: "#FF0000"},
-		overrides: []inkOverride{{id, .25, .5, "#0000FF"}, {id, .75, .5, "#000000"}}}
-	a.inks.Set(m)
-	settle()
-	if a.preview.Peek().PenIndices != nil {
-		t.Fatal("latest explicit default lost to earlier assignment")
-	}
-	a.inkTool.Set("清除单块")
-	inkClick(a, tt, .5, .5)
-	settle()
-	if len(a.inks.Peek().overrides) != 0 || !slices.Contains(a.preview.Peek().PenIndices, 1) || len(m.overrides) != 2 {
-		t.Fatal("clearing merged fill did not reveal bulk rule or changed old snapshot")
-	}
-}
-
 func TestColorPalettePersistence(t *testing.T) {
 	a, _ := deviceTestState(t)
 	if !slices.Equal(a.inks.Peek().colors, initialColors) || a.multiColor.Peek() {
 		t.Fatal("incorrect first launch")
 	}
+	p := penProfile{Depths: depthSelection{Count: 2, Ticks: [4]int{40, 10}}, Widths: [4]float64{.7, .25}}
 	for _, c := range []penColor{{" ", "#abcdef"}, {"a\nb", "#abcdef"}, {"a", "#abcdeg"}, {"a", "#fff"}, {"a", "#ff0000"}} {
-		if a.changePalette("新增", c) == nil {
+		if a.savePen("新增", c, p) == nil {
 			t.Fatalf("accepted %+v", c)
 		}
 	}
 	if normalizeColors(nil) == nil {
 		t.Fatal("accepted empty palette")
 	}
-	if err := a.changePalette("新增", penColor{" 紫 ", "#bb55ee"}); err != nil {
+	if err := a.savePen("新增", penColor{" 紫 ", "#bb55ee"}, p); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.changePalette("设为默认", penColor{}); err != nil {
+	if err := a.savePen("设为默认", penColor{}, penProfile{}); err != nil {
 		t.Fatal(err)
 	}
 	want := slices.Concat([]penColor{{"紫", "#BB55EE"}}, initialColors)
-	if got, err := loadPenColors(); err != nil || !slices.Equal(got, want) {
+	if got, err := loadPenColors(); err != nil || !slices.Equal(got.colors, want) || got.profiles["#BB55EE"] != p {
 		t.Fatal(got, err)
 	}
-	source := tracePixel{12, 34, 56}
-	old := &inkMapping{colors: want, bySource: map[tracePixel]string{source: "#BB55EE"}, overrides: []inkOverride{{7, .1, .1, "#BB55EE"}}}
-	a.inks.Set(old)
-	if a.changePalette("删除", penColor{}) == nil {
+	if single := a.singleInk.Peek(); single.pen(0) != want[0] || single.profiles["#BB55EE"] != p {
+		t.Fatal("default profile not selected for single-color output")
+	}
+	if err := a.savePen("新增", penColor{"紫副本", "#cc66ff"}, p); err != nil {
+		t.Fatal(err)
+	}
+	a.inkTarget.Set("#BB55EE")
+	updated := penProfile{Depths: depthSelection{Count: 1, Ticks: [4]int{20}}}
+	if err := a.savePen("保存修改", want[0], updated); err != nil {
+		t.Fatal(err)
+	}
+	if a.singleInk.Peek().profiles["#BB55EE"] != updated || a.inks.Peek().profiles["#CC66FF"] != p {
+		t.Fatal("profile-only edit missed the default or changed its clone")
+	}
+	setHatchRules(t, a, hatchRule{hslRange{0, 360, 0, 100, 0, 100}, "#BB55EE", 1})
+	old := a.inks.Peek()
+	if a.savePen("删除", penColor{}, penProfile{}) == nil {
 		t.Fatal("deleted a referenced color")
 	}
-	if err := a.changePalette("保存修改", penColor{"绿", "#008800"}); err != nil {
+	if err := a.savePen("保存修改", penColor{"绿", "#008800"}, updated); err != nil {
 		t.Fatal(err)
 	}
 	m := a.inks.Peek()
-	if m.bySource[source] != "#008800" || m.overrides[0].hex != "#008800" || old.bySource[source] != "#BB55EE" || old.overrides[0].hex != "#BB55EE" {
+	if m.rules[0].hex != "#008800" || old.rules[0].hex != "#BB55EE" || old.palette != m.palette {
 		t.Fatal("change did not preserve snapshots")
 	}
-	if got := newInkState().inks.Peek(); got.pen(0) != m.pen(0) || len(got.overrides)+len(got.bySource) != 0 {
+	if _, stale := m.profiles["#BB55EE"]; stale || m.profiles["#008800"] != updated || old.profiles["#BB55EE"] != updated {
+		t.Fatal("color change lost a profile or mutated the old palette")
+	}
+	if got := newInkState().inks.Peek(); got.pen(0) != m.pen(0) || got.profiles["#008800"] != updated ||
+		got.profiles["#CC66FF"] != p || len(got.rules) != 0 || got.palette != nil {
 		t.Fatal("rules persisted or palette lost")
 	}
 	a.clearInks()
-	if err := a.changePalette("删除", penColor{}); err != nil {
+	if err := a.savePen("删除", penColor{}, penProfile{}); err != nil {
 		t.Fatal(err)
+	}
+	if _, stale := a.inks.Peek().profiles["#008800"]; stale || a.inks.Peek().profiles["#CC66FF"] != p {
+		t.Fatal("deletion left a stale profile or removed its clone")
 	}
 	path, err := userAppFilePath("colors.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = os.WriteFile(path, []byte("[]"), 0600); err != nil {
-		t.Fatal(err)
+	before := a.inks.Peek()
+	for _, bad := range []penProfile{{}, {Depths: depthSelection{Count: 2, Ticks: [4]int{10, 20}}}} {
+		if a.savePen("保存修改", before.pen(0), bad) == nil || before != a.inks.Peek() {
+			t.Fatal("invalid profile replaced an existing pen")
+		}
 	}
-	bad := newInkState()
-	if data, err := os.ReadFile(path); err != nil || string(data) != "[]" || bad.inkError.Peek() == "" {
-		t.Fatal("corrupt file hidden or replaced")
+	if a.savePen("新增", penColor{strings.Repeat("x", maxAppSettingsSize), "#ABCDEF"}, p) == nil || before != a.inks.Peek() {
+		t.Fatal("saved a palette that cannot be reloaded")
+	}
+	if got, err := loadPenColors(); err != nil || !slices.Equal(got.colors, before.colors) || got.profiles["#CC66FF"] != p {
+		t.Fatal("failed save overwrote stored palette", err)
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
@@ -320,9 +309,180 @@ func TestColorPalettePersistence(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(path, "blocked"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	before := a.inks.Peek()
-	if a.changePalette("新增", penColor{"新", "#ABCDEF"}) == nil || before != a.inks.Peek() {
+	if a.savePen("新增", penColor{"新", "#ABCDEF"}, p) == nil || before != a.inks.Peek() {
 		t.Fatal("failed save published palette")
+	}
+}
+
+func TestDamagedPaletteIsNotOverwritten(t *testing.T) {
+	a, _ := deviceTestState(t)
+	path, err := userAppFilePath("colors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, data := range []string{
+		`[]`,
+		`[{"name":"蓝","hex":"#0000ff","kind":"invalid"}]`,
+		`[{"name":"蓝","hex":"#0000ff","profile":null}]`,
+		`[{"name":"蓝","hex":"#0000ff","profile":{"depths":{"Count":5}}}]`,
+		`[{"name":"蓝","hex":"#0000ff","profile":{"depths":{"Count":2,"Ticks":[20]}}}]`,
+		`[{"name":"蓝","hex":"#0000ff","profile":{"depths":{"Count":1,"Ticks":[20]},"widths":[null]}}]`,
+		`[{"name":"蓝","hex":"#0000ff","profile":{"depths":{"Count":1,"Ticks":[20]},"widths":[-1]}}]`,
+		`[{"name":"蓝","hex":"#0000ff","profile":{"depths":{"Count":1,"Ticks":[20]},"widths":[0,-1]}}]`,
+		`[{"name":"蓝","hex":"#0000ff"}]` + strings.Repeat(" ", maxAppSettingsSize),
+	} {
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		a.inkState = newInkState()
+		a.migratePens()
+		if a.inkError.Peek() == "" {
+			t.Fatalf("accepted corrupt palette: %.100s", data)
+		}
+		a.inkError.Set("")
+		if err := a.savePen("新增", penColor{"新", "#ABCDEF"}, penProfile{Depths: depthSelection{Count: 1}}); err == nil {
+			t.Fatal("allowed overwrite after failed load")
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != data {
+			t.Fatal("corrupt file replaced", err)
+		}
+	}
+}
+
+func TestInkPaletteMigrationAndRules(t *testing.T) {
+	a, _ := deviceTestState(t)
+	path, err := userAppFilePath("colors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := `[{"name":"紫","hex":"#bb55ee"},{"name":"朱红","hex":"#ff0000","kind":"brush"},
+		{"name":"蓝","hex":"#0000ff","profile":{"depths":{"Count":2,"Ticks":[17,8,0,0]},"widths":[0.5,0.2,0,0]}}]`
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.inkState = newInkState()
+	old := a.inks.Peek()
+	old.contourHex = "#BB55EE"
+	old.contours = []inkOverride{{layerID: 7, u: .2, v: .3, hex: "#FF0000", level: 1}}
+	purple, red := a.legacyProfile(a.penKind.Peek()), a.legacyProfile(brush)
+	blue := penProfile{Depths: depthSelection{Count: 2, Ticks: [4]int{17, 8}}, Widths: [4]float64{.5, .2}}
+	a.migratePens()
+	m := a.inks.Peek()
+	if m.profiles["#BB55EE"] != purple || m.profiles["#FF0000"] != red || m.profiles["#0000FF"] != blue ||
+		a.singleInk.Peek().profiles["#BB55EE"] != purple || len(old.profiles) != 1 {
+		t.Fatal("migration failed to fill only missing profiles")
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != legacy {
+		t.Fatal("migration rewrote the palette on startup", err)
+	}
+	a.inkTarget.Set("#FF0000")
+	if err := a.savePen("删除", penColor{}, penProfile{}); err == nil {
+		t.Fatal("removed a pen assigned to one contour")
+	}
+	if err := a.savePen("保存修改", penColor{"暖红", "#ff1100"}, red); err != nil {
+		t.Fatal(err)
+	}
+	edited := a.inks.Peek()
+	got := newInkState().inks.Peek()
+	if got.profiles["#FF1100"] != red || got.profiles["#BB55EE"] != purple || got.profiles["#0000FF"] != blue ||
+		got.contourHex != "" || len(got.contours) != 0 || edited.contours[0].hex != "#FF1100" || old.contours[0].hex != "#FF0000" {
+		t.Fatalf("rename lost profiles, mutated snapshot, or persisted assignments: %+v", got)
+	}
+	if data, err := os.ReadFile(path); err != nil || strings.Contains(string(data), `"kind"`) {
+		t.Fatal("legacy metadata persisted after editing", err)
+	}
+	cleared := *edited
+	cleared.retarget("#FF1100", "")
+	if cleared.referenced("#FF1100") || !cleared.referenced("#BB55EE") || !edited.referenced("#FF1100") || cleared.profiles["#FF1100"] != red {
+		t.Fatal("clearing current pen changed another assignment, profile or snapshot")
+	}
+	a.clearInks()
+	if a.inks.Peek().profiles["#FF1100"] != red || a.inks.Peek().referenced("#BB55EE") {
+		t.Fatal("clearing assignments lost the profile or kept a contour assignment")
+	}
+	frozen := got.frozen()
+	delete(got.profiles, "#0000FF")
+	if frozen.profiles["#0000FF"] != blue {
+		t.Fatal("frozen job shares profiles with palette")
+	}
+}
+
+func TestInkSVGContourEditingAndFinalOutput(t *testing.T) {
+	a, tt, _, settle := previewEditor(t)
+	a.multiColor.Set(true)
+	a.showContours.Set(true)
+	a.inks.Set(&inkMapping{colors: initialColors, contourHex: "#0000FF"})
+	src := newSVGPreviewImage(svgArtwork{Width: 10, Height: 10, Paths: [][]point{
+		{{1, 2.5}, {9, 2.5}}, {{1, 7.5}, {9, 7.5}},
+	}})
+	add := func(x float64) {
+		a.finishImport(0, "横线.svg", src, nil)
+		a.imageX.Set(x)
+		a.imageY.Set(55)
+		a.imageScale.Set(60)
+		settle()
+	}
+	add(20)
+	a.inkTool.Set("指定单轮廓")
+	a.inkTarget.Set("#FF0000")
+	inkClick(a, tt, .5, .25)
+	settle()
+	first := a.inks.Peek()
+	if len(first.contours) != 1 || !slices.Equal(a.preview.Peek().PenIndices, []int{1, 2}) {
+		t.Fatalf("SVG pick without hatching: %s, pens=%v", a.inkInfo.Peek(), a.preview.Peek().PenIndices)
+	}
+	inkClick(a, tt, .5, .5)
+	if a.inks.Peek() != first {
+		t.Fatal("blank SVG area reassigned a contour")
+	}
+	add(130)
+	if !slices.Equal(a.preview.Peek().PenIndices, []int{1, 2, 2, 2}) {
+		t.Fatal("duplicate import inherited contour assignment")
+	}
+	a.selectLayer(0)
+	a.rotateBy(1)
+	a.imageX.Set(35)
+	a.imageScale.Set(80)
+	settle()
+	a.inkTool.Set("查看分配")
+	inkClick(a, tt, .75, .5)
+	if !strings.Contains(a.inkInfo.Peek(), "红 #FF0000 · 单轮廓") || a.inks.Peek() != first {
+		t.Fatal("rotation or inspection changed mapping", a.inkInfo.Peek())
+	}
+	a.addRectangle()
+	a.imageX.Set(30)
+	a.imageY.Set(50)
+	a.rectWidth.Set(180)
+	a.rectHeight.Set(100)
+	settle()
+	a.finalPreview.Set(true)
+	settle()
+	job, err := a.currentJob()
+	if err != nil || !slices.Equal(job.PenIndices, []int{1, 2, 2, 2, 2}) || math.Abs(job.Paths[0][0].x-95) > .01 {
+		t.Fatalf("final merge lost rotated SVG assignment: %v, %v", job.PenIndices, err)
+	}
+	a.finalPreview.Set(false)
+	a.selectLayer(0)
+	settle()
+	a.inkTool.Set("清除单轮廓")
+	inkClick(a, tt, .75, .5)
+	settle()
+	if len(a.inks.Peek().contours) != 0 || !slices.Equal(a.preview.Peek().PenIndices, []int{2, 2, 2, 2, 2}) || len(first.contours) != 1 {
+		t.Fatal("clearing one contour did not restore bulk assignment")
+	}
+	a.inkTool.Set("指定单轮廓")
+	inkClick(a, tt, .75, .5)
+	settle()
+	a.deleteLayer()
+	settle()
+	if a.inks.Peek().referenced("#FF0000") || !a.inks.Peek().referenced("#0000FF") {
+		t.Fatal("deleted layer left a contour rule or removed global rule")
 	}
 }
 
@@ -338,39 +498,66 @@ func TestPenArtworkPressureAndPalette(t *testing.T) {
 	a.imageX.Set(40)
 	a.imageY.Set(60)
 	a.imageScale.Set(120)
-	a.inks.Set(&inkMapping{colors: initialColors, bySource: map[tracePixel]string{{35, 35, 35}: "#FF0000", {175, 175, 175}: "#0000FF"}})
-	check := func(light float64) {
+	p := penProfile{Depths: depthSelection{Count: 4, Ticks: [4]int{40, 30, 20, 10}}, Widths: [4]float64{.8, .6, .4, .2}}
+	a.centerContactZ.Set(1.5)
+	if err := a.savePen("保存修改", initialColors[0], p); err != nil {
+		t.Fatal(err)
+	}
+	m := *a.inks.Peek()
+	m.contourHex, m.contourLevel = "#000000", 3
+	rule := hatchRule{hslRange{0, 360, 0, 100, 0, 100}, "#000000", 0b1001}
+	if err := m.setRule(-1, rule); err != nil {
+		t.Fatal(err)
+	}
+	a.inks.Set(&m)
+	check := func(dark, light float64) {
 		t.Helper()
 		settle()
+		v := a.preview.Peek()
 		job, err := a.currentJob()
 		if err != nil {
 			t.Fatal(err)
 		}
-		batches, err := job.colorBatches()
-		if err != nil || len(batches) != 3 {
-			t.Fatalf("missing outlines or fills: %d %v", len(batches), err)
-		}
-		for i, b := range batches {
-			want := 1.
-			if i == 2 {
-				want = light
-			}
-			for j := range b.Paths {
-				if b.downZ(j) != want {
-					t.Fatalf("pen %d: Z=%g want %g", i, b.downZ(j), want)
+		var present [3]bool
+		for i, path := range job.Paths {
+			group := 0
+			if v.RegionIDs[i] != 0 {
+				group = 1
+				if path[0].x > 100 {
+					group = 2
 				}
 			}
+			present[group] = true
+			want := [...]float64{1.35, dark, light}[group]
+			if math.Abs(job.downZ(i)-want) > 1e-6 {
+				t.Fatalf("group %d: Z=%g want %g", group, job.downZ(i), want)
+			}
+		}
+		if present != [3]bool{true, true, true} {
+			t.Fatal("missing contour or hatch", present)
+		}
+		var code strings.Builder
+		if err := writeGCode(&code, job); err != nil || !strings.Contains(code.String(), "G1 Z1.350 ") {
+			t.Fatal("missing contour pressure", err)
 		}
 	}
-	check(1)
-	a.switchPen(brush)
-	a.penDownZ.Set(1)
-	a.pressureCount.Set(2)
-	check(1.1)
+	check(1.3, 1.45)
 	a.adaptivePressure.Set(true)
-	check(1.1)
-	a.switchPen(gel)
-	check(1)
+	check(1.3, 1.45)
+	version := a.traceVersion
+	next := m
+	rule.levels = 0b0010
+	if err := next.setRule(0, rule); err != nil {
+		t.Fatal(err)
+	}
+	a.inks.Set(&next)
+	check(1.4, 1.4)
+	if version != a.traceVersion || m.rules[0].levels != 9 {
+		t.Fatal("changing levels retraced the image or changed a snapshot")
+	}
+	if err := a.savePen("保存修改", initialColors[0], penProfile{Depths: depthSelection{Count: 1}}); err == nil || a.inks.Peek() != &next {
+		t.Fatal("removing selected pressure levels invalidated existing assignments")
+	}
 }
 
 func TestColorPlaybackAndTravel(t *testing.T) {

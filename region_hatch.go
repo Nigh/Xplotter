@@ -10,6 +10,7 @@ import (
 // Only regions producing printable segments need a path bucket.
 type hatchRegions struct {
 	labels     []int32
+	rules      []int
 	angles     []int8
 	directions []int8
 	tangent    []int8
@@ -44,16 +45,24 @@ func regionHatches(ctx context.Context, r traceRaster, opt *traceOptions, contou
 
 // Keep only immutable island data between scans. Generation can run again
 // with a different canvas-wide pressure mapping, even concurrently.
-func prepareHatchRegions(ctx context.Context, r traceRaster, opt traceOptions, contours [][]point, excluded []bool, histogram *hatchHistogram, classes []uint8) (hatchRegions, error) {
+func prepareHatchRegions(ctx context.Context, r traceRaster, opt traceOptions, contours [][]point, excluded []bool, histogram *hatchHistogram, scene *canvasScene) (hatchRegions, error) {
 	if err := ctx.Err(); err != nil {
 		return hatchRegions{}, err
 	}
-	regions := hatchRegions{
-		labels: make([]int32, len(r.lum)),
-		angles: []int8{0},
+	regions := hatchRegions{angles: []int8{0}}
+	var layers inkLayers
+	if opt.HSL != nil {
+		regions.rules = []int{0}
+		if len(opt.HSL.ranges) == 0 {
+			return regions, nil
+		}
+		if scene != nil {
+			layers = scene.inkLayers()
+		}
 	}
+	regions.labels = make([]int32, len(r.lum))
 	var err error
-	regions.directions, err = regions.label(ctx, r, opt, excluded, classes)
+	regions.directions, err = regions.label(ctx, r, opt, excluded, layers)
 	if err == nil && opt.Mode == modeAnimeFlow && len(regions.directions) > 0 {
 		err = regions.tangentDirections(ctx, r, opt)
 	}
@@ -106,15 +115,40 @@ func (regions hatchRegions) generate(ctx context.Context, r traceRaster, opt tra
 	return paths, ids, levels, nil
 }
 
-func (h *hatchRegions) label(ctx context.Context, r traceRaster, opt traceOptions, excluded []bool, classes []uint8) ([]int8, error) {
+func (h *hatchRegions) label(ctx context.Context, r traceRaster, opt traceOptions, excluded []bool, layers inkLayers) ([]int8, error) {
+	// Negative labels hold the unvisited rule, so a smooth gradient can
+	// cross a rule boundary without needing a second per-pixel buffer.
+	var last tracePixel
+	rule := -1
+	dx, dy := 1/float64(r.w-2), 1/float64(r.h-2)
 	for y := 1; y < r.h-1; y++ {
 		if y&31 == 0 && ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		for i := y*r.w + 1; i < (y+1)*r.w-1; i++ {
-			if r.lum[i] < opt.WhiteThreshold && (i >= len(excluded) || !excluded[i]) {
-				h.labels[i] = -1 // unvisited
+		v := (float64(y) - .5) * dy
+		for x := 1; x < r.w-1; x++ {
+			i := y*r.w + x
+			if r.lum[i] >= opt.WhiteThreshold || i < len(excluded) && excluded[i] {
+				continue
 			}
+			if opt.HSL == nil {
+				h.labels[i] = -1
+				continue
+			}
+			var rgb tracePixel
+			if layers == nil {
+				rgb = r.pix[i] // Direct raster scans have no preprocessing stage.
+			} else {
+				var sourceX float64
+				rgb, _, sourceX, _ = layers.at((float64(x)-.5)*dx, v)
+				if sourceX < 0 {
+					continue
+				}
+			}
+			if rule < 0 || rgb != last {
+				last, rule = rgb, opt.HSL.match(rgb)
+			}
+			h.labels[i] = -int32(rule)
 		}
 	}
 	var directions []int8
@@ -123,10 +157,13 @@ func (h *hatchRegions) label(ctx context.Context, r traceRaster, opt traceOption
 		if seed&8191 == 0 && ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if label != -1 {
+		if label >= 0 {
 			continue
 		}
 		id := int32(len(h.angles))
+		if h.rules != nil {
+			h.rules = append(h.rules, -int(label))
+		}
 		h.labels[seed] = id
 		frontier = append(frontier, seed)
 		var stats regionStats
@@ -156,8 +193,7 @@ func (h *hatchRegions) label(ctx context.Context, r traceRaster, opt traceOption
 				// Compare local luma and opponent colors, not the seed color:
 				// continuous shading stays connected across a smooth ramp.
 				for _, j := range [4]int{i - 1, i + 1, i - r.w, i + r.w} {
-					if h.labels[j] == -1 && (classes == nil || (classes[i] == classFill) == (classes[j] == classFill)) &&
-						math.Abs(r.lum[i]-r.lum[j]) <= 16 && !hatchColorsDiffer(r.pix[i], r.pix[j]) {
+					if h.labels[j] == label && math.Abs(r.lum[i]-r.lum[j]) <= 16 && !hatchColorsDiffer(r.pix[i], r.pix[j]) {
 						h.labels[j] = id
 						next = append(next, j)
 					}

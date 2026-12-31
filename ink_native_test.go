@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"image"
-	"strings"
 	"testing"
 	"time"
 
@@ -45,6 +44,19 @@ func TestNativeViewPenAndColors(t *testing.T) {
 				tt.Advance(200 * time.Millisecond)
 				click(label)
 			}
+			fill := func(label, value string) {
+				t.Helper()
+				panelClick(label)
+				tt.Key(ui.Ctrl, ui.KeyA)
+				tt.Type(value)
+				tt.Frame()
+			}
+			rejected := func(message string) {
+				t.Helper()
+				if b, ok := tt.AccessByRole(ui.RoleButton, "保存范围"); !ok || !b.Disabled || !tt.HasText(message) {
+					t.Fatalf("expected disabled save and %q, got %v", message, tt.Texts())
+				}
+			}
 			settle := func() {
 				t.Helper()
 				waitPreviewFrame(t, tt, func() bool { return !a.previewBusy.Peek() })
@@ -52,38 +64,105 @@ func TestNativeViewPenAndColors(t *testing.T) {
 					t.Fatal(msg)
 				}
 			}
-			if a.penKind.Peek() != gel || tt.HasText("笔压档数") {
-				t.Fatal("expected single-pressure gel controls")
+			click("画笔管理")
+			if !tt.HasText("手动输入笔压") || tt.HasText("笔型") || tt.HasText("画纸调平与接触高度") {
+				t.Fatal("unexpected pen menu", tt.Texts())
 			}
-			panelClick("中性笔")
-			click("秀丽笔")
-			if a.penKind.Peek() != brush || !tt.HasText("笔压档数") {
-				t.Fatal("brush selection did not enable levels")
-			}
-			panelClick("多色配置")
+			panelClick("选用画笔 蓝 #0000FF")
+			panelClick("添加挡位")
+			fill("第 2 挡下压量", "0.100")
+			click("保存画笔")
+			click("图像处理")
+			click("轮廓与排线分笔")
 			tt.Advance(250 * time.Millisecond)
 			panelClick("多色绘制")
 			if !a.multiColor.Peek() {
 				t.Fatal("color switch did not activate")
 			}
 			a.penWidth.Set(1.1)
+			a.finishImport(0, "轮廓.svg", newSVGPreviewImage(svgArtwork{
+				Width: 10, Height: 10, Paths: [][]point{{{1, 2.5}, {9, 2.5}}, {{1, 7.5}, {9, 7.5}}},
+			}), nil)
+			a.imageX.Set(20)
+			a.imageY.Set(24)
+			a.imageScale.Set(60)
+			settle()
+			panelClick("选用画笔 蓝 #0000FF")
+			panelClick("轮廓第 2 挡")
+			panelClick("指定全部轮廓")
+			settle()
+			if m := a.inks.Peek(); m.contourHex != "#0000FF" || m.contourLevel != 2 {
+				t.Fatal("wrong common contour pen or pressure", m.contourHex, m.contourLevel)
+			}
+			panelClick("清除统一笔")
+			settle()
+			panelClick("分笔画布操作")
+			click("指定单轮廓")
+			inkClick(a, tt, .5, .25)
+			settle()
+			if m := a.inks.Peek(); len(m.contours) != 1 || m.contours[0].hex != "#0000FF" || m.contours[0].level != 2 {
+				t.Fatal("single contour not assigned", a.inkInfo.Peek())
+			}
+			panelClick("清除当前笔分配")
+			settle()
+			if a.inks.Peek().referenced("#0000FF") {
+				t.Fatal("blue contour was not cleared")
+			}
 			a.finishImport(0, "色块.png", colorArtwork(), nil)
 			a.imageX.Set(38)
 			a.imageY.Set(98)
 			a.imageScale.Set(180)
 			settle()
-			panelClick("选用画笔 蓝 #0000FF")
-			panelClick("色块配色操作")
-			click("指定同原色")
-			inkClick(a, tt, 1.0/6, .5)
+			panelClick("添加排线范围")
+			panelClick("排线第 1 挡")
+			rejected("至少选择一个")
+			panelClick("排线第 1 挡")
+			panelClick("排线第 2 挡")
+			fill("色相起点", "360")
+			rejected("0–359°")
+			fill("色相起点", "350")
+			fill("色相终点", "10")
+			fill("饱和度起点", "20")
+			fill("亮度终点", "95")
+			panelClick("保存范围")
 			settle()
-			panelClick("选用画笔 红 #FF0000")
-			panelClick("色块配色操作")
-			click("指定单块")
-			inkClick(a, tt, .5, .5)
+			want := hatchRule{bounds: hslRange{350, 10, 20, 100, 0, 95}, hex: "#0000FF", levels: 3}
+			if rules := a.inks.Peek().rules; len(rules) != 1 || rules[0] != want {
+				t.Fatal("wrong crossing range or levels", rules)
+			}
+			panelClick("添加排线范围")
+			rejected("与第 1 个 HSL 范围重叠")
+			fill("色相起点", "10")
+			fill("色相终点", "350")
+			panelClick("保存范围")
 			settle()
-			if !strings.Contains(a.inkInfo.Peek(), "红 #FF0000 · 单块") {
-				t.Fatal(a.inkInfo.Peek())
+			if rules := a.inks.Peek().rules; len(rules) != 2 || rules[1].hex != want.hex {
+				t.Fatal("adjacent ranges cannot share a pen", rules)
+			}
+			panelClick("编辑第 2 个范围")
+			panelClick("选择排线画笔")
+			click("红 #FF0000")
+			fill("色相起点", "9")
+			rejected("与第 1 个 HSL 范围重叠")
+			if a.inks.Peek().rules[1].hex != want.hex {
+				t.Fatal("invalid edit changed the applied pen")
+			}
+			fill("色相起点", "90")
+			fill("色相终点", "160")
+			panelClick("保存范围")
+			settle()
+			if rules := a.inks.Peek().rules; len(rules) != 2 || rules[0] != want || rules[1] != (hatchRule{bounds: hslRange{90, 160, 0, 100, 0, 100}, hex: "#FF0000", levels: 1}) {
+				t.Fatal("editing one range changed the wrong assignment", rules)
+			}
+			panelClick("添加排线范围")
+			fill("色相起点", "180")
+			fill("色相终点", "240")
+			panelClick("保存范围")
+			settle()
+			panelClick("删除第 3 个范围")
+			settle()
+			if len(a.inks.Peek().rules) != 2 {
+				t.Fatal("range not deleted")
 			}
 			click("最终效果预览")
 			settle()
@@ -93,8 +172,8 @@ func TestNativeViewPenAndColors(t *testing.T) {
 			img := tt.Image()
 			scale := float32(img.Bounds().Dx()) / size[0]
 			box := a.activeLayer().box(a.previewBed(a.canvas.Bounds(), 256), point{})
-			for i := range 2 {
-				area := image.Rect(int((box.X+box.W*(float32(i)+.2)/3)*scale), int((box.Y+box.H*.2)*scale), int((box.X+box.W*(float32(i)+.8)/3)*scale), int((box.Y+box.H*.8)*scale))
+			for i, block := range []float32{0, 2} {
+				area := image.Rect(int((box.X+box.W*(block+.2)/3)*scale), int((box.Y+box.H*.2)*scale), int((box.X+box.W*(block+.8)/3)*scale), int((box.Y+box.H*.8)*scale))
 				pixels := 0
 				for y := area.Min.Y; y < area.Max.Y; y++ {
 					for x := area.Min.X; x < area.Max.X; x++ {
@@ -110,7 +189,8 @@ func TestNativeViewPenAndColors(t *testing.T) {
 				}
 			}
 			m := a.inks.Peek()
-			inkClick(a, tt, 1.0/6, .5)
+			line := a.layers[0].box(a.previewBed(a.canvas.Bounds(), 256), point{})
+			tt.ClickAt(ui.Point{X: line.X + line.W/2, Y: line.Y + line.H/4})
 			if a.inks.Peek() != m {
 				t.Fatal("final preview allowed assignments")
 			}
@@ -131,11 +211,12 @@ func TestNativeViewPenAndColors(t *testing.T) {
 			if err != nil || len(jobs) != 3 {
 				t.Fatal("batches", len(jobs), err)
 			}
-			a.colorRun = &colorRun{jobs: jobs, direct: true, kind: brush, name: "色块"}
+			plan := &probeReceipt{pens: a.previewPens.Peek(), origin: point{72, 70}, gap: 4, liftOffset: 4}
+			a.colorRun = &colorRun{jobs: jobs, direct: true, plan: plan, preview: a.preview.Peek(), name: "色块"}
 			a.waitForPen()
 			tt.Frame()
-			const confirm = "已停稳、已换好指定画笔且高度正确"
-			const next = "换笔完成，继续绘制"
+			const confirm = "已停稳、已换指定画笔，画纸未移动"
+			const next = "选用当前笔，标定第 2 框"
 			const cancel = "取消剩余颜色"
 			for _, label := range []string{"请先目视确认打印头已在 X128、Y128、Z90 停稳，再换笔", confirm, next, cancel, "下一色：红 #FF0000"} {
 				r, ok := tt.Find(label)
@@ -154,6 +235,15 @@ func TestNativeViewPenAndColors(t *testing.T) {
 				t.Fatal("change still disabled")
 			}
 			click(next)
+			tt.Frame()
+			if !a.showDevice.Peek() || !a.changingPen.Peek() || a.probePoint() != (point{81, 70}) || d.packets.Len() != 0 {
+				t.Fatal("wrong second square or motion before positioning")
+			}
+			if b, ok := tt.AccessByRole(ui.RoleButton, "绘制当前笔"); !ok || !b.Disabled {
+				t.Fatal("unmeasured replacement was enabled")
+			}
+			d.acceptSquare(t)
+			click("绘制当前笔")
 			d.drain(t)
 			if !a.waitingForPen.Peek() || a.penChangeConfirmed.Peek() || !tt.HasText("下一色：蓝 #0000FF") || d.packets.Len() == 0 {
 				t.Fatal("incorrect next pen", a.status.Peek(), a.errorText.Peek())
@@ -161,6 +251,11 @@ func TestNativeViewPenAndColors(t *testing.T) {
 			click(cancel)
 			if a.colorRun != nil || a.waitingForPen.Peek() || d.stops != 0 || tt.HasText(next) {
 				t.Fatal("cancel did not release idle queue")
+			}
+			panelClick("清空分配")
+			settle()
+			if len(a.inks.Peek().rules) != 0 || len(a.previewPens.Peek()) != 1 {
+				t.Fatal("unmatched colors still produce hatch passes", a.drawingOrder())
 			}
 		})
 	}

@@ -56,7 +56,7 @@ func TestPressureHatchesSplitContinuousToneWithoutInsetGaps(t *testing.T) {
 func TestPressureFollowsClippingOrderingAndOutput(t *testing.T) {
 	cfg := defaultPlotConfig()
 	cfg.PenDownZ = 1
-	cfg.Pressure = pressureProfile{pressureTones{Count: 4, Gray: [4]int{0, 50, 100, 200}, Used: 13}, [3]float64{1.1, 1.25, 2}}
+	cfg.Pressure = pressureProfile{pressureTones: pressureTones{Count: 4, Gray: [4]int{0, 50, 100, 200}, Used: 13}, ExtraZ: [3]float64{1.1, 1.25, 2}}
 	paths := [][]point{
 		{{80, 30}, {40, 30}},     // contour
 		{{1, 35}, {5.2, 35}},     // clipped too short
@@ -98,7 +98,7 @@ func TestPressurePathHeightSafetyAndDuration(t *testing.T) {
 	if got := uniform - estimateSeconds(job); got != 6 {
 		t.Fatalf("expected 6 s less Z travel, got %d", got)
 	}
-	for _, heights := range [][]float64{{1}, {1, -1}, {1, math.NaN()}, {1, 3.51}, {1, 91}} {
+	for _, heights := range [][]float64{{1}, {1, -1}, {1, math.NaN()}, {1, 3.901}, {1, 91}} {
 		job.PathZ = heights
 		if heights[len(heights)-1] == 91 {
 			job.Config.PenUpZ = 95
@@ -141,6 +141,9 @@ func TestPressureSettingsAndConfirmation(t *testing.T) {
 		func(p *pressureProfile) { p.Gray[2] = 255 },
 		func(p *pressureProfile) { p.ExtraZ[1] = .1 },
 		func(p *pressureProfile) { p.ExtraZ[1] = .15 },
+		func(p *pressureProfile) { p.Widths[0] = -.01 },
+		func(p *pressureProfile) { p.Widths[2] = math.NaN() },
+		func(p *pressureProfile) { p.Widths[3] = maxPressureWidth + .01 },
 	} {
 		invalid := got
 		edit(&invalid.Pressure)
@@ -148,8 +151,8 @@ func TestPressureSettingsAndConfirmation(t *testing.T) {
 			t.Fatalf("accepted invalid pressure %+v", invalid.Pressure)
 		}
 	}
-	a.penUpZ.Set(.74)
-	if a.pressureProblem() == "" {
-		t.Fatal("lightest pressure did not enforce 0.5 mm pen-up clearance")
+	a.liftOffset.Set(.099)
+	if a.pressureProblem() == "" || a.settingsSnapshot().validate() == nil {
+		t.Fatal("accepted a lift offset below 0.1 mm")
 	}
 }

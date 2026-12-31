@@ -22,6 +22,7 @@ type scanState struct {
 	scanX, scanY    *ui.Signal[float64]
 	scanDragging    bool
 	scanGrab        point
+	probeDrag       *probeDrag
 }
 
 const (
@@ -29,34 +30,70 @@ const (
 	readLadder
 	verifyPressure
 	adjustContact
+	pressureLab
 )
 
-const adjustContactTitle = "换纸调高 · 点击画布选试画起点"
+const adjustContactTitle = "换纸调高 · 点击选起点，拖动方框调整位置"
 
 func (a *appState) adjustingContact() bool {
 	return a.scanning != nil && a.scanning.Get() && a.calibrationMode.Get() == adjustContact
 }
 
+func (a *appState) testingSquare() bool {
+	return a.adjustingContact() || a.inPressureLab()
+}
+
 func (a *appState) initScan(hasLevel bool) {
 	a.editorTab = ui.NewSignal(0)
-	a.scanning = ui.NewMemo(func() bool { return a.editorTab.Get() != 0 })
+	a.scanning = ui.NewMemo(func() bool { return a.editorTab.Get() == 1 })
 	mode := drawLadder
 	if hasLevel {
 		mode = readLadder
 	}
 	a.calibrationMode = ui.NewSignal(mode)
 	a.scanX, a.scanY = ui.NewSignal(.5), ui.NewSignal(.5)
-	ui.Watch(func() [2]int { return [2]int{a.editorTab.Get(), a.calibrationMode.Get()} }, func(now, prev [2]int) {
+	ui.Watch(func() [2]int {
+		if a.scanning.Get() {
+			return [2]int{1, a.calibrationMode.Get()}
+		}
+		return [2]int{}
+	}, func(now, prev [2]int) {
 		if now[0] != 0 && prev[0] == 0 && a.lastLevel.Peek().W == 0 {
 			a.calibrationZ.Set(a.penDownZ.Peek())
 		}
+		if now[0] != 0 && prev[0] == 0 {
+			a.previousZoom, a.previousPanX, a.previousPanY = a.previewZoom.Peek(), a.previewPanX, a.previewPanY
+			a.resetPreviewZoom()
+		} else if now[0] == 0 && prev[0] != 0 {
+			a.previewPanX, a.previewPanY = a.previousPanX, a.previousPanY
+			a.previewZoom.Set(a.previousZoom)
+		} else if now[1] != prev[1] && now[0] != 0 {
+			a.resetPreviewZoom()
+		}
 		a.scanDragging = false
+		a.probeDrag = nil
+		// A scrap sheet is not proof that the artwork sheet is fixed, even
+		// if the operator reset the measurement before leaving.
+		if prev[0] != 0 && prev[1] == pressureLab && a.surfaceReady.Peek() {
+			a.surfaceReady.Set(false)
+			a.status.Set("请换回正式画纸，固定后确认纸笔就位。无需重新归零")
+		}
 		if a.contactZ != nil {
 			a.invalidateContact()
+			a.labContact.Set(-1)
 			a.contactDraft.Set(a.centerContactZ.Peek())
 		}
 		a.levelDrag.box = levelMap{}
-		a.penHeightsConfirmed.Set(false)
+		if a.adjustingContact() {
+			v := a.preview.Peek()
+			if prev[0] != 0 {
+				v = a.editGeometry
+			}
+			a.initProbeRow(v)
+		}
+		if now[0] != 0 && now[1] != adjustContact || prev[0] != 0 && prev[1] != adjustContact {
+			a.penHeightsConfirmed.Set(false)
+		}
 		a.finalPreview.Set(false)
 	})
 }
@@ -77,10 +114,32 @@ func scanFrame(bounds rect, n int, x, y float64) rect {
 }
 
 func scanControls(a *appState) {
-	tabs := ui.Tabs(a.editorTab, "图像处理", "笔压校准")
-	tabs.Choice(0).Disabled(func() bool { return a.busy.Get() || a.waitingForPen.Get() })
+	// The pen library keeps the artwork visible. Only an explicit scan replaces it.
+	active := func() int {
+		if a.inPressureLab() {
+			return 2
+		}
+		return a.editorTab.Get()
+	}
+	menu := ui.NewSignal(active())
+	ui.Watch(active, func(tab, _ int) { menu.Set(tab) })
+	ui.Watch(menu.Get, func(tab, _ int) {
+		if tab == active() {
+			return
+		}
+		if tab == 1 && a.calibrationMode.Peek() == pressureLab {
+			mode := drawLadder
+			if a.lastLevel.Peek().W != 0 {
+				mode = readLadder
+			}
+			a.calibrationMode.Set(mode)
+		}
+		a.editorTab.Set(tab)
+	})
+	tabs := ui.Tabs(menu, "图像处理", "画纸管理", "画笔管理")
+	tabs.Choice(0).Disabled(func() bool { return a.busy.Get() || a.waitingForPen.Get() || a.inPressureLab() && a.sdActive.Get() })
 	tabs.Choice(1).Disabled(a.calibrationLocked)
-	ui.Show(a.scanning, func() { levelControls(a) })
+	tabs.Choice(2).Disabled(a.calibrationLocked)
 }
 
 func (a *appState) scanSnapshot() levelMap {
@@ -95,6 +154,8 @@ func (a *appState) scanPreview(cfg plotConfig) (plotPreview, error) {
 	switch a.calibrationMode.Get() {
 	case readLadder, adjustContact:
 		return plotPreview{Config: cfg}, nil
+	case pressureLab:
+		return a.labPreview(cfg)
 	case verifyPressure:
 		if msg := a.calibrationBlocker(); msg != "" {
 			return plotPreview{}, errors.New(msg)
@@ -139,11 +200,12 @@ func pressureScan(cfg plotConfig, x, y float64) (plotPreview, error) {
 	}
 	frame := scanFrame(bounds, n, x, y)
 	v := plotPreview{Config: cfg}
-	add := func(line []point, z float64, hatch bool) {
+	add := func(line []point, z float64, region int) {
 		v.Paths = append(v.Paths, line)
 		v.PathZ = append(v.PathZ, z)
+		v.RegionIDs = append(v.RegionIDs, region)
 		v.SegmentsBefore += len(line) - 1
-		if hatch {
+		if region != 0 {
 			v.HatchPaths = append(v.HatchPaths, line)
 		} else {
 			v.ContourPaths = append(v.ContourPaths, line)
@@ -161,7 +223,7 @@ func pressureScan(cfg plotConfig, x, y float64) (plotPreview, error) {
 			circle[j] = point{cx + scanRadius*cos, cy + scanRadius*sin}
 		}
 		circle[64] = circle[0]
-		add(circle, z, false)
+		add(circle, z, 0)
 		for row := rows; row >= -rows; row-- {
 			dy := float64(row) * spacing
 			dx := math.Sqrt(scanRadius*scanRadius - dy*dy)
@@ -170,11 +232,11 @@ func pressureScan(cfg plotConfig, x, y float64) (plotPreview, error) {
 			}
 			// Rotate each chord and its row offset together to keep spacing uniform.
 			u, v := (dx+dy)/math.Sqrt2, (dx-dy)/math.Sqrt2
-			add([]point{{cx - u, cy - v}, {cx + v, cy + u}}, z, true)
+			add([]point{{cx - u, cy - v}, {cx + v, cy + u}}, z, i+1)
 		}
 		// The strongest pressure in the sweep keeps numbers legible even
 		// when the corresponding test circle does not reach the paper.
-		label := strconv.Itoa(i + 1)
+		label := strconv.Itoa(n - i)
 		left := cx - float64(3*len(label)-1)/2
 		for j, digit := range label {
 			glyph := scanDigits[digit-'0']
@@ -182,7 +244,7 @@ func pressureScan(cfg plotConfig, x, y float64) (plotPreview, error) {
 			for k, p := range glyph {
 				line[k] = point{left + float64(3*j) + p.x, frame.minY + p.y}
 			}
-			add(line, cfg.PenDownZ, false)
+			add(line, cfg.PenDownZ, 0)
 		}
 	}
 	v.SegmentsAfter = v.SegmentsBefore
@@ -211,7 +273,10 @@ func probeRectangle(p point, bounds rect) ([5]point, error) {
 }
 
 func (a *appState) probePoint() point {
-	return point{a.probeX.Get(), a.probeY.Get()}
+	if a.rowCount() > 1 {
+		return rowPoint(a.rowOrigin(), a.probeGap.Get(), max(0, a.probeSlot.Get()))
+	}
+	return a.rowOrigin()
 }
 
 func (a *appState) probeBox() ([5]point, error) {
@@ -220,18 +285,8 @@ func (a *appState) probeBox() ([5]point, error) {
 }
 
 func (a *appState) drawScanFrame(p *ui.Painter, bed previewBedLayout) {
-	if a.calibrationMode.Peek() == adjustContact {
-		box, err := a.probeBox()
-		if err != nil {
-			return
-		}
-		var path [5][2]float32
-		for i, q := range box {
-			path[i] = previewPoint(q, bed.x, bed.y, bed.scale, bed.size)
-		}
-		ink := s.Hex("#c56213")
-		p.StrokePolyline(path[:], 2, ink)
-		p.Fill(ui.Rect{X: path[0][0] - 4, Y: path[0][1] - 4, W: 8, H: 8}, ink, 4)
+	if a.testingSquare() {
+		a.drawProbeRow(p, bed)
 		return
 	}
 	if a.calibrationMode.Peek() != verifyPressure {
@@ -255,22 +310,20 @@ func (a *appState) handleScanPointer(ev ui.PointerEvent) {
 	bed := a.previewBed(a.canvas.Bounds(), cfg.BedSize)
 	if bed.scale <= 0 || a.calibrationLocked() {
 		a.scanDragging = false
+		a.probeDrag = nil
 		return
 	}
 	bounds, _ := plotBounds(cfg)
 	pos := point{float64((ev.Window.X - bed.x) / bed.scale), float64(bed.size - (ev.Window.Y-bed.y)/bed.scale)}
-	if mode == adjustContact {
-		if ev.Kind != ui.PointerPress || ev.Button != 0 {
+	if mode == adjustContact || mode == pressureLab {
+		if mode == pressureLab && a.labContact.Peek() >= 0 {
+			a.probeDrag = nil
+			if ev.Kind == ui.PointerPress && ev.Button == 0 {
+				a.pickSample(pos)
+			}
 			return
 		}
-		pos.x, pos.y = math.Round(pos.x*1000)/1000, math.Round(pos.y*1000)/1000
-		if _, err := probeRectangle(pos, bounds); err != nil {
-			a.status.Set(err.Error())
-			return
-		}
-		a.probeX.Set(pos.x)
-		a.probeY.Set(pos.y)
-		a.status.Set("已选试画起点，设备未移动")
+		a.handleProbePointer(ev, pos, bounds, float64(bed.scale))
 		return
 	}
 	frame := scanFrame(bounds, a.pressureLevels(), a.scanX.Peek(), a.scanY.Peek())

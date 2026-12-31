@@ -2,14 +2,13 @@ package main
 
 import (
 	"context"
-
 	"crypto/tls"
-
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -32,7 +31,8 @@ type printerSnapshot struct {
 	State                  string
 	StateAt                time.Time
 	LastError              string
-	cancelled, hmsAlarm    bool
+	cancelled              bool
+	hms                    hmsStatus
 	manualStop, confirmed  bool
 	failReason, printError string
 }
@@ -42,8 +42,116 @@ func (s printerSnapshot) idle() bool {
 		s.State == "FAILED" && (s.cancelled || s.manualStop && s.confirmed)
 }
 
+// Bambu HMS encodes severity in the upper 16 bits. Notifications (3)
+// and information (4) are not motion faults. Unknown levels fail closed.
+type hmsStatus struct {
+	alarm, notice string
+	sdFault       bool
+}
+
+func parseHMS(raw json.RawMessage) hmsStatus {
+	var items []struct{ Attr, Code uint32 }
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return hmsStatus{alarm: "无法识别 HMS 报文"}
+	}
+	var status hmsStatus
+	for _, item := range items {
+		code := fmt.Sprintf("HMS %04X-%04X-%04X-%04X", item.Attr>>16, item.Attr&0xffff, item.Code>>16, item.Code&0xffff)
+		switch item.Code >> 16 {
+		case 3, 4:
+			if item.Attr == 0x05000100 && item.Code == 0x00030005 {
+				status.sdFault = true
+			} else if status.notice == "" {
+				status.notice = code
+			}
+		default:
+			if status.alarm == "" {
+				status.alarm = code
+			}
+		}
+	}
+	return status
+}
+
+func printErrorCode(raw json.RawMessage) string {
+	value := strings.TrimSpace(strings.Trim(string(raw), `"`))
+	if value == "" || value == "null" {
+		return ""
+	}
+	base := 10
+	if strings.HasPrefix(value, "0x") || strings.HasPrefix(value, "0X") {
+		base, value = 16, value[2:]
+	}
+	n, err := strconv.ParseUint(value, base, 32)
+	if err != nil {
+		return "格式未知"
+	}
+	if n == 0 {
+		return "0"
+	}
+	return fmt.Sprintf("%04X-%04X", n>>16, n&0xffff)
+}
+
+func (s printerSnapshot) storageError() bool {
+	switch s.printError {
+	case "0500-C010", "0500-4016", "0500-402F":
+		return true
+	}
+	return false
+}
+
+func (s printerSnapshot) sdProblem() string {
+	if s.storageError() {
+		return "SD 卡读写异常（" + s.printError + "），请检查卡后刷新状态"
+	}
+	if s.hms.sdFault {
+		return "SD 卡异常（HMS 0500-0100-0003-0005），请检查卡后刷新状态"
+	}
+	return ""
+}
+
+// A rejected submission is not proof that the other job is still running.
+const jobConflict = "0500-4004"
+
+func (s printerSnapshot) previousJobNotice() string {
+	if s.printError == jobConflict && (s.State == "IDLE" || s.State == "FINISH") {
+		return "曾因设备忙拒绝新任务"
+	}
+	if s.State == "IDLE" {
+		switch s.printError {
+		case "0300-400C", "0500-400E":
+			return "上次打印已取消"
+		case "0500-4002", "0500-400A", "0500-4014":
+			return "上次打印文件被拒绝"
+		}
+	}
+	return ""
+}
+
 func (s printerSnapshot) alarm() bool {
-	return s.hmsAlarm || s.printError != "" && s.printError != "0"
+	if s.hms.alarm != "" {
+		return true
+	}
+	// Storage errors only permit motion at IDLE.
+	return s.printError != "" && s.printError != "0" && s.previousJobNotice() == "" &&
+		!(s.State == "IDLE" && s.storageError())
+}
+
+func (s printerSnapshot) alarmText() string {
+	if !s.alarm() || s.idle() {
+		return ""
+	}
+	reason := s.hms.alarm
+	if reason == "" && s.printError == jobConflict {
+		return "打印机状态为 " + s.State + "，设备忙时不能接收新任务（" + jobConflict + "），请等待任务结束后刷新状态"
+	}
+	if s.printError != "" && s.printError != "0" {
+		if reason != "" {
+			reason += "；"
+		}
+		reason += "print_error=" + s.printError
+	}
+	return "设备告警：" + reason + "，请检查后刷新状态"
 }
 
 func (s printerSnapshot) fresh() bool {
@@ -149,10 +257,7 @@ func (p *printerClient) Disconnect() {
 	p.client = nil
 	p.publish = nil
 	p.connected = nil
-	p.snapshot.Connected = false
-	p.snapshot.State = ""
-	p.snapshot.manualStop, p.snapshot.confirmed, p.snapshot.cancelled = false, false, false
-	p.snapshot.StateAt = time.Time{}
+	p.snapshot = printerSnapshot{reportNumber: p.snapshot.reportNumber}
 	p.serial = ""
 	p.motion = false
 	p.activeTask = false
@@ -294,19 +399,22 @@ func (p *printerClient) waitIdleSince(ctx context.Context, previous *uint64) err
 			if snapshot.idle() {
 				return nil
 			}
+			if msg := snapshot.alarmText(); msg != "" {
+				return errors.New(msg)
+			}
 			if snapshot.State == "FAILED" {
 				if snapshot.manualStop {
 					return errors.New("上次任务显示 FAILED。若为手动中断，请在绘图仪面板确认打印头已停稳且机身无告警")
 				}
 				return fmt.Errorf("打印机状态 FAILED，无法确认安全停止（fail_reason=%s，print_error=%s），请在机身检查并清除告警", snapshot.failReason, snapshot.printError)
 			}
-			return fmt.Errorf("打印机未空闲（%s）", snapshot.State)
+			return fmt.Errorf("打印机任务状态为 %s，请等待任务结束", snapshot.State)
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-timer.C:
-			return errors.New("printer state is not freshly idle")
+			return errors.New("8 秒内未收到新的打印机状态，请检查连接后刷新状态")
 		case <-ticker.C:
 		}
 	}
@@ -318,8 +426,14 @@ func (p *printerClient) StartMotion(ctx context.Context) error {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.busy || p.motion || p.activeTask || !p.snapshot.fresh() || !p.snapshot.idle() {
-		return errors.New("printer state is not freshly idle")
+	if !p.snapshot.fresh() {
+		return errors.New("打印机状态已过期或已断开，请刷新状态")
+	}
+	if msg := p.snapshot.alarmText(); msg != "" {
+		return errors.New(msg)
+	}
+	if p.busy || p.motion || p.activeTask || !p.snapshot.idle() {
+		return fmt.Errorf("设备操作尚未结束（%s）", p.snapshot.State)
 	}
 	p.motion = true
 	return nil
@@ -351,6 +465,11 @@ func (p *printerClient) send(ctx context.Context, fields map[string]any) (err er
 	// send a late stop to an idle printer, or inject G-code into an SD job.
 	allowed := p.snapshot.fresh() && p.snapshot.idle() && !p.motion && !p.activeTask
 	switch command {
+	case "project_file":
+		if msg := p.snapshot.sdProblem(); msg != "" {
+			p.mu.Unlock()
+			return errors.New(msg)
+		}
 	case "pause", "resume":
 		allowed = p.activeTask
 	case "stop":
@@ -424,6 +543,8 @@ func (p *printerClient) send(ctx context.Context, fields map[string]any) (err er
 func (p *printerClient) handleReport(data []byte) {
 	var report struct {
 		Print struct {
+			Command    string          `json:"command"`
+			Msg        json.RawMessage `json:"msg"`
 			State      string          `json:"gcode_state"`
 			FailReason json.RawMessage `json:"fail_reason"`
 			PrintError json.RawMessage `json:"print_error"`
@@ -431,6 +552,8 @@ func (p *printerClient) handleReport(data []byte) {
 			SequenceID json.RawMessage `json:"sequence_id"`
 			Result     json.RawMessage `json:"result"`
 			Error      json.RawMessage `json:"error"`
+			Reason     json.RawMessage `json:"reason"`
+			Errno      json.RawMessage `json:"errno"`
 		} `json:"print"`
 	}
 	if json.Unmarshal(data, &report) != nil {
@@ -440,13 +563,24 @@ func (p *printerClient) handleReport(data []byte) {
 	changed := false
 	// Status deltas can report an alarm without repeating gcode_state.
 	// Do not refresh the state timestamp or report number for those deltas.
-	if report.Print.HMS != nil {
-		alarm := strings.Join(strings.Fields(string(report.Print.HMS)), "") != "[]"
-		changed = alarm != p.snapshot.hmsAlarm
-		p.snapshot.hmsAlarm = alarm
+	// push_status msg=0 replaces the previous snapshot. Deltas omit
+	// unchanged fields, so an absent field there cannot clear an alarm.
+	full := report.Print.Command == "push_status" && report.Print.State != "" && strings.Trim(string(report.Print.Msg), `"`) == "0"
+	if full || report.Print.HMS != nil && string(report.Print.HMS) != "null" {
+		var hms hmsStatus
+		if report.Print.HMS != nil {
+			hms = parseHMS(report.Print.HMS)
+		}
+		changed = hms != p.snapshot.hms
+		p.snapshot.hms = hms
 	}
-	if report.Print.PrintError != nil {
-		code := strings.Trim(string(report.Print.PrintError), `"`)
+	code := printErrorCode(report.Print.PrintError)
+	if full || code != "" {
+		// A new conflict without gcode_state invalidates the cached idle
+		// report. A subsequent motion must obtain a new status first.
+		if code == jobConflict && code != p.snapshot.printError && report.Print.State == "" {
+			p.snapshot.StateAt = time.Time{}
+		}
 		changed = changed || code != p.snapshot.printError
 		p.snapshot.printError = code
 	}
@@ -455,9 +589,10 @@ func (p *printerClient) handleReport(data []byte) {
 		p.snapshot.failReason = strings.Trim(string(report.Print.FailReason), `"`)
 		// 0x0300400C means task cancelled. Require an explicit clear
 		// alarm list in the same report; never treat generic FAILED as idle.
-		clear := p.snapshot.State == "FAILED" && report.Print.HMS != nil && !p.snapshot.hmsAlarm && report.Print.PrintError != nil
+		clear := p.snapshot.State == "FAILED" && report.Print.HMS != nil && string(report.Print.HMS) != "null" &&
+			p.snapshot.hms == (hmsStatus{}) && code != ""
 		p.snapshot.cancelled = clear && p.snapshot.failReason == "50348044" &&
-			(p.snapshot.printError == "0" || p.snapshot.printError == "50348044")
+			(p.snapshot.printError == "0" || p.snapshot.printError == "0300-400C")
 		p.snapshot.manualStop = clear && p.snapshot.failReason == "" && p.snapshot.printError == "0"
 		if !p.snapshot.manualStop {
 			p.snapshot.confirmed = false
@@ -479,8 +614,14 @@ func (p *printerClient) handleReport(data []byte) {
 			sequence = strings.Trim(string(report.Print.SequenceID), `"`)
 		}
 		if sequence == fmt.Sprint(p.sequence) {
-			if presentFailure(report.Print.Error) || presentFailure(report.Print.Result) {
-				ack = &commandResult{err: errCommandRejected}
+			if presentFailure(report.Print.Error) || presentFailure(report.Print.Result) || presentFailure(report.Print.Errno) {
+				err := errCommandRejected
+				for _, detail := range []json.RawMessage{report.Print.Errno, report.Print.Error, report.Print.Reason} {
+					if presentFailure(detail) {
+						err = fmt.Errorf("%w：%.160s", err, strings.Trim(string(detail), `"`))
+					}
+				}
+				ack = &commandResult{err: err}
 			} else if result := string(report.Print.Result); result != "" && result != "null" && result != `""` {
 				ack = &commandResult{}
 			}
@@ -551,10 +692,7 @@ func (p *printerClient) setError(err error) {
 
 func (p *printerClient) disconnected(err error) {
 	p.mu.Lock()
-	p.snapshot.Connected = false
-	p.snapshot.State = ""
-	p.snapshot.manualStop, p.snapshot.confirmed, p.snapshot.cancelled = false, false, false
-	p.snapshot.StateAt = time.Time{}
+	p.snapshot = printerSnapshot{reportNumber: p.snapshot.reportNumber}
 	p.motion = false
 	p.activeTask = false
 	if err != nil {

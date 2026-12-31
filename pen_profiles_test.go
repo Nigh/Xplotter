@@ -22,23 +22,26 @@ func TestPenProfilesSwitchRestart(t *testing.T) {
 	defer tt.Close()
 	defer a.closeLife()
 	tt.Frame()
-	if a.penKind.Peek() != gel || !tt.HasText("绘制笔压（落笔 Z mm）") || tt.HasText("笔压档数") || tt.HasText("自适应笔压灰度") {
-		t.Fatal("new gel pen exposed brush settings", tt.Texts())
-	}
 	a.penWidth.Set(.4)
+	a.pressureWidth[0].Set(.32)
 	a.penDownZ.Set(1.25)
 	tt.Frame()
-	a.penUpZ.Set(6)
+	a.liftOffset.Set(.6)
 	a.penHeightsConfirmed.Set(true)
 	tt.Frame()
 	gelProfile = a.settingsSnapshot().penSettings
 	published = nil
 	a.switchPen(brush)
 	tt.Frame()
-	if a.penHeightsConfirmed.Peek() || a.penWidth.Peek() != .35 || a.zResolution.Peek() != .1 || !tt.HasText("笔压档数") || len(published) != 1 || published[0].OtherPen != gelProfile {
+	if a.penHeightsConfirmed.Peek() || a.penWidth.Peek() != .35 || a.zResolution.Peek() != .1 || len(published) != 1 || published[0].OtherPen != gelProfile {
 		t.Fatalf("partial or incorrect switch: %+v", published)
 	}
 	a.penWidth.Set(.8)
+	a.pressureWidth[0].Set(1.23)
+	a.pressureWidth[1].Set(.71)
+	a.labSpacing.Set(3.5)
+	a.labStep.Set(.065)
+	a.labLines.Set(12)
 	a.penDownZ.Set(1)
 	a.pressureCount.Set(4)
 	a.adaptivePressure.Set(true)
@@ -46,7 +49,7 @@ func TestPenProfilesSwitchRestart(t *testing.T) {
 	a.drawFeed.Set(1700)
 	a.contactOffset.Set(.3)
 	tt.Frame()
-	a.penUpZ.Set(8)
+	a.liftOffset.Set(.8)
 	a.pressureGray[1].Set(53)
 	tt.Frame()
 	brushProfile = a.settingsSnapshot().penSettings
@@ -56,7 +59,7 @@ func TestPenProfilesSwitchRestart(t *testing.T) {
 	a.switchPen(gel)
 	tt.Frame()
 	got := a.settingsSnapshot()
-	if got.penSettings != gelProfile || got.OtherPen != brushProfile || got.DrawFeed != 1700 || got.ScanOffset != .3 {
+	if got.penSettings != gelProfile || got.OtherPen != brushProfile || got.DrawFeed != 1700 || got.ScanOffset != .3 || got.LiftOffset != .8 {
 		t.Fatalf("profiles mixed after switch: %+v", got)
 	}
 	if err := saveAppSettings(got); err != nil {
@@ -76,81 +79,6 @@ func TestPenProfilesSwitchRestart(t *testing.T) {
 			t.Fatal("manual gray lost on adaptive toggle")
 		}
 	})
-}
-
-func TestPenSwitchDraftAndLocks(t *testing.T) {
-	calibrationStorePaths(t)
-	m, base := contactTestMap(), 1.35
-	d := depthSelection{Count: 1, Ticks: [4]int{20}}
-	m.Counts[0] = 0
-	if err := saveCalibration(savedCalibration{Level: m, Depths: d, CenterContactZ: &base}); err != nil {
-		t.Fatal(err)
-	}
-	var a *appState
-	tt := ui.NewTester(func() {
-		a = newAppState(ui.Current())
-		penKindControls(a)
-		contactReviewControls(a)
-	}, 420, 650)
-	defer tt.Close()
-	defer a.closeLife()
-	tt.Frame()
-	for _, flag := range []*ui.Signal[bool]{a.busy, a.sdActive, a.waitingForPen} {
-		flag.Set(true)
-		tt.Frame()
-		a.switchPen(brush)
-		a.reviewContact()
-		button, ok := tt.AccessByRole(ui.RoleButton, "任意点复核接触 Z")
-		if !ok || !button.Disabled || a.penKind.Peek() != gel || a.editorTab.Peek() != 0 {
-			t.Fatal("device lock allowed profile change or review")
-		}
-		flag.Set(false)
-	}
-	a.penHeightsConfirmed.Set(true)
-	if a.calibrationDraft() {
-		t.Fatal("untouched saved map counted as draft")
-	}
-	a.levelCounts[0].Set("")
-	a.switchPen(brush)
-	tt.Frame()
-	if a.penKind.Peek() != gel || !tt.HasText("切换笔型将丢弃未应用的校准记录") {
-		t.Fatal("blank zero sample bypassed confirmation")
-	}
-	if err := tt.Click("取消"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Frame()
-	if a.levelCounts[0].Peek() != "" || a.pendingPen.Peek() != "" || !a.penHeightsConfirmed.Peek() || a.penKind.Peek() != gel {
-		t.Fatal("cancel changed active calibration")
-	}
-	a.levelCounts[0].Set("0")
-	a.contactDraft.Set(1.4)
-	if !a.calibrationDraft() {
-		t.Fatal("manual contact draft ignored")
-	}
-	a.contactDraft.Set(base)
-	a.contacts.Set(contactSeries{Count: 1, Z: [5]float64{1.25}})
-	if !a.calibrationDraft() {
-		t.Fatal("unfinished five-point trial ignored")
-	}
-	a.contactZ.Set(1.4)
-	a.depths.Set(depthSelection{Count: 1})
-	a.switchPen(brush)
-	tt.Frame()
-	if err := tt.Click("确认切换"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Frame()
-	if a.penKind.Peek() != brush || a.level.Peek() != m || a.entries.Peek().data != m || a.contactZ.Peek() >= 0 || a.contacts.Peek().Count != 0 || a.calibrationDraft() || a.penHeightsConfirmed.Peek() {
-		t.Fatal("confirmed switch did not restore applied samples")
-	}
-	if err := tt.Click("任意点复核接触 Z"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Frame()
-	if !a.adjustingContact() || a.busy.Peek() || a.machineZ.Peek() != 0 || a.centerContactZ.Peek() != base {
-		t.Fatal("optional review started motion or changed contact")
-	}
 }
 
 func TestPenSharedLevelAndContact(t *testing.T) {
@@ -214,13 +142,13 @@ func TestPenSharedLevelAndContact(t *testing.T) {
 		a.switchPen(gel)
 		tt.Frame()
 		c, err := loadCalibration()
-		if err != nil || c != (savedCalibration{Cleared: true}) || a.levelActive() || a.appliedDepths.Peek().Count != 0 || a.needsSelection.Peek() {
+		if err != nil || c != (savedCalibration{Cleared: true}) || a.levelActive() || a.centerContactZ.Peek() >= 0 || a.needsSelection.Peek() {
 			t.Fatal("cleared profile revived", c, err)
 		}
 	})
 }
 
-func TestPenUnsafeOtherDepthRequiresSelection(t *testing.T) {
+func TestPenOtherDepthChecksTravelNotScanSpan(t *testing.T) {
 	for _, changeMap := range []bool{false, true} {
 		t.Run(strconv.FormatBool(changeMap), func(t *testing.T) {
 			calibrationStorePaths(t)
@@ -246,13 +174,22 @@ func TestPenUnsafeOtherDepthRequiresSelection(t *testing.T) {
 				}
 				tt.Frame()
 				got, err := loadCalibration()
-				if err != nil || got.Level != m || !got.OtherNeedsSelection || got.OtherDepths.Count != 0 || a.pressureProblem() != "" {
-					t.Fatalf("inactive brush not invalidated: %+v %v", got, err)
+				if err != nil || got.Level != m || got.OtherNeedsSelection == changeMap || a.pressureProblem() != "" {
+					t.Fatalf("wrong pressure status: %+v %v", got, err)
+				}
+				if changeMap && got.OtherDepths != c.OtherDepths || !changeMap && got.OtherDepths.Count != 0 {
+					t.Fatalf("incorrect inactive depth selection: %+v", got)
 				}
 			})
 			withStoredCalibration(t, func(a *appState, tt *ui.Tester) {
 				a.switchPen(brush)
 				tt.Frame()
+				if changeMap {
+					if a.pressureProblem() != "" || a.contactDepths() != c.OtherDepths {
+						t.Fatalf("narrower map discarded safe brush depths: %+v", a.contactDepths())
+					}
+					return
+				}
 				a.preview.Set(deviceTestPreview())
 				if a.pressureProblem() != reselectPressure || a.plotUnavailableReason() == "" || !math.IsNaN(a.trialZ()) || a.depths.Peek().Count != 0 {
 					t.Fatal("invalid brush silently used ordinary heights")

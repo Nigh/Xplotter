@@ -146,7 +146,7 @@ func TestNativeViewKeepsMotionDisabledWithoutPrinter(t *testing.T) {
 	if _, ok := tt.AccessByRole(ui.RoleButton, "导出 G-code"); ok {
 		t.Fatal("unexpected file export action")
 	}
-	if !tt.HasText("XPLOTTER") || !tt.HasText("绘制笔压（落笔 Z mm）") || !tt.HasText("抬笔 Z 高度 mm") || !tt.HasText("添加矩形") || tt.HasText("绘制边框（先画边框，再画内容）") {
+	if !tt.HasText("XPLOTTER") || !tt.HasText("画笔管理") || !tt.HasText("画纸管理") || !tt.HasText("抬笔偏移 mm") || !tt.HasText("添加矩形") || tt.HasText("绘制边框（先画边框，再画内容）") {
 		t.Fatalf("native view lost controls after resize and scale: %v", tt.Texts())
 	}
 	clip, ok := tt.AccessByRole(ui.RoleCheckBox, "允许裁切")
@@ -170,7 +170,7 @@ func TestNativeViewKeepsMotionDisabledWithoutPrinter(t *testing.T) {
 	if connect, ok := tt.AccessByRole(ui.RoleButton, "连接"); !ok || connect.Disabled {
 		t.Fatalf("direct connection must stay enabled: %+v", connect)
 	}
-	for _, name := range []string{"抬笔走边框对位", "直接绘制（实验）", "上传 SD 卡并绘制", "归零并移至中心", "确认已归零（不移动）", "Z− 靠近纸面", "将当前 Z 设为抬笔高度", "将当前 Z 设为落笔高度"} {
+	for _, name := range []string{"抬笔走边框对位", "直接绘制（实验）", "上传 SD 卡并绘制", "归零并移至中心", "确认已归零（不移动）", "Z− 靠近纸面", "将当前 Z 设为落笔高度"} {
 		button, ok := tt.AccessByRole(ui.RoleButton, name)
 		if !ok || !button.Disabled {
 			t.Errorf("%q button available without connection or calibration: %+v", name, button)
@@ -178,6 +178,35 @@ func TestNativeViewKeepsMotionDisabledWithoutPrinter(t *testing.T) {
 	}
 	if writes := tt.OwnedWrites(); len(writes) > 0 {
 		t.Errorf("reactive computations wrote signals: %v", writes)
+	}
+}
+
+func TestWorkspaceSectionNavigation(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("APPDATA", dir)
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	tt := ui.NewTester(view, 1120, 720)
+	defer tt.Close()
+	for _, step := range [][2]string{
+		{"绘制参数", "全局绘制参数"}, {"路径设置", "圆弧拟合误差 mm"}, {"路径优化", ""},
+		{"图层与定位", "适配纸张"}, {"路径设置", "圆弧拟合误差 mm"}, {"图层与定位", "适配纸张"},
+		{"归零校准", "归零并移至中心"}, {"绘制任务", "上传 SD 卡并绘制"}, {"设备连接", "连接"},
+	} {
+		if err := tt.Click(step[0]); err != nil {
+			t.Fatal(err)
+		}
+		tt.Advance(250 * time.Millisecond)
+		if step[1] == "" {
+			if tt.HasText("圆弧拟合误差 mm") {
+				t.Fatal("path section did not collapse")
+			}
+			continue
+		}
+		nav, _ := tt.AccessNamed(step[0])
+		target, ok := tt.AccessNamed(step[1])
+		if !ok || target.Bounds.Empty() || target.Bounds.Y < nav.Bounds.Y+nav.Bounds.H || target.Bounds.Y+target.Bounds.H > 670 {
+			t.Errorf("%s: %s outside sidebar: %+v", step[0], step[1], target.Bounds)
+		}
 	}
 }
 
@@ -317,20 +346,46 @@ func TestSketchControlsDoNotDependOnOptionalAnimeHatching(t *testing.T) {
 	}
 }
 
+func TestLiftOffsetControl(t *testing.T) {
+	a, tt := deviceTestState(t)
+	a.confirmHome()
+	a.surfaceReady.Set(true)
+	tt.Frame()
+	for _, label := range []string{"试抬笔", "试落笔"} {
+		if button, ok := tt.AccessByRole(ui.RoleButton, label); !ok || !button.Disabled {
+			t.Fatalf("%s can descend from home without a measured height", label)
+		}
+	}
+	a.applyContactBase(1.75)
+	tt.Frame()
+	field, ok := tt.AccessByRole(ui.RoleTextField, "抬笔偏移 mm")
+	if !ok || field.Min != .1 || field.Disabled || a.penUpZ.Get() != 2.25 {
+		t.Fatal("missing default lift or minimum", field, a.penUpZ.Get())
+	}
+	a.penHeightsConfirmed.Set(true)
+	tt.ClickAt(field.Bounds.Center())
+	tt.Key(ui.Ctrl, ui.KeyA)
+	tt.Type("0.1")
+	tt.Frame()
+	if a.penUpZ.Get() != 1.85 || a.penHeightsConfirmed.Get() || a.machineZ.Get() != plotHomeZ {
+		t.Fatal("offset edit must update travel, clear confirmation and not move", a.penUpZ.Get())
+	}
+}
+
 func TestDrawingAcceptsAbsolutePenCalibration(t *testing.T) {
 	state, _ := deviceTestState(t)
 	state.homed.Set(true)
 	state.surfaceReady.Set(true)
 	state.penDownZ.Set(90)
-	state.penUpZ.Set(94)
+	state.liftOffset.Set(.1)
 	state.penHeightsConfirmed.Set(true)
-	if state.drawingConfiguredReason() != "" {
-		t.Fatal("valid absolute pen-down/up Z calibration blocked drawing")
+	if state.drawingConfiguredReason() != "" || state.penUpZ.Get() != 90.1 {
+		t.Fatal("valid contact-relative lift blocked drawing")
 	}
-	for _, up := range []float64{89, 90, 90.49} {
-		state.penUpZ.Set(up)
+	for _, offset := range []float64{-1, 0, .099, math.NaN()} {
+		state.liftOffset.Set(offset)
 		if got := state.drawingConfiguredReason(); got == "" {
-			t.Fatalf("unsafe pen-up Z=%.2f allowed", up)
+			t.Fatalf("unsafe lift offset %.3f allowed", offset)
 		}
 	}
 }
@@ -424,7 +479,7 @@ func TestMotionSettingsShowSpeedLimitsAndHelp(t *testing.T) {
 
 func TestSDUploadStatus(t *testing.T) {
 	state := &appState{
-		deviceFlow:    deviceFlow{stopRequested: ui.NewSignal(false), uncertain: ui.NewSignal(false), sdObserved: true},
+		deviceFlow:    deviceFlow{stopRequested: ui.NewSignal(false), uncertain: ui.NewSignal(false), sdObserved: ui.NewSignal(true)},
 		outlineActive: ui.NewSignal(false), busy: ui.NewSignal(true), sdActive: ui.NewSignal(false),
 		status: ui.NewSignal("正在上传到 SD 卡…"), deviceState: ui.NewSignal("RUNNING"),
 	}
@@ -554,7 +609,7 @@ func TestCurrentJobUsesArcFittingToggle(t *testing.T) {
 		clipApproved: ui.NewSignal(false),
 		arcFitting:   ui.NewSignal(false),
 		penDownZ:     ui.NewSignal(0.0),
-		penUpZ:       ui.NewSignal(4.0),
+		penUpZ:       ui.NewMemo(func() float64 { return 4 }),
 		machineX:     ui.NewSignal(128.0),
 		machineY:     ui.NewSignal(128.0),
 		machineZ:     ui.NewSignal(90.0),
@@ -599,7 +654,7 @@ func TestDrawPlotPreviewRendersPolyline(t *testing.T) {
 		imageX: ui.NewSignal(80.0), imageY: ui.NewSignal(80.0), imageScale: ui.NewSignal(40.0),
 		outlineFirst: ui.NewSignal(false),
 		arcTolerance: ui.NewSignal(defaultArcToleranceMM), arcFitting: ui.NewSignal(false),
-		penWidth: ui.NewSignal(.35), minStroke: ui.NewSignal(0.5), penDownZ: ui.NewSignal(0.0), penUpZ: ui.NewSignal(4.0),
+		penWidth: ui.NewSignal(.35), minStroke: ui.NewSignal(0.5), penDownZ: ui.NewSignal(0.0), penUpZ: ui.NewMemo(func() float64 { return 4 }),
 		drawFeed: ui.NewSignal(1200.0), travelFeed: ui.NewSignal(3000.0), homed: ui.NewSignal(false),
 		rotateSteps: ui.NewSignal(0), previewZoom: ui.NewSignal(1.0),
 		preview: ui.NewSignalFunc(plotPreview{
@@ -615,18 +670,23 @@ func TestDrawPlotPreviewRendersPolyline(t *testing.T) {
 
 	tt.Frame()
 	img := tt.Image()
-	darkPixels := 0
-	for y := 0; y < img.Bounds().Dy(); y++ {
-		for x := 0; x < img.Bounds().Dx(); x++ {
-			r, g, b, _ := img.At(x, y).RGBA()
-			if r < 25000 && g < 30000 && b < 34000 {
-				darkPixels++
-			}
+	bed := layoutPreviewBed(ui.Rect{W: 256, H: 256}, 256)
+	// The 0.35 mm stroke is narrower than a pixel at this zoom.
+	// Check ink on the polyline, not dark borders elsewhere on the bed.
+	for x := 125.; x < 145; x++ {
+		at := previewPoint(point{x, 100}, bed.x, bed.y, bed.scale, bed.size)
+		if !previewHasInk(img, int(at[0]), int(at[1])) {
+			t.Fatalf("missing stroke at %.1f mm", x)
 		}
 	}
-	if darkPixels < 10 {
-		t.Fatalf("preview rendered only %d dark pixels", darkPixels)
+}
+
+func previewHasInk(img *image.RGBA, x, y int) bool {
+	coverage := 0
+	for dy := -1; dy <= 1; dy++ {
+		coverage += 255 - int(img.RGBAAt(x, y+dy).R)
 	}
+	return coverage > 30
 }
 
 func TestDrawPlotPreviewFollowsArcFittingToggle(t *testing.T) {
@@ -654,7 +714,7 @@ func TestDrawPlotPreviewFollowsArcFittingToggle(t *testing.T) {
 		imageX: ui.NewSignal(0.0), imageY: ui.NewSignal(0.0), imageScale: ui.NewSignal(1.0),
 		arcTolerance: ui.NewSignal(defaultArcToleranceMM), arcFitting: ui.NewSignal(false),
 		penWidth: ui.NewSignal(.35), minStroke: ui.NewSignal(.5),
-		penDownZ: ui.NewSignal(0.0), penUpZ: ui.NewSignal(4.0),
+		penDownZ: ui.NewSignal(0.0), penUpZ: ui.NewMemo(func() float64 { return 4 }),
 		drawFeed: ui.NewSignal(1200.0), travelFeed: ui.NewSignal(3000.0),
 		homed: ui.NewSignal(false), outlineFirst: ui.NewSignal(false),
 		showUnderlay: ui.NewSignal(false), showContours: ui.NewSignal(true), showHatches: ui.NewSignal(true),
@@ -703,7 +763,7 @@ func TestFinalPreviewHidesTravelAndClippedPaths(t *testing.T) {
 		imageX: ui.NewSignal(80.0), imageY: ui.NewSignal(80.0), imageScale: ui.NewSignal(40.0),
 		outlineFirst: ui.NewSignal(false),
 		arcTolerance: ui.NewSignal(defaultArcToleranceMM),
-		penWidth:     ui.NewSignal(.35), minStroke: ui.NewSignal(.5), penDownZ: ui.NewSignal(0.0), penUpZ: ui.NewSignal(4.0),
+		penWidth:     ui.NewSignal(.35), minStroke: ui.NewSignal(.5), penDownZ: ui.NewSignal(0.0), penUpZ: ui.NewMemo(func() float64 { return 4 }),
 		drawFeed: ui.NewSignal(1200.0), travelFeed: ui.NewSignal(3000.0), homed: ui.NewSignal(false),
 		rotateSteps: ui.NewSignal(0), showUnderlay: ui.NewSignal(true),
 		showContours: ui.NewSignal(true), showHatches: ui.NewSignal(false),
@@ -748,15 +808,11 @@ func TestFinalPreviewHidesTravelAndClippedPaths(t *testing.T) {
 	bed := layoutPreviewBed(ui.Rect{W: 256, H: 256}, 256)
 	lineY := int(bed.y + (bed.size-100)*bed.scale)
 	contourX, hatchX := int(bed.x+90*bed.scale), int(bed.x+170*bed.scale)
-	isDark := func(x, y int) bool {
-		r, g, b, _ := img.At(x, y).RGBA()
-		return r < 25000 && g < 30000 && b < 34000
-	}
 	isPaper := func(x, y int) bool {
 		r, g, b, _ := img.At(x, y).RGBA()
 		return r > 60000 && g > 60000 && b > 60000
 	}
-	if !isDark(contourX, lineY) || !isPaper(hatchX, lineY) {
+	if !previewHasInk(img, contourX, lineY) || !isPaper(hatchX, lineY) {
 		t.Fatal("contour-only preview did not hide hatch paths")
 	}
 	if !isPaper(int(bed.x+130*bed.scale), lineY) {
@@ -769,7 +825,7 @@ func TestFinalPreviewHidesTravelAndClippedPaths(t *testing.T) {
 	tt = render()
 	tt.Frame()
 	img = tt.Image()
-	if !isPaper(contourX, lineY) || !isDark(hatchX, lineY) {
+	if !isPaper(contourX, lineY) || !previewHasInk(img, hatchX, lineY) {
 		t.Fatal("hatch-only preview did not hide contour paths")
 	}
 }
@@ -780,7 +836,7 @@ func TestPreviewZoomClipsToCanvasBounds(t *testing.T) {
 		imageX: ui.NewSignal(0.0), imageY: ui.NewSignal(0.0), imageScale: ui.NewSignal(100.0),
 		outlineFirst: ui.NewSignal(false), arcTolerance: ui.NewSignal(defaultArcToleranceMM),
 		penWidth: ui.NewSignal(.35), minStroke: ui.NewSignal(.5),
-		penDownZ: ui.NewSignal(0.0), penUpZ: ui.NewSignal(4.0), drawFeed: ui.NewSignal(1200.0), travelFeed: ui.NewSignal(3000.0),
+		penDownZ: ui.NewSignal(0.0), penUpZ: ui.NewMemo(func() float64 { return 4 }), drawFeed: ui.NewSignal(1200.0), travelFeed: ui.NewSignal(3000.0),
 		homed: ui.NewSignal(false), rotateSteps: ui.NewSignal(0), previewZoom: ui.NewSignal(8.0),
 		preview:      ui.NewSignalFunc(plotPreview{}, func(plotPreview, plotPreview) bool { return false }),
 		showUnderlay: ui.NewSignal(true), showContours: ui.NewSignal(true), showHatches: ui.NewSignal(true),
@@ -887,15 +943,16 @@ func TestPreviewPanAndZoomLeaveImagePlacementUnchanged(t *testing.T) {
 	if state.previewZoom.Peek() <= 1 {
 		t.Fatal("zoom button did not enlarge the preview")
 	}
-	x, y := state.previewPanX, state.previewPanY
 	b := state.canvas.Bounds()
+	before := state.previewBed(b, 256)
 	center := ui.Point{X: b.X + b.W/2, Y: b.Y + b.H/2}
 	end := ui.Point{X: center.X + 20, Y: center.Y - 10}
 	tt.Press(center, ui.Ctrl)
 	tt.MoveTo(end)
 	tt.Release(end)
-	if state.previewPanX != x+20 || state.previewPanY != y-10 {
-		t.Fatalf("pan = %v, %v", state.previewPanX-x, state.previewPanY-y)
+	after := state.previewBed(b, 256)
+	if after.x != before.x+20 || after.y != before.y-10 {
+		t.Fatalf("pan = %v, %v", after.x-before.x, after.y-before.y)
 	}
 	if state.imageX.Peek() != 78 || state.imageY.Peek() != 78 || state.imageScale.Peek() != 100 {
 		t.Fatal("preview navigation changed the physical image placement")
@@ -1070,7 +1127,7 @@ func TestNativeViewLayerWorkspace(t *testing.T) {
 			for _, device := range []bool{true, false} {
 				a.showDevice.Set(device)
 				tt.Frame()
-				tt.Scroll(ui.Point{X: 30, Y: 110}, 0, -2500)
+				tt.Scroll(ui.Point{X: 60, Y: 400}, 0, -2500)
 				file, ok := tt.AccessByRole(ui.RoleButton, name)
 				if !ok || file.Bounds.Empty() || file.Bounds.W > 240 || file.Bounds.H > 36 {
 					t.Fatal("file row", file)
