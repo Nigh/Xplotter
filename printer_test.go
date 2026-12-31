@@ -155,6 +155,120 @@ func TestWaitForFreshIdleRejectsFreshBusyState(t *testing.T) {
 	}
 }
 
+func TestIdleMotionAfterStatusRefresh(t *testing.T) {
+	for _, fields := range []string{
+		`"hms":[{"attr":50331648,"code":196609},{"attr":50331648,"code":262145}],"print_error":"00000000"`,
+		`"hms":null,"print_error":null`,
+		`"hms":[],"print_error":50348044`,
+		`"print_error":"0x0500400E"`,
+		`"print_error":"0x05004002"`,
+		`"print_error":83902468`,
+		`"print_error":"0x0500C010"`,
+	} {
+		t.Run(fields, func(t *testing.T) {
+			p := newPrinterClient(nil)
+			p.snapshot.Connected = true
+			p.connected = func() bool { return true }
+			p.handleReport([]byte(`{"print":{"gcode_state":"IDLE","hms":[{"code":65539}],"print_error":42}}`))
+			p.publish = func(context.Context, string, []byte) error {
+				p.handleReport([]byte(`{"print":{"command":"push_status","msg":0,"gcode_state":"IDLE",` + fields + `}}`))
+				return nil
+			}
+			if err := p.startFreshMotion(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			p.EndMotion()
+		})
+	}
+}
+
+func TestIdleJobConflictRequiresCurrentState(t *testing.T) {
+	p := newPrinterClient(nil)
+	p.snapshot.Connected = true
+	p.handleReport([]byte(`{"print":{"gcode_state":"IDLE","print_error":0}}`))
+	p.handleReport([]byte(`{"print":{"print_error":83902468}}`))
+	if p.StartMotion(context.Background()) == nil {
+		t.Fatal("new conflict reused an older IDLE")
+	}
+	for _, state := range []string{"PREPARE", "RUNNING", "PAUSE", "FAILED"} {
+		p.handleReport([]byte(`{"print":{"gcode_state":"` + state + `"}}`))
+		if err := p.StartMotion(context.Background()); err == nil || !strings.Contains(err.Error(), "0500-4004") {
+			t.Fatalf("conflict during %s: %v", state, err)
+		}
+	}
+	p.handleReport([]byte(`{"print":{"gcode_state":"IDLE","hms":[{"code":65537}]}}`))
+	if p.StartMotion(context.Background()) == nil {
+		t.Fatal("previous refusal masked HMS fault")
+	}
+	p.handleReport([]byte(`{"print":{"gcode_state":"IDLE","hms":[]}}`))
+	if err := p.StartMotion(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	p.EndMotion()
+}
+
+func TestIdleAlarmDeltasAndReconnect(t *testing.T) {
+	p := newPrinterClient(nil)
+	p.snapshot.Connected = true
+	p.handleReport([]byte(`{"print":{"gcode_state":"IDLE","print_error":"0x03004009","hms":[{"attr":50331648,"code":196609},{"attr":50331648,"code":131075}]}}`))
+	p.handleReport([]byte(`{"print":{"command":"push_status","msg":1,"gcode_state":"IDLE"}}`))
+	err := p.WaitForFreshIdle(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "0300-4009") || !strings.Contains(err.Error(), "0300-0000-0002-0003") {
+		t.Fatalf("missing alarm diagnostics: %v", err)
+	}
+	before := p.Snapshot()
+	p.handleReport([]byte(`{"print":{"hms":[]}}`))
+	if p.Snapshot().StateAt != before.StateAt || p.StartMotion(context.Background()) == nil {
+		t.Fatal("HMS delta refreshed status or cleared print_error")
+	}
+	p.handleReport([]byte(`{"print":{"print_error":0}}`))
+	if err := p.StartMotion(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	p.EndMotion()
+	for _, fields := range []string{`"hms":[{"code":1}]`, `"hms":[{"code":65537}]`, `"hms":[{"code":327681}]`, `"hms":{}`, `"print_error":7`, `"print_error":"bad"`} {
+		p.handleReport([]byte(`{"print":{"command":"push_status","msg":0,"gcode_state":"IDLE",` + fields + `}}`))
+		if p.StartMotion(context.Background()) == nil {
+			t.Fatal("unresolved alarm accepted", fields)
+		}
+	}
+	p.Disconnect()
+	p.setConnected()
+	if p.StartMotion(context.Background()) == nil {
+		t.Fatal("reconnect reused old motion clearance")
+	}
+	p.handleReport([]byte(`{"print":{"gcode_state":"IDLE"}}`))
+	if err := p.StartMotion(context.Background()); err != nil {
+		t.Fatal("previous connection leaked an alarm", err)
+	}
+}
+
+func TestSDStorageErrorOnlyBlocksSDWhenIdle(t *testing.T) {
+	for _, fields := range []string{`"print_error":83935248`, `"hms":[{"attr":83886336,"code":196613}]`} {
+		p := newPrinterClient(nil)
+		p.snapshot.Connected = true
+		p.connected = func() bool { return true }
+		p.publish = func(context.Context, string, []byte) error {
+			t.Fatal("sent SD job despite card error")
+			return nil
+		}
+		p.handleReport([]byte(`{"print":{"gcode_state":"IDLE",` + fields + `}}`))
+		if err := p.SendPrintCommand(context.Background(), "project_file", nil); err == nil || !strings.Contains(err.Error(), "SD 卡") {
+			t.Fatalf("wrong storage diagnostic: %v", err)
+		}
+		if err := p.StartMotion(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		p.EndMotion()
+		for _, state := range []string{"RUNNING", "PAUSE", "PREPARE", "FAILED"} {
+			p.handleReport([]byte(`{"print":{"gcode_state":"` + state + `"}}`))
+			if p.StartMotion(context.Background()) == nil {
+				t.Fatalf("storage error bypassed %s", state)
+			}
+		}
+	}
+}
+
 func TestRefreshAfterForcedStop(t *testing.T) {
 	p := newPrinterClient(nil)
 	p.snapshot = printerSnapshot{Connected: true, State: "RUNNING", StateAt: time.Now()}
@@ -210,6 +324,8 @@ func TestManualStopWithoutReason(t *testing.T) {
 	}
 	for _, msg := range []string{
 		`{"print":{"gcode_state":"FAILED","print_error":0}}`,
+		`{"print":{"gcode_state":"FAILED","print_error":null,"hms":[]}}`,
+		`{"print":{"gcode_state":"FAILED","print_error":0,"hms":null}}`,
 		`{"print":{"gcode_state":"FAILED","print_error":1,"hms":[]}}`,
 		`{"print":{"gcode_state":"FAILED","print_error":0,"fail_reason":"42","hms":[]}}`,
 		`{"print":{"gcode_state":"RUNNING","print_error":0,"hms":[]}}`,
