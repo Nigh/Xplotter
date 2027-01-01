@@ -67,6 +67,17 @@ func keepOutsideInk(ctx context.Context, r traceRaster, opt traceOptions, origin
 	return paths, nil
 }
 
+func strokeBranches(mask []bool, i, w int) int {
+	neighbors := [8]bool{mask[i-w], mask[i-w+1], mask[i+1], mask[i+w+1], mask[i+w], mask[i+w-1], mask[i-1], mask[i-w-1]}
+	branches := 0
+	for k, on := range neighbors {
+		if on && !neighbors[(k+1)%8] {
+			branches++
+		}
+	}
+	return branches
+}
+
 func redrawInk(ctx context.Context, r traceRaster, opt traceOptions, original [][]point, mask []bool, classes []uint8, d []uint16) ([][]point, error) {
 	paths, err := keepOutsideInk(ctx, r, opt, original, mask)
 	if err != nil {
@@ -85,17 +96,11 @@ func redrawInk(ctx context.Context, r traceRaster, opt traceOptions, original []
 		if !on {
 			continue
 		}
-		neighbors := [8]bool{mask[i-w], mask[i-w+1], mask[i+1], mask[i+w+1], mask[i+w], mask[i+w-1], mask[i-1], mask[i-w-1]}
-		branches := 0
-		for k, ink := range neighbors {
-			if ink && !neighbors[(k+1)%8] {
-				branches++
-			}
-		}
+		branches := strokeBranches(mask, i, w)
 		if branches > 2 {
 			d[i] = 0 // keep all extra passes away from intersections
 		}
-		if branches == 0 && !neighbors[0] {
+		if branches == 0 && !mask[i-w] {
 			// An isolated dot has no graph edge for tracePaths to walk.
 			x, y := (float64(i%w)-.5)*sx, opt.HeightMM-(float64(i/w)-.5)*sy
 			length := min((2*float64(d[i])-1)*sx, max(opt.MinStrokeMM, opt.PenWidthMM/2))
@@ -143,7 +148,7 @@ func offsetStrokes(paths [][]point, line []point, r traceRaster, opt traceOption
 		ux, uy, vx, vy := p.x-a.x, p.y-a.y, b.x-p.x, b.y-p.y
 		length := math.Hypot(b.x-a.x, b.y-a.y)
 		sharp := ux*vx+uy*vy < .8*math.Hypot(ux, uy)*math.Hypot(vx, vy)
-		protected := classes[i] == classText && opt.ProtectText
+		protected := opt.ProtectText && classes[i] == classText
 		// tracePaths smooths stair steps by up to a fraction of a pixel.
 		dx := math.Abs(p.x - (float64(i%r.w)-.5)*sx)
 		dy := math.Abs(opt.HeightMM - p.y - (float64(i/r.w)-.5)*sy)

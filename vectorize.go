@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"math"
 )
 
@@ -74,6 +75,11 @@ func boxGaussian(ctx context.Context, src, dst []float64, w, h int, sigma float6
 	}
 	r := int((math.Sqrt(4*sigma*sigma+1) - 1) / 2)
 	small := int(math.Round(1.5 * (float64((r+1)*(r+2)) - sigma*sigma) / float64(r+1)))
+	// A panoramic original can fit the pixel budget while the blur ring
+	// (whose radius grows with the long side) exceeds it many times over.
+	if 2*r+3 > traceMaxPixels/w {
+		return nil, errors.New("原图过宽，滤波缓冲区超出限制，请关闭「按原分辨率处理」")
+	}
 	rows := make([]float64, (2*r+3)*w)
 	sums := make([]float64, w)
 	for pass := range 3 {
@@ -296,6 +302,16 @@ func removeSmallMaskComponents(ctx context.Context, mask []bool, w, h, minPixels
 	if minPixels <= 1 {
 		return nil
 	}
+	return visitMaskComponents(ctx, mask, w, h, func(indices []int) {
+		if len(indices) < minPixels {
+			for _, i := range indices {
+				mask[i] = false
+			}
+		}
+	})
+}
+
+func visitMaskComponents(ctx context.Context, mask []bool, w, h int, visit func([]int)) error {
 	visited := make([]bool, len(mask))
 	queue := make([]int, 0, 64)
 	for i := 0; i < len(mask); i++ {
@@ -337,11 +353,7 @@ func removeSmallMaskComponents(ctx context.Context, mask []bool, w, h, minPixels
 				}
 			}
 		}
-		if len(queue) < minPixels {
-			for _, idx := range queue {
-				mask[idx] = false
-			}
-		}
+		visit(queue)
 	}
 	return nil
 }
