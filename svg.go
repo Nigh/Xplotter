@@ -19,6 +19,9 @@ import (
 type svgArtwork struct {
 	Width, Height float64
 	Paths         [][]point
+	strokes       []color.NRGBA // aligned with Paths, before compositing on paper
+	strokeWidths  []float64     // transformed widths in viewBox units
+	strokeProblem string
 	// Only curved paths need source geometry in addition to their preview.
 	curved map[int]svgPathData
 }
@@ -79,8 +82,17 @@ func (m svgMatrix) apply(p point) point {
 
 type svgParser struct {
 	out           svgArtwork
+	stroke        svgStrokeStyle
 	points, depth int
 	err           error
+}
+
+func (p *svgParser) token(d *xml.Decoder) (xml.Token, error) {
+	t, err := d.Token()
+	if pi, ok := t.(xml.ProcInst); ok && pi.Target == "xml-stylesheet" {
+		p.out.strokeProblem = svgStrokeProblem
+	}
+	return t, err
 }
 
 func decodeSVG(src io.Reader) (svgArtwork, error) {
@@ -89,9 +101,12 @@ func decodeSVG(src io.Reader) (svgArtwork, error) {
 	}
 	input := &io.LimitedReader{R: src, N: traceMaxBytes + 1}
 	dec := xml.NewDecoder(input)
+	p := svgParser{stroke: svgStrokeStyle{
+		color: svgPaint{alpha: 1}, width: 1, strokeOpacity: 1, opacity: 1, ownOpacity: 1,
+	}}
 	var root xml.StartElement
 	for {
-		t, err := dec.Token()
+		t, err := p.token(dec)
 		if err != nil {
 			return svgArtwork{}, fmt.Errorf("svg: XML: %w", err)
 		}
@@ -125,7 +140,7 @@ func decodeSVG(src io.Reader) (svgArtwork, error) {
 	if !finiteTrace(w) || !finiteTrace(h) || w > traceMaxPixels/h {
 		return svgArtwork{}, errors.New("svg: dimensions exceed limit")
 	}
-	p := svgParser{out: svgArtwork{Width: w, Height: h}}
+	p.out.Width, p.out.Height = w, h
 	rootMatrix := svgMatrix{a: 1, d: 1, e: -x, f: -y}
 	if err := p.element(dec, root, rootMatrix, true, false); err != nil {
 		return svgArtwork{}, err
@@ -133,7 +148,7 @@ func decodeSVG(src io.Reader) (svgArtwork, error) {
 	// Consume the trailer too: malformed XML and oversized files can otherwise
 	// hide behind a valid closing tag.
 	for {
-		t, err := dec.Token()
+		t, err := p.token(dec)
 		if input.N == 0 {
 			return svgArtwork{}, errors.New("svg: file exceeds 128 MiB limit")
 		}
@@ -257,6 +272,14 @@ func (p *svgParser) addPath(data svgPathData, m svgMatrix) {
 	}
 	p.points += len(path)
 	p.out.Paths = append(p.out.Paths, path)
+	stroke, ok := p.stroke.resolve()
+	if !ok {
+		p.out.strokeProblem = svgStrokeProblem
+	}
+	p.out.strokes = append(p.out.strokes, stroke)
+	// Use the narrowest scale for skewed or non-uniform transformations.
+	scale := math.Abs(math.Hypot(m.a+m.d, m.b-m.c)-math.Hypot(m.a-m.d, m.b+m.c)) / 2
+	p.out.strokeWidths = append(p.out.strokeWidths, p.stroke.width*scale)
 }
 func styleHidden(e xml.StartElement, visible bool) bool {
 	if v, ok := attr(e, "display"); ok && strings.TrimSpace(v) == "none" {
@@ -276,12 +299,19 @@ func styleHidden(e xml.StartElement, visible bool) bool {
 	return !visible
 }
 func (p *svgParser) element(d *xml.Decoder, e xml.StartElement, m svgMatrix, visible, defs bool) error {
+	parent := p.stroke
 	p.depth++
-	defer func() { p.depth-- }()
+	defer func() {
+		p.depth--
+		p.stroke = parent
+	}()
 	if p.depth > 256 {
 		return errors.New("svg: nesting limit exceeded")
 	}
 	name := e.Name.Local
+	if name == "style" {
+		p.out.strokeProblem = svgStrokeProblem
+	}
 	if name == "script" || name == "image" || name == "filter" || name == "foreignObject" {
 		return fmt.Errorf("svg: unsafe element <%s>", name)
 	}
@@ -302,6 +332,7 @@ func (p *svgParser) element(d *xml.Decoder, e xml.StartElement, m svgMatrix, vis
 		visible = false
 	}
 	if visible && !defs {
+		p.stroke = parent.child(e, p.out.Width, p.out.Height)
 		switch name {
 		case "path":
 			if s, ok := attr(e, "d"); ok {
@@ -346,7 +377,7 @@ func (p *svgParser) element(d *xml.Decoder, e xml.StartElement, m svgMatrix, vis
 		}
 	}
 	for {
-		t, err := d.Token()
+		t, err := p.token(d)
 		if err != nil {
 			return err
 		}
