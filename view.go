@@ -33,6 +33,9 @@ var (
 )
 
 type traceResult struct {
+	lineInks     []lineInk
+	lineTones    pressureTones
+	unmatched    int
 	vectorSpans  []vectorSpan
 	parts        []plotComponent
 	inks         *inkRegions
@@ -51,6 +54,8 @@ type traceResult struct {
 
 type traceInput struct {
 	layerID         uint64
+	lineArt         bool
+	linePalette     *hslPalette
 	correction      imageCorrection
 	scene           *canvasScene
 	preprocessHeld  bool

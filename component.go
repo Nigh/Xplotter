@@ -28,7 +28,7 @@ func (scene *canvasScene) components(clearance float64) []*canvasScene {
 			l := scene.layers[queue[0]]
 			queue = queue[1:]
 			for j, r := range scene.layers {
-				if labels[j] != 0 {
+				if labels[j] != 0 || l.lineArt || r.lineArt {
 					continue
 				}
 				dx := max(0, l.x-r.x-r.w, r.x-l.x-l.w)
@@ -61,8 +61,16 @@ type componentTrace struct {
 	opt       traceOptions
 	tolerance float64
 	details   *traceDetails
+	drawing   *rasterDrawing
 	result    *traceResult
 	work      *componentWork
+}
+
+// Only pressure changes can reuse the same separated centerlines.
+type rasterDrawing struct {
+	strokes   []rasterStroke
+	underlay  *ui.Bitmap
+	unmatched int
 }
 
 type componentCache []componentTrace
@@ -125,7 +133,7 @@ func sameLocalScene(a, b *canvasScene) bool {
 	}
 	for i, l := range a.layers {
 		r := b.layers[i]
-		if l.src != r.src || l.pre != r.pre || l.w != r.w || l.h != r.h || math.Abs((l.x-a.frame.x)-(r.x-b.frame.x)) > 1e-9 || math.Abs((l.y-a.frame.y)-(r.y-b.frame.y)) > 1e-9 {
+		if l.lineArt != r.lineArt || l.src != r.src || l.pre != r.pre || l.w != r.w || l.h != r.h || math.Abs((l.x-a.frame.x)-(r.x-b.frame.x)) > 1e-9 || math.Abs((l.y-a.frame.y)-(r.y-b.frame.y)) > 1e-9 {
 			return false
 		}
 	}
@@ -135,20 +143,46 @@ func sameLocalScene(a, b *canvasScene) bool {
 func (in traceInput) components() componentCache {
 	scene := in.scene
 	if scene == nil {
-		scene = sceneFor([]artworkLayer{{id: in.layerID, src: in.image, pre: in.options.Preprocess, w: in.options.WidthMM, h: in.options.HeightMM}})
+		scene = sceneFor([]artworkLayer{{id: in.layerID, lineArt: in.lineArt, src: in.image, pre: in.options.Preprocess, w: in.options.WidthMM, h: in.options.HeightMM}})
 	}
 	var out componentCache
 	for _, group := range scene.components(in.options.PenWidthMM) {
 		opt := in.options
 		opt.WidthMM, opt.HeightMM = group.frame.w, group.frame.h
-		if in.scene != nil {
-			fix := group.mapCorrection(in.correction)
-			opt.Override, opt.OverrideClass = fix.box, fix.class
-		}
 		if len(group.layers) == 1 {
 			opt.Preprocess = group.layers[0].pre
 		}
-		out = append(out, componentTrace{scene: group, opt: opt, tolerance: in.vectorTolerance})
+		if group.isLineArt() {
+			opt = traceOptions{
+				WidthMM: opt.WidthMM, HeightMM: opt.HeightMM, Preprocess: opt.Preprocess,
+				PenWidthMM: opt.PenWidthMM, MinStrokeMM: opt.MinStrokeMM, ContourPasses: 1,
+				Pressure: opt.Pressure, Adaptive: opt.Adaptive, HSL: opt.HSL,
+				StrokeStyle:        opt.StrokeStyle,
+				OriginalResolution: opt.OriginalResolution,
+			}
+			if svgArtworkFromImage(group.layers[0].src) == nil {
+				opt.EdgeThreshold = in.options.EdgeThreshold
+				if in.linePalette != nil {
+					opt.HSL = in.linePalette
+				}
+			}
+		} else {
+			if in.scene != nil {
+				fix := group.mapCorrection(in.correction)
+				opt.Override, opt.OverrideClass = fix.box, fix.class
+			}
+			if !opt.Mode.hasHatching() && !opt.Hatch {
+				opt.HSL = nil
+			}
+		}
+		var tolerance float64
+		if slices.ContainsFunc(group.layers, func(l artworkLayer) bool { return svgArtworkFromImage(l.src) != nil }) {
+			tolerance = in.vectorTolerance
+			if !slices.ContainsFunc(group.layers, func(l artworkLayer) bool { return svgArtworkFromImage(l.src) == nil }) {
+				opt.OriginalResolution = false
+			}
+		}
+		out = append(out, componentTrace{scene: group, opt: opt, tolerance: tolerance})
 	}
 	return out
 }
@@ -174,10 +208,19 @@ func (cache componentCache) reuse(old componentCache) bool {
 	all := true
 	for i, c := range cache {
 		for _, v := range old {
-			if v.result != nil && c.matches(v) {
-				cache[i].details = v.details
+			if v.result == nil {
+				continue
+			}
+			if c.matches(v) {
+				cache[i].details, cache[i].drawing = v.details, v.drawing
 				cache[i].result = v.result
 				break
+			}
+			if v.drawing != nil && cache[i].drawing == nil {
+				v.opt.Pressure, v.opt.Adaptive = c.opt.Pressure, c.opt.Adaptive
+				if c.matches(v) {
+					cache[i].drawing = v.drawing
+				}
 			}
 		}
 		if cache[i].result == nil {
@@ -196,6 +239,9 @@ func (cache componentCache) reuse(old componentCache) bool {
 }
 
 func (c *componentTrace) compute(ctx context.Context, full *scaleCache) error {
+	if c.scene.isLineArt() {
+		return c.computeLineArt(ctx)
+	}
 	stats, _ := ctx.Value(geometryStatsKey{}).(*geometryStats)
 	var raster image.Image
 	var vectors [][]point
@@ -232,15 +278,10 @@ func (c *componentTrace) compute(ctx context.Context, full *scaleCache) error {
 	}
 	r := &traceResult{HasImage: true, Paths: vectors, ContourCount: len(vectors), vectorSpans: spans}
 	if raster != nil {
-		small, err := scaleRaster(ctx, raster, 640, false, false)
+		r.underlay, err = traceUnderlay(ctx, raster, opt.Preprocess)
 		if err != nil {
 			return err
 		}
-		underlay, err := buildPreprocessPreview(ctx, small, opt.Preprocess)
-		if err != nil {
-			return err
-		}
-		r.underlay = ui.NewBitmap(underlay)
 		d := &traceDetails{measure: opt.Adaptive, vectorContours: vectors, scene: c.scene}
 		var n int
 		if stats != nil {
@@ -267,6 +308,18 @@ func (c *componentTrace) compute(ctx context.Context, full *scaleCache) error {
 	return nil
 }
 
+func traceUnderlay(ctx context.Context, raster image.Image, pre preprocessOptions) (*ui.Bitmap, error) {
+	small, err := scaleRaster(ctx, raster, 640, false, false)
+	if err != nil {
+		return nil, err
+	}
+	underlay, err := buildPreprocessPreview(ctx, small, pre)
+	if err != nil {
+		return nil, err
+	}
+	return ui.NewBitmap(underlay), nil
+}
+
 func (cache componentCache) resolve(ctx context.Context, full *scaleCache) error {
 	for i := range cache {
 		if err := ctx.Err(); err != nil {
@@ -279,7 +332,7 @@ func (cache componentCache) resolve(ctx context.Context, full *scaleCache) error
 					return err
 				}
 			}
-			c.result, c.details, c.work = w.computed.result, w.computed.details, nil
+			c.result, c.details, c.drawing, c.work = w.computed.result, w.computed.details, w.computed.drawing, nil
 		} else if c.result == nil {
 			if err := c.compute(ctx, full); err != nil {
 				return err
@@ -315,6 +368,7 @@ func (cache componentCache) publish(scene *canvasScene) traceResult {
 	for i, c := range cache {
 		r := c.result
 		result.parts[i] = plotComponent{r, c.scene.frame, c.scene}
+		result.unmatched += r.unmatched
 		if r.tones.Count > 0 {
 			result.tones = r.tones
 		}
@@ -324,6 +378,7 @@ func (cache componentCache) publish(scene *canvasScene) traceResult {
 		if len(cache) == 1 {
 			result.Paths, result.ContourCount, result.ids, result.levels = r.Paths, r.ContourCount, r.ids, r.levels
 			result.inks = r.inks
+			result.lineInks, result.lineTones = r.lineInks, r.lineTones
 		}
 	}
 	return result
@@ -363,10 +418,12 @@ func (a *appState) drawMovingParts(p *ui.Painter, bed previewBedLayout, offset p
 	for i := range shapes {
 		groups = append(groups, sceneFor(shapes[i:i+1]))
 	}
-	for _, group := range groups {
+	indices := make([]int, len(groups))
+	for i, group := range groups {
 		index := slices.IndexFunc(parts, func(part plotComponent) bool {
 			return group.layers[0].id == part.scene.layers[0].id && sameLocalScene(group, part.scene)
 		})
+		indices[i] = index
 		if index < 0 {
 			a.drawOriginals(p, bed, offset, group.layers)
 			continue
@@ -378,6 +435,14 @@ func (a *appState) drawMovingParts(p *ui.Painter, bed previewBedLayout, offset p
 		} else if a.showUnderlay.Peek() && part.trace.underlay != nil {
 			drawUnderlay(p, part.trace.underlay, box, false)
 		}
+	}
+	// Finish every bitmap before drawing ink: a later white underlay
+	// must not erase another component's strokes.
+	for i, index := range indices {
+		if index < 0 {
+			continue
+		}
+		group, part := groups[i], parts[index]
 		sub := v.componentPreview(index)
 		moved := bed
 		moved.x += float32(group.frame.x-part.frame.x) * bed.scale

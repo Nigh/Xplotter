@@ -472,6 +472,16 @@ func (v *plotPreview) pathVisible(i int, contours, hatches bool) bool {
 	return contour == contours
 }
 
+func (v plotPreview) pressureBand(i int) int {
+	level := 0
+	if len(v.PathZ) > 0 {
+		for level+1 < v.Config.Pressure.Count && v.PathZ[i] != v.Config.pressureZ(level) {
+			level++
+		}
+	}
+	return level
+}
+
 // Component previews are in local path order, not necessarily grouped by pen.
 func drawInkPaths(p *ui.Painter, v plotPreview, bed previewBedLayout, x, y, scale float64, contours, hatches, fit bool, width float32, view inkView) {
 	cfg := v.Config
@@ -484,12 +494,7 @@ func drawInkPaths(p *ui.Painter, v plotPreview, bed previewBedLayout, x, y, scal
 		if !v.pathVisible(i, contours, hatches) {
 			continue
 		}
-		level := 0
-		if len(v.PathZ) > 0 {
-			for level+1 < cfg.Pressure.Count && v.PathZ[i] != cfg.pressureZ(level) {
-				level++
-			}
-		}
+		level := v.pressureBand(i)
 		var arcs [][]fittedArc
 		if fit && i < len(v.ArcPaths) {
 			arcs = v.ArcPaths[i : i+1]

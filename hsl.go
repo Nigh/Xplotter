@@ -21,9 +21,41 @@ type hatchRule struct {
 	levels uint8 // Bit 0 is the lightest physical level (第 1 挡).
 }
 
-// Only bounds participate in the trace cache key. Reassigning a pen or
-// changing its selected levels reuses the same islands and pressure bands.
-type hslPalette struct{ ranges []hslRange }
+// Hatching and SVG depend only on bounds. Bitmap line art also needs the
+// partition into physical pens, not their names, colors or selected levels.
+type hslPalette struct {
+	ranges []hslRange
+	groups []int32
+}
+
+// Number a pen by its first active range. Keep the plain palette when
+// every range has its own pen. Group labels reserve 0 and 1 for paper and
+// uncovered ink, as in lineSeparation.
+func (m *inkMapping) linePalette(previous *hslPalette) *hslPalette {
+	first := make(map[string]int32)
+	var groups []int32
+	for i, r := range m.rules {
+		id := int32(i + 2)
+		if owner, ok := first[r.hex]; ok {
+			if groups == nil {
+				groups = make([]int32, len(m.rules)+2)
+				for j := range groups {
+					groups[j] = int32(j)
+				}
+			}
+			groups[id] = owner
+		} else {
+			first[r.hex] = id
+		}
+	}
+	if groups == nil {
+		return m.palette
+	}
+	if previous != nil && slices.Equal(previous.groups, groups) && slices.Equal(previous.ranges, m.palette.ranges) {
+		return previous
+	}
+	return &hslPalette{ranges: m.palette.ranges, groups: groups}
+}
 
 var emptyHSL = &hslPalette{}
 
