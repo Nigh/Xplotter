@@ -154,7 +154,7 @@ func TestPenDamagedSelectionSurvivesPaletteSave(t *testing.T) {
 		if a.pressureProblem() != "" {
 			t.Fatal("explicit pressure selection did not repair default", a.pressureProblem())
 		}
-		a.multiColor.Set(true)
+		setTestPens(a)
 		a.preview.Set(plotPreview{Config: a.plotConfig(), Paths: [][]point{{{10, 10}, {20, 20}}}, PenIndices: []int{1}})
 		if !strings.Contains(a.outputCalibrationProblem(), reselectPressure) {
 			t.Fatal("repairing the default silently repaired another pen")
@@ -173,7 +173,9 @@ func TestPenDamagedLibraryBlocksFallbackOutput(t *testing.T) {
 	}
 	withStoredCalibration(t, func(a *appState, _ *ui.Tester) {
 		for _, multi := range []bool{false, true} {
-			a.multiColor.Set(multi)
+			if multi {
+				setTestPens(a)
+			}
 			v := plotPreview{Config: a.plotConfig(), Paths: [][]point{{{10, 10}, {20, 20}}}}
 			if multi {
 				v.PenIndices = []int{1}

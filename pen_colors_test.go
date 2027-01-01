@@ -29,6 +29,18 @@ func inkClick(a *appState, tt *ui.Tester, u, v float32) {
 	tt.ClickAt(ui.Point{X: b.X + b.W*u, Y: b.Y + b.H*v})
 }
 
+func setTestPens(a *appState, hexes ...string) {
+	next := *a.inks.Peek()
+	next.active = nil
+	if len(hexes) > 0 {
+		next.active = make(map[string]bool, len(hexes))
+		for _, hex := range hexes {
+			next.active[hex] = true
+		}
+	}
+	a.publishInks(&next)
+}
+
 func setHatchRules(t *testing.T, a *appState, rules ...hatchRule) {
 	t.Helper()
 	next := *a.inks.Peek()
@@ -42,7 +54,7 @@ func setHatchRules(t *testing.T, a *appState, rules ...hatchRule) {
 
 func TestInkCanvasRulesAndFinalShapes(t *testing.T) {
 	a, tt, stats, settle := previewEditor(t)
-	a.multiColor.Set(true)
+	setTestPens(a)
 	a.finishImport(0, "块.png", colorArtwork(), nil)
 	a.imageScale.Set(150)
 	a.imageX.Set(44)
@@ -110,12 +122,12 @@ func TestInkCanvasRulesAndFinalShapes(t *testing.T) {
 	a.preprocessPinned.Set(true)
 	inkClick(a, tt, .5, .5)
 	a.preprocessPinned.Set(false)
-	a.multiColor.Set(false)
+	setTestPens(a, "#000000")
 	check([3]int{})
-	a.multiColor.Set(true)
+	setTestPens(a)
 	check([3]int{1, 1, 2})
-	if a.inks.Peek() != before {
-		t.Fatal("preview or color toggle discarded rules")
+	if !slices.Equal(a.inks.Peek().rules, before.rules) {
+		t.Fatal("preview or pen toggle discarded rules")
 	}
 	a.addRectangle()
 	a.imageX.Set(55)
@@ -149,14 +161,14 @@ func TestInkCanvasRulesAndFinalShapes(t *testing.T) {
 	}
 	a.deleteLayer()
 	settle()
-	if len(a.inks.Peek().rules) != 0 {
-		t.Fatal("empty canvas retained rules")
+	if !slices.Equal(a.inks.Peek().rules, before.rules) {
+		t.Fatal("emptying canvas discarded saved ranges")
 	}
 }
 
 func TestInkRulesApplyToAllLayers(t *testing.T) {
 	a, _, _, settle := previewEditor(t)
-	a.multiColor.Set(true)
+	setTestPens(a)
 	img := colorArtwork()
 	add := func() {
 		a.finishImport(0, "copy.png", img, nil)
@@ -186,7 +198,7 @@ func TestInkRulesApplyToAllLayers(t *testing.T) {
 
 func TestInkMixedSVGAndBitmap(t *testing.T) {
 	a, tt, _, settle := previewEditor(t)
-	a.multiColor.Set(true)
+	setTestPens(a)
 	a.finishImport(0, "色块.png", colorArtwork(), nil)
 	a.imageX.Set(20)
 	a.imageY.Set(50)
@@ -220,6 +232,75 @@ func TestInkMixedSVGAndBitmap(t *testing.T) {
 	}
 	if !vector || !blue {
 		t.Fatal("mixed preview lost SVG or bitmap assignment")
+	}
+}
+
+func TestPenEnabledArtworkAndRestart(t *testing.T) {
+	d := sheetWorkspace(t, nil)
+	red := initialColors[1]
+	profile := penProfile{Depths: depthSelection{Count: 2, Ticks: [4]int{30, 10}}, Widths: [4]float64{.55, .2}}
+	d.inkTarget.Set(red.Hex)
+	if err := d.savePen("保存修改", red, profile); err != nil {
+		t.Fatal(err)
+	}
+	for i, c := range []penColor{initialColors[1], initialColors[2], initialColors[0]} {
+		if err := d.setPenEnabled(c.Hex, i != 2); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := *d.inks.Peek()
+	for i, rule := range []hatchRule{
+		{hslRange{90, 150, 0, 100, 0, 100}, "#000000", 1},
+		{hslRange{350, 10, 20, 100, 0, 100}, red.Hex, 3},
+		{hslRange{220, 260, 20, 100, 0, 100}, "#0000FF", 1},
+	} {
+		if err := m.setRule(-1, rule); err != nil {
+			t.Fatal(i, err)
+		}
+	}
+	if !d.saveAssignments(&m) {
+		t.Fatal(d.inkError.Peek())
+	}
+	d.publishImport(0, "drawing.png", lineTestImage(), nil, nil, true)
+	d.setLineArt(true)
+	d.settleSheet(t)
+	v := d.preview.Peek()
+	if !slices.Equal(v.Config.inks.colors, initialColors[1:]) || len(v.Paths) != 4 || len(d.previewPens.Peek()) != 2 || len(d.inks.Peek().rules) != 3 {
+		t.Fatal("replacement or active pen filter", v.Config.inks.colors, len(v.Paths), d.previewPens.Peek())
+	}
+	job, err := newPlotJob(v, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.penHeightsConfirmed.Set(true)
+	d.contactZ.Set(1.5)
+	if err := d.setPenEnabled(red.Hex, false); err != nil {
+		t.Fatal(err)
+	}
+	d.settleSheet(t)
+	v = d.preview.Peek()
+	if d.multiColor.Peek() || v.Config.inks.pen(0).Hex != "#0000FF" || len(v.Paths) != 4 || d.penHeightsConfirmed.Peek() || d.contactZ.Peek() >= 0 {
+		t.Fatal("single blue pen inherited assignments or confirmation")
+	}
+	batches, err := job.colorBatches()
+	if err != nil || len(batches) != 2 || batches[0].pen() != red || batches[1].pen() != initialColors[2] {
+		t.Fatal("switch changed frozen batches", err)
+	}
+	if err := d.setPenEnabled(red.Hex, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.setPenEnabled("#0000FF", false); err != nil {
+		t.Fatal(err)
+	}
+	d.settleSheet(t)
+	withStoredCalibration(t, func(a *appState, _ *ui.Tester) {
+		cfg := a.plotConfig()
+		if len(cfg.inks.colors) != 1 || cfg.inks.pen(0) != red || cfg.Pressure.Count != 2 || cfg.Pressure.Widths[0] != .55 || !slices.Equal(a.inks.Peek().rules, m.rules) || a.penHeightsConfirmed.Peek() {
+			t.Fatal("restart lost active red pressure, saved ranges or reset semantics", cfg.inks.colors, cfg.Pressure)
+		}
+	})
+	if d.packets.Len() != 0 {
+		t.Fatal("switches moved printer")
 	}
 }
 
@@ -277,8 +358,8 @@ func TestColorPalettePersistence(t *testing.T) {
 		t.Fatal("color change lost a profile or mutated the old palette")
 	}
 	if got := newInkState().inks.Peek(); got.pen(0) != m.pen(0) || got.profiles["#008800"] != updated ||
-		got.profiles["#CC66FF"] != p || len(got.rules) != 0 || got.palette != nil {
-		t.Fatal("rules persisted or palette lost")
+		got.profiles["#CC66FF"] != p || !slices.Equal(got.rules, m.rules) || got.palette.match(tracePixel{}) != 1 {
+		t.Fatal("palette or renamed pen's range lost")
 	}
 	a.clearInks()
 	if err := a.savePen("删除", penColor{}, penProfile{}); err != nil {
@@ -415,7 +496,7 @@ func TestInkPaletteMigrationAndRules(t *testing.T) {
 
 func TestInkSVGContourEditingAndFinalOutput(t *testing.T) {
 	a, tt, _, settle := previewEditor(t)
-	a.multiColor.Set(true)
+	setTestPens(a)
 	a.showContours.Set(true)
 	a.inks.Set(&inkMapping{colors: initialColors, contourHex: "#0000FF"})
 	src := newSVGPreviewImage(svgArtwork{Width: 10, Height: 10, Paths: [][]point{
@@ -493,7 +574,7 @@ func TestPenArtworkPressureAndPalette(t *testing.T) {
 	for i, gray := range []uint8{35, 175} {
 		draw.Draw(img, image.Rect(i*60+5, 5, i*60+55, 55), image.NewUniform(color.Gray{Y: gray}), image.Point{}, draw.Src)
 	}
-	a.multiColor.Set(true)
+	setTestPens(a)
 	a.finishImport(0, "灰阶.png", img, nil)
 	a.imageX.Set(40)
 	a.imageY.Set(60)

@@ -1148,7 +1148,12 @@ func TestNativeViewLayerWorkspace(t *testing.T) {
 						t.Fatal("toolbar overflow", label, r, before)
 					}
 				}
-				tt.Scroll(ui.Point{X: 60, Y: 400}, 0, 360)
+				// Place the preprocessing section in view regardless of primary-layer controls.
+				pin, ok := tt.Find("锁定彩色预览")
+				if !ok {
+					t.Fatal("missing preprocessing section")
+				}
+				tt.Scroll(ui.Point{X: 60, Y: 400}, 0, pin.Y-240)
 				prev := bounds("锁定彩色预览")
 				for _, label := range []string{"亮度", "对比度", "Gamma（中间调）", "保边降噪", "细节锐化"} {
 					slider, ok := tt.AccessByRole(ui.RoleSlider, label)

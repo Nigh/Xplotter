@@ -68,16 +68,68 @@ func TestNativeViewPenAndColors(t *testing.T) {
 			if !tt.HasText("手动输入笔压") || tt.HasText("笔型") || tt.HasText("画纸调平与接触高度") {
 				t.Fatal("unexpected pen menu", tt.Texts())
 			}
+			const blue = "启用画笔 蓝 #0000FF"
+			const red = "启用画笔 红 #FF0000"
+			panelClick("启用画笔 黑 #000000")
+			if !a.inks.Peek().enabled("#000000") || a.inkError.Peek() == "" || !tt.HasText(a.inkError.Peek()) {
+				t.Fatal("last pen was not protected", tt.Texts())
+			}
 			panelClick("选用画笔 蓝 #0000FF")
+			if a.multiColor.Peek() || a.inks.Peek().enabled("#0000FF") {
+				t.Fatal("editing enabled an inactive pen")
+			}
+			panelClick(red)
+			if !a.multiColor.Peek() || a.inkTarget.Peek() != "#0000FF" || a.penHex.Peek() != "#0000FF" {
+				t.Fatal("switch changed the pen being edited")
+			}
 			panelClick("添加挡位")
 			fill("第 2 挡下压量", "0.100")
 			click("保存画笔")
 			click("图像处理")
-			click("轮廓与排线分笔")
+			click("画笔分配")
 			tt.Advance(250 * time.Millisecond)
-			panelClick("多色绘制")
-			if !a.multiColor.Peek() {
-				t.Fatal("color switch did not activate")
+			panelClick(red)
+			if a.multiColor.Peek() || !tt.HasText("已启用 1 支 · 单色绘制") {
+				t.Fatal("pen panels disagree on enabled pens", tt.Texts())
+			}
+			panelClick("选用画笔 蓝 #0000FF")
+			panelClick("添加颜色范围")
+			panelClick("保存范围")
+			panelClick("添加颜色范围")
+			rejected("与第 1 个 HSL 范围重叠（蓝 #0000FF）")
+			panelClick("选择范围画笔")
+			click("红 #FF0000")
+			if b, ok := tt.AccessByRole(ui.RoleButton, "保存范围"); !ok || b.Disabled || tt.HasText("斜纹不可选") {
+				t.Fatal("inactive pen still blocks another pen's range", tt.Texts())
+			}
+			panelClick("保存范围")
+			panelClick(blue)
+			panelClick(red)
+			if a.inks.Peek().enabled("#FF0000") || !tt.HasText("范围 2（红 #FF0000）与第 1 个 HSL 范围重叠（蓝 #0000FF）") || !tt.HasText(a.inkError.Peek()) {
+				t.Fatal("switch accepted overlapping pens or hid error", tt.Texts())
+			}
+			saved := func() *inkMapping {
+				t.Helper()
+				m, err := loadPenColors()
+				if err != nil {
+					t.Fatal(err)
+				}
+				return m
+			}
+			if m := saved(); m.enabled("#FF0000") || !m.enabled("#0000FF") || len(m.rules) != 2 || m.rules[1].hex != "#FF0000" {
+				t.Fatal("failed toggle changed saved assignments", m.rules)
+			}
+			panelClick("删除第 2 个范围")
+			if m := saved(); len(m.rules) != 1 || m.rules[0].hex != "#0000FF" {
+				t.Fatal("deletion did not persist", m.rules)
+			}
+			panelClick("清除当前笔分配")
+			if m := saved(); len(m.rules) != 0 {
+				t.Fatal("clearing pen did not persist", m.rules)
+			}
+			panelClick(red)
+			if !tt.HasText("已启用 3 支 · 多色绘制") || a.inkError.Peek() != "" {
+				t.Fatal("resolved pen conflict not reflected", tt.Texts())
 			}
 			a.penWidth.Set(1.1)
 			a.finishImport(0, "轮廓.svg", newSVGPreviewImage(svgArtwork{
@@ -113,11 +165,11 @@ func TestNativeViewPenAndColors(t *testing.T) {
 			a.imageY.Set(98)
 			a.imageScale.Set(180)
 			settle()
-			panelClick("添加排线范围")
-			panelClick("排线第 1 挡")
+			panelClick("添加颜色范围")
+			panelClick("范围第 1 挡")
 			rejected("至少选择一个")
-			panelClick("排线第 1 挡")
-			panelClick("排线第 2 挡")
+			panelClick("范围第 1 挡")
+			panelClick("范围第 2 挡")
 			fill("色相起点", "360")
 			rejected("0–359°")
 			fill("色相起点", "350")
@@ -130,8 +182,8 @@ func TestNativeViewPenAndColors(t *testing.T) {
 			if rules := a.inks.Peek().rules; len(rules) != 1 || rules[0] != want {
 				t.Fatal("wrong crossing range or levels", rules)
 			}
-			panelClick("添加排线范围")
-			rejected("与第 1 个 HSL 范围重叠")
+			panelClick("添加颜色范围")
+			rejected("与第 1 个 HSL 范围重叠（蓝 #0000FF）")
 			fill("色相起点", "10")
 			fill("色相终点", "350")
 			panelClick("保存范围")
@@ -140,10 +192,10 @@ func TestNativeViewPenAndColors(t *testing.T) {
 				t.Fatal("adjacent ranges cannot share a pen", rules)
 			}
 			panelClick("编辑第 2 个范围")
-			panelClick("选择排线画笔")
+			panelClick("选择范围画笔")
 			click("红 #FF0000")
 			fill("色相起点", "9")
-			rejected("与第 1 个 HSL 范围重叠")
+			rejected("与第 1 个 HSL 范围重叠（蓝 #0000FF）")
 			if a.inks.Peek().rules[1].hex != want.hex {
 				t.Fatal("invalid edit changed the applied pen")
 			}
@@ -154,14 +206,14 @@ func TestNativeViewPenAndColors(t *testing.T) {
 			if rules := a.inks.Peek().rules; len(rules) != 2 || rules[0] != want || rules[1] != (hatchRule{bounds: hslRange{90, 160, 0, 100, 0, 100}, hex: "#FF0000", levels: 1}) {
 				t.Fatal("editing one range changed the wrong assignment", rules)
 			}
-			panelClick("添加排线范围")
+			panelClick("添加颜色范围")
 			fill("色相起点", "180")
 			fill("色相终点", "240")
 			panelClick("保存范围")
 			settle()
 			panelClick("删除第 3 个范围")
 			settle()
-			if len(a.inks.Peek().rules) != 2 {
+			if m := saved(); len(m.rules) != 2 || m.rules[0] != want || m.rules[1] != a.inks.Peek().rules[1] {
 				t.Fatal("range not deleted")
 			}
 			click("最终效果预览")
@@ -254,7 +306,7 @@ func TestNativeViewPenAndColors(t *testing.T) {
 			}
 			panelClick("清空分配")
 			settle()
-			if len(a.inks.Peek().rules) != 0 || len(a.previewPens.Peek()) != 1 {
+			if len(saved().rules) != 0 || len(a.inks.Peek().rules) != 0 || len(a.previewPens.Peek()) != 1 {
 				t.Fatal("unmatched colors still produce hatch passes", a.drawingOrder())
 			}
 		})

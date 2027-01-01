@@ -130,6 +130,68 @@ func TestPreprocessProtectBWPaths(t *testing.T) {
 	}
 }
 
+func TestOriginalResolution(t *testing.T) {
+	img := image.NewNRGBA(image.Rect(0, 0, 4800, 48))
+	for x := 100; x < 4700; x++ {
+		img.SetNRGBA(x, 20, color.NRGBA{R: 255, A: 255})
+		img.SetNRGBA(x, 23, color.NRGBA{B: 255, A: 255})
+	}
+	opt := traceTestOptions(modeAnimeSkeleton)
+	opt.WidthMM, opt.HeightMM, opt.PenWidthMM = 100, 1, 2
+	opt.Preprocess.Denoise = 0
+	var cache scaleCache
+	for _, original := range []bool{false, true, false} {
+		opt.OriginalResolution = original
+		if _, err := cache.trace(t.Context(), img, opt, nil); err != nil {
+			t.Fatal(err)
+		}
+		want := 384
+		if original {
+			want = 4800
+		}
+		if cache.scaled.Bounds().Dx() != want || (cache.scaled == img) != original {
+			t.Fatal("sampling grid", original, cache.scaled.Bounds())
+		}
+	}
+	opt.OriginalResolution = true
+	if traceSide(image.Rect(0, 0, 5000, 5000), opt) != 5000 {
+		t.Fatal("automatic pixel budget applied to original")
+	}
+	scene := sceneFor([]artworkLayer{
+		{src: image.NewGray(image.Rect(0, 0, 48, 12)), w: 12, h: 3},
+		{src: image.NewNRGBA(image.Rect(0, 0, 40, 80)), w: 8, h: 4, x: 6, pre: preprocessOptions{RotateSteps: 1}},
+	})
+	raster, _, err := scene.compose(t.Context(), opt, 0, 4096)
+	if err != nil || raster.Bounds() != image.Rect(0, 0, 140, 40) {
+		t.Fatal("rotated native composite", err, raster)
+	}
+	scene.layers[1].w, scene.layers[1].h = .01, .005
+	if raster, _, err := scene.compose(t.Context(), opt, 0, 4096); err == nil || raster != nil {
+		t.Fatal("oversize grid silently reduced")
+	}
+	d := sheetWorkspace(t, nil)
+	d.finishImport(0, "lines.png", img, nil)
+	d.setLineArt(true)
+	d.denoise.Set(0)
+	d.penWidth.Set(2)
+	d.imageScale.Set(100)
+	d.openPen.Set(true)
+	d.settleSheet(t)
+	if len(d.preview.Peek().Paths) != 1 {
+		t.Fatal("expected merged automatic lines", len(d.preview.Peek().Paths))
+	}
+	clickHSLPanel(t, d.tt, "按原分辨率处理")
+	d.settleSheet(t)
+	if len(d.preview.Peek().Paths) != 2 || d.imageInfo.Peek() != "原分辨率处理 · 4800 × 48 px" {
+		t.Fatal("missing native detail", len(d.preview.Peek().Paths), d.imageInfo.Peek())
+	}
+	clickHSLPanel(t, d.tt, "按原分辨率处理")
+	d.settleSheet(t)
+	if len(d.preview.Peek().Paths) != 1 || d.packets.Len() != 0 {
+		t.Fatal("automatic sampling not restored")
+	}
+}
+
 func TestCompositeRotatedThinLine(t *testing.T) {
 	for _, tc := range []struct {
 		mode   traceMode
