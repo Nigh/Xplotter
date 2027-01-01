@@ -32,6 +32,14 @@ func TestWideGaussianImpulse(t *testing.T) {
 	}
 }
 
+func TestWideGaussianOriginalBudget(t *testing.T) {
+	// A shallow panorama can require a much larger ring than the image.
+	src := make([]float64, 200000)
+	if _, err := separableGaussian(t.Context(), src, len(src), 1, 200); err == nil {
+		t.Fatal("unbounded panorama blur")
+	}
+}
+
 func TestWideGaussianClampsShortAxes(t *testing.T) {
 	src := []float64{10, 40, 60, 90}
 	row, err := separableGaussian(t.Context(), src, len(src), 1, 7)

@@ -425,8 +425,9 @@ func (a *appState) confirmProbe() {
 	// Let the lift and profile watchers settle before accepting the explicit
 	// confirmation. A concurrent physical change must still invalidate it.
 	kind, level, depths := a.penKind.Peek(), a.level.Peek(), a.appliedDepths.Peek()
+	pen := a.singleInk.Peek()
 	a.ctx.Post(func() {
-		if a.level.Peek() == level && a.appliedDepths.Peek() == depths && a.homed.Peek() && a.surfaceReady.Peek() && a.penKind.Peek() == kind &&
+		if a.singleInk.Peek() == pen && a.level.Peek() == level && a.appliedDepths.Peek() == depths && a.homed.Peek() && a.surfaceReady.Peek() && a.penKind.Peek() == kind &&
 			a.centerContactZ.Peek() == base && !a.scanning.Peek() && a.pressureProblem() == "" {
 			a.penHeightsConfirmed.Set(true)
 			a.status.Set("接触 Z 与笔高已确认。同笔、同纸厚换纸无需重标")

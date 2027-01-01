@@ -55,8 +55,11 @@ func decodeTraceImage(src io.Reader) (image.Image, error) {
 
 // Sample five pixels across the nib; keep enough pixels for small curves.
 func traceSide(b image.Rectangle, opt traceOptions) int {
-	opt = opt.withDefaults()
 	side := max(b.Dx(), b.Dy())
+	if opt.OriginalResolution {
+		return side
+	}
+	opt = opt.withDefaults()
 	target := max(opt.WidthMM, opt.HeightMM) * 5 / opt.PenWidthMM
 	// Bound simultaneous gradient, Gaussian and path buffers on square images.
 	limit := math.Sqrt(10_000_000 * float64(side) / float64(min(b.Dx(), b.Dy())))
@@ -231,7 +234,7 @@ func (cache *scaleCache) traceArtwork(ctx context.Context, src image.Image, opt 
 		}
 	}
 	paths := tracePaths(ctx, mask, r.w, r.h, opt.WidthMM, opt.HeightMM)
-	paths, err = assemblePolylines(ctx, paths, min(join, opt.PenWidthMM*.35))
+	paths, err = assemblePolylines(ctx, paths, min(join, opt.PenWidthMM*.35), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -613,6 +616,10 @@ var thinPhases = func() (table [256]uint8) {
 }()
 
 func thin(ctx context.Context, m []bool, w, h int) error {
+	return thinMask(ctx, m, w, h, &thinPhases)
+}
+
+func thinMask(ctx context.Context, m []bool, w, h int, phases *[256]uint8) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -627,10 +634,10 @@ func thin(ctx context.Context, m []bool, w, h int) error {
 				pattern |= 1 << k
 			}
 		}
-		switch phases := thinPhases[pattern]; {
-		case phases&phase != 0:
+		switch allowed := phases[pattern]; {
+		case allowed&phase != 0:
 			remove = append(remove, int32(i))
-		case phases != 0:
+		case allowed != 0:
 			// The other phase may delete this pixel even if no neighbor changes.
 			active = append(active, int32(i))
 		default:
@@ -714,6 +721,11 @@ func sketchEdges(ctx context.Context, r traceRaster, threshold, white float64) [
 		}
 		top, mid, bot = mid, bot, top
 	}
+	return rgbEdges(ctx, pixels, w, h, threshold)
+}
+
+// Keep chromatic boundaries even when the two sides have equal luminance.
+func rgbEdges(ctx context.Context, pixels []tracePixel, w, h int, threshold float64) []bool {
 	mag, gxAll, gyAll := make([]float64, w*h), make([]int16, w*h), make([]int16, w*h)
 	for y := 1; y < h-1; y++ {
 		if y&31 == 0 && ctx.Err() != nil {
@@ -832,6 +844,10 @@ func gradientEdges(ctx context.Context, w, h int, mag []float64, gx, gy []int16,
 }
 
 func tracePaths(ctx context.Context, mask []bool, w, h int, widthMM, heightMM float64) [][]point {
+	return traceSkeleton(ctx, mask, w, h, widthMM, heightMM, nil)
+}
+
+func traceSkeleton(ctx context.Context, mask []bool, w, h int, widthMM, heightMM float64, junctions penJunctions) [][]point {
 	// Each bit is an unvisited neighbor. Opposite directions sum to 7.
 	offset := [8]int{-w - 1, -w, -w + 1, -1, 1, w - 1, w, w + 1}
 	edges := make([]uint8, len(mask))
@@ -859,6 +875,9 @@ func tracePaths(ctx context.Context, mask []bool, w, h int, widthMM, heightMM fl
 			ends = append(ends, i)
 		}
 	}
+	if junctions != nil {
+		junctions.pair(ctx, edges, offset, w)
+	}
 	var paths [][]point
 	pointAt := func(i int) point {
 		// Pixel centers match the bitmap and bilinear hatch sampling.
@@ -868,9 +887,9 @@ func tracePaths(ctx context.Context, mask []bool, w, h int, widthMM, heightMM fl
 		return point{x * widthMM / float64(w-2), heightMM - y*heightMM/float64(h-2)}
 	}
 	var ids []int
-	walk := func(start int) {
+	walk := func(start, d int) {
 		ids = append(ids[:0], start)
-		cur, d := start, bits.TrailingZeros8(edges[start])
+		cur := start
 		for {
 			if len(ids)&4095 == 0 && ctx.Err() != nil {
 				return
@@ -882,6 +901,14 @@ func tracePaths(ctx context.Context, mask []bool, w, h int, widthMM, heightMM fl
 			available := edges[cur]
 			if available == 0 {
 				break
+			}
+			if turn, ok := junctions[cur]; ok {
+				ids[len(ids)-1] = ^cur
+				d = int(turn[7-d])
+				if available&(1<<d) == 0 {
+					break
+				}
+				continue
 			}
 			if available&(available-1) == 0 {
 				d = bits.TrailingZeros8(available)
@@ -939,7 +966,27 @@ func tracePaths(ctx context.Context, mask []bool, w, h int, widthMM, heightMM fl
 			return paths
 		}
 		if edges[i] != 0 {
-			walk(i)
+			walk(i, bits.TrailingZeros8(edges[i]))
+		}
+	}
+	// A trail can start and end at junctions. Take free arms first so
+	// the remaining cycles can start at any pixel without being split.
+	if len(junctions) != 0 {
+		for i, e := range edges {
+			if i&8191 == 0 && ctx.Err() != nil {
+				return nil
+			}
+			if e == 0 {
+				continue
+			}
+			if turn, ok := junctions[i]; ok {
+				for e = edges[i]; e != 0; e &= e - 1 {
+					d := bits.TrailingZeros8(e)
+					if turn[d] == 8 && edges[i]&(1<<d) != 0 {
+						walk(i, d)
+					}
+				}
+			}
 		}
 	}
 	for i := range edges {
@@ -947,7 +994,7 @@ func tracePaths(ctx context.Context, mask []bool, w, h int, widthMM, heightMM fl
 			if ctx.Err() != nil {
 				return paths
 			}
-			walk(i)
+			walk(i, bits.TrailingZeros8(edges[i]))
 		}
 	}
 	return paths

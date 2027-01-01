@@ -66,7 +66,7 @@ func newColorDevice(t *testing.T) *colorDevice {
 	a.drawFeed.Set(1200)
 	a.travelFeed.Set(3000)
 	a.placementXY.Set(point{140, 130})
-	a.multiColor.Set(true)
+	setTestPens(a)
 	v := plotPreview{Config: defaultPlotConfig(), PenIndices: []int{0, 1, 2}}
 	v.Config.inks = a.inks.Peek()
 	for _, x := range []float64{120, 130, 140} {
@@ -594,7 +594,7 @@ func TestMultiColorFirstPenChangedByFinalOutput(t *testing.T) {
 	a.applyPrinterSnapshot(a.printer.Snapshot())
 	a.confirmHome()
 	a.surfaceReady.Set(true)
-	a.multiColor.Set(true)
+	setTestPens(a)
 	a.finishImport(0, "gray.png", image.NewGray(image.Rect(0, 0, 40, 40)), nil)
 	a.imageScale.Set(30)
 	a.imageX.Set(40)

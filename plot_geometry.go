@@ -58,8 +58,13 @@ func (v plotPreview) reusableGroups(cfg plotConfig, bounds rect, count int, byRe
 		cfg.OutlineFirst == old.OutlineFirst && cfg.inks == old.inks
 }
 
-func (g placedGeometry) matches(part plotComponent) bool {
+func (g placedGeometry) matches(part plotComponent, cfg plotConfig) bool {
 	prev := g.preview.Config
+	// Only bitmap line art uses physical nib widths to trim paths.
+	if (prev.inks != cfg.inks || prev.Pressure.Widths != cfg.Pressure.Widths) &&
+		part.scene.isLineArt() && svgArtworkFromImage(part.scene.layers[0].src) == nil {
+		return false
+	}
 	return g.trace == part.trace && math.Abs(prev.ImageWidth-part.frame.w) <= 1e-9 && math.Abs(prev.ImageHeight-part.frame.h) <= 1e-9
 }
 
@@ -101,6 +106,41 @@ func (l *localGeometry) pathInks(part plotComponent, cfg plotConfig) ([]int, []f
 			heights[i] = cfg.pressureZ(level)
 		}
 	}
+	lineArt := part.scene.isLineArt()
+	inks := part.trace.inks
+	type hatch struct {
+		pen    int
+		levels [4]int
+	}
+	var byRule []hatch
+	if m != nil && (lineArt || inks != nil && len(l.paths) > l.contours) {
+		byRule = make([]hatch, len(m.rules))
+		for i, rule := range m.rules {
+			pen, n := m.index(rule.hex), m.levelCount(rule.hex)
+			if pen < 0 || n > bands || rule.levels == 0 || rule.levels>>n != 0 {
+				return nil, nil, errPenAssignment
+			}
+			byRule[i] = hatch{pen, rule.pressureMap(n, bands)}
+		}
+	}
+	if lineArt {
+		for i := range l.contours {
+			ink := part.trace.lineInks[l.sourceContour(i)]
+			if int(ink.band) >= bands || ink.rule < 0 || ink.rule > len(byRule) {
+				return nil, nil, errPenAssignment
+			}
+			if ink.rule == 0 {
+				if len(byRule) != 0 || m != nil && len(m.colors) != 1 {
+					return nil, nil, errPenAssignment
+				}
+				assign(i, 0, int(ink.band))
+			} else {
+				r := byRule[ink.rule-1]
+				assign(i, r.pen, r.levels[ink.band])
+			}
+		}
+		return pens, heights, nil
+	}
 	if m != nil && l.contours > 0 && (m.contourHex != "" || len(m.contours) != 0) {
 		type stroke struct{ pen, band int }
 		contour := func(hex string, level int) stroke {
@@ -134,7 +174,6 @@ func (l *localGeometry) pathInks(part plotComponent, cfg plotConfig) ([]int, []f
 			assign(i, s.pen, s.band)
 		}
 	}
-	inks := part.trace.inks
 	if m == nil || inks == nil || len(l.paths) == l.contours {
 		for i, level := range l.levels {
 			assign(l.contours+i, 0, int(level))
@@ -143,18 +182,6 @@ func (l *localGeometry) pathInks(part plotComponent, cfg plotConfig) ([]int, []f
 	}
 	if len(l.ids) != len(l.paths)-l.contours {
 		return nil, nil, errPenAssignment
-	}
-	type hatch struct {
-		pen    int
-		levels [4]int
-	}
-	byRule := make([]hatch, len(m.rules))
-	for i, rule := range m.rules {
-		pen, n := m.index(rule.hex), m.levelCount(rule.hex)
-		if pen < 0 || n > bands || rule.levels == 0 || rule.levels>>n != 0 {
-			return nil, nil, errPenAssignment
-		}
-		byRule[i] = hatch{pen, rule.pressureMap(n, bands)}
 	}
 	for i, id := range l.ids {
 		if id <= 0 || id >= len(inks.rules) || inks.rules[id] <= 0 || inks.rules[id] > len(byRule) {
@@ -185,7 +212,7 @@ func (v plotPreview) canPlace(parts []plotComponent, cfg plotConfig, byRegion bo
 	for i, part := range parts {
 		f, group := part.frame, cached[i]
 		origin := point{f.x + offset.x, f.y + offset.y}
-		if !finite(origin.x) || !finite(origin.y) || !group.matches(part) || !group.sameInkLayers(part, cfg.inks) ||
+		if !finite(origin.x) || !finite(origin.y) || !group.matches(part, cfg) || !group.sameInkLayers(part, cfg.inks) ||
 			group.origin != origin && !group.canTranslate(origin, bounds, f) {
 			return false
 		}
@@ -226,7 +253,7 @@ func prepareComponents(ctx context.Context, parts []plotComponent, cfg plotConfi
 		match := -1
 		for k := range cached {
 			j := (i + k) % len(cached)
-			if cached[j].matches(part) {
+			if cached[j].matches(part, cfg) {
 				match = j
 				break
 			}
@@ -250,7 +277,7 @@ func prepareComponents(ctx context.Context, parts []plotComponent, cfg plotConfi
 		}
 		if group.local == nil {
 			samePens = false
-			group.trace, group.origin = part.trace, origin
+			group.trace, group.origin, group.scene = part.trace, origin, part.scene
 			if err := group.prepare(ctx, f, cfg, bounds); err != nil {
 				return plotPreview{}, err
 			}
@@ -328,6 +355,9 @@ func (g placedGeometry) canTranslate(origin point, bounds rect, frame artworkLay
 
 func (g *placedGeometry) prepare(ctx context.Context, frame artworkLayer, cfg plotConfig, bounds rect) error {
 	t := g.trace
+	if g.scene.isLineArt() && (len(t.lineInks) != t.ContourCount || t.ContourCount != len(t.Paths)) {
+		return errPenAssignment
+	}
 	if t.ContourCount < 0 || t.ContourCount > len(t.Paths) {
 		return errors.New("invalid contour path count")
 	}
@@ -348,6 +378,12 @@ func (g *placedGeometry) prepare(ctx context.Context, frame artworkLayer, cfg pl
 	// translated cache hit must agree even at a curve simplification threshold.
 	b := localBounds(bounds, g.origin)
 	tolerance := math.Min(cfg.PenWidth/4, cfg.ArcTolerance/2)
+	// Bitmap line art is already filtered by connected ink, before
+	// splitting paths at pressure changes. Only recheck clipped strokes.
+	rasterLines := g.scene.isLineArt() && svgArtworkFromImage(g.scene.layers[0].src) == nil
+	if rasterLines {
+		tolerance = 0
+	}
 	for i, line := range t.Paths {
 		if len(line) < 2 {
 			continue
@@ -398,7 +434,7 @@ func (g *placedGeometry) prepare(ctx context.Context, frame artworkLayer, cfg pl
 			g.preview.OutOfBoundsHatches = append(g.preview.OutOfBoundsHatches, outside...)
 		}
 		for _, stroke := range inside {
-			if !reachesLength(stroke, cfg.MinStrokeMM) {
+			if (!rasterLines || len(outside) > 0) && !reachesLength(stroke, cfg.MinStrokeMM) {
 				continue
 			}
 			l.paths = append(l.paths, stroke)
@@ -427,6 +463,11 @@ func (g *placedGeometry) prepare(ctx context.Context, frame artworkLayer, cfg pl
 				l.ids = append(l.ids, t.ids[i-t.ContourCount])
 				l.isolated = append(l.isolated, len(outside) > 0 && !parallelHatches(line, stroke))
 			}
+		}
+	}
+	if rasterLines && cfg.inks != nil && len(cfg.inks.colors) > 1 {
+		if err := g.separateNibTracks(ctx, cfg); err != nil {
+			return err
 		}
 	}
 	g.preview.SegmentsAfter = g.preview.SegmentsBefore
@@ -575,6 +616,10 @@ func (g *plotGeometry) applyOrder(ctx context.Context, cfg plotConfig, dirty boo
 // can split at different samples, so negating the sweep would be incorrect.
 func (g *placedGeometry) orient(ctx context.Context, c, h int, reversed []bool, bounds rect, stats *geometryStats) error {
 	l, p := g.local, &g.preview
+	tolerance := p.Config.ArcTolerance
+	if g.scene.isLineArt() && svgArtworkFromImage(g.scene.layers[0].src) == nil {
+		tolerance = g.lineArcTolerance(p.Config)
+	}
 	fresh := l.arcs == nil
 	if fresh {
 		l.arcs = make([][]fittedArc, len(l.paths))
@@ -620,7 +665,7 @@ func (g *placedGeometry) orient(ctx context.Context, c, h int, reversed []bool, 
 		if stats != nil {
 			stats.fit++
 		}
-		arcs, err := fitBoundedArcs(ctx, l.paths[i], p.Config.ArcTolerance, bounds, &l.limited)
+		arcs, err := fitBoundedArcs(ctx, l.paths[i], tolerance, bounds, &l.limited)
 		if err != nil {
 			return err
 		}

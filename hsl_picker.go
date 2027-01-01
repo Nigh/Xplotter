@@ -72,6 +72,7 @@ func (d *hslEditor) forgetSamples() {
 }
 
 func (d *hslEditor) undoPick() {
+	d.blocked.Set(-1)
 	p := &d.picker
 	i := len(p.history) - 1
 	if i < 0 {
@@ -100,19 +101,92 @@ func (src *hslSource) uv(q ui.Point) point {
 	return point{float64(q.X-src.box.X) / float64(src.box.W), float64(q.Y-src.box.Y) / float64(src.box.H)}
 }
 
+// Include points exactly five pixels away after normalized-space roundoff.
+const strokePickLimit2 = 5*5 + 1e-9
+
 func (src *hslSource) swatch(q ui.Point) hslSwatch {
 	if !src.visible.Contains(q) {
 		return hslSwatch{}
 	}
 	uv := src.uv(q)
-	rgb, _, x, _ := src.layers.at(uv.x, uv.y)
-	return hslSwatch{rgb, x >= 0}
+	if src.svg != nil {
+		var best hslSwatch
+		limit := float64(strokePickLimit2)
+		src.nearStrokes(uv, uv, func(rgb tracePixel, d float64) {
+			if d <= limit {
+				best, limit = hslSwatch{rgb, true}, d
+			}
+		})
+		return best
+	}
+	return src.pixel(uv.x, uv.y)
+}
+
+// Undo the rotation, keeping distances in screen pixels on both axes.
+func (src *hslSource) nearStrokes(from, to point, visit func(tracePixel, float64)) {
+	steps := src.frame.pre.RotateSteps
+	w, h := float64(src.box.W), float64(src.box.H)
+	if steps&1 != 0 {
+		w, h = h, w
+	}
+	screen := func(p point) point {
+		u, v := rotateInkPoint(p.x, p.y, -steps)
+		return point{u * w, v * h}
+	}
+	a, b := screen(from), screen(to)
+	art := src.svg
+	sx, sy := w/art.Width, h/art.Height
+	for i, path := range art.Paths {
+		rgb, ok := art.stroke(i)
+		if !ok || len(path) < 2 {
+			continue
+		}
+		best := math.Inf(1)
+		prev := point{path[0].x * sx, path[0].y * sy}
+		for _, q := range path[1:] {
+			next := point{q.x * sx, q.y * sy}
+			best = min(best, strokeDistanceSquared(a, b, prev, next))
+			if best == 0 || a != b && best <= strokePickLimit2 {
+				break
+			}
+			prev = next
+		}
+		if best <= strokePickLimit2 {
+			visit(rgb, best)
+		}
+	}
+}
+
+func strokeDistanceSquared(a, b, c, d point) float64 {
+	if a == b {
+		return segmentDistanceSquared(a, c, d)
+	}
+	cross := func(p, q, r point) float64 { return (q.x-p.x)*(r.y-p.y) - (q.y-p.y)*(r.x-p.x) }
+	if cross(a, b, c)*cross(a, b, d) < 0 && cross(c, d, a)*cross(c, d, b) < 0 {
+		return 0
+	}
+	return min(segmentDistanceSquared(a, c, d), segmentDistanceSquared(b, c, d), segmentDistanceSquared(c, a, b), segmentDistanceSquared(d, a, b))
 }
 
 // The native pointer stream may coalesce a whole drag into one move. Walk
 // the intervals between source pixel boundaries, including those of rotated
 // and overlapping layers. Sample their composite, never the displayed mask.
 func (src *hslSource) along(from, to point, add func(tracePixel)) {
+	if src.svg != nil {
+		src.nearStrokes(from, to, func(rgb tracePixel, _ float64) { add(rgb) })
+		return
+	}
+	src.layers.walkPixels(from, to, func(u, v, span float64) bool {
+		if c := src.pixel(u, v); c.valid {
+			add(c.rgb)
+		}
+		return true
+	})
+}
+
+// Visit every source cell crossed by the segment. span is its fraction of
+// the segment, not a sample count: even grazing a corner can change ink.
+func (layers inkLayers) walkPixels(from, to point, visit func(u, v, span float64) bool) bool {
 	type crossing struct {
 		next, step float64
 		remaining  int
@@ -134,8 +208,8 @@ func (src *hslSource) along(from, to point, add func(tracePixel)) {
 		}
 	}
 	dx, dy := to.x-from.x, to.y-from.y
-	for _, l := range src.layers {
-		if len(src.layers) > 1 {
+	for _, l := range layers {
+		if len(layers) > 1 {
 			cover := rect{l.x / l.sx, l.y / l.sy, (l.x + 1) / l.sx, (l.y + 1) / l.sy}
 			if _, _, _, _, ok := clipSegment(from, to, cover); !ok {
 				continue
@@ -154,9 +228,8 @@ func (src *hslSource) along(from, to point, add func(tracePixel)) {
 			end = min(end, a.next)
 		}
 		mid := (t + end) * .5
-		rgb, _, x, _ := src.layers.at(from.x+dx*mid, from.y+dy*mid)
-		if x >= 0 {
-			add(rgb)
+		if !visit(from.x+dx*mid, from.y+dy*mid, end-t) {
+			return false
 		}
 		for i := range axes {
 			a := &axes[i]
@@ -171,6 +244,7 @@ func (src *hslSource) along(from, to point, add func(tracePixel)) {
 		}
 		t = end
 	}
+	return true
 }
 
 func (a *appState) hoverHSL(x, y float32) {
@@ -201,6 +275,7 @@ func (a *appState) handleHSLPointer(ev ui.PointerEvent) {
 		return
 	}
 	if ev.Kind == ui.PointerPress {
+		d.blocked.Set(-1)
 		p.last, p.down, p.picked = ev.Window, true, false
 		p.startMode = d.mode.Peek()
 	}
@@ -221,6 +296,13 @@ func (a *appState) handleHSLPointer(ev ui.PointerEvent) {
 	}
 	if p.picked {
 		b := p.samples.bounds()
+		if hit := a.inks.Peek().collision(d.index, b, d.hex.Peek()); hit >= 0 {
+			d.undoPick()
+			d.mode.Set(p.startMode)
+			d.blocked.Set(hit)
+			p.down, p.picked = false, false
+			return
+		}
 		d.showSelection()
 		d.setBounds(b)
 		if ev.Kind == ui.PointerRelease {

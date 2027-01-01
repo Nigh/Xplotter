@@ -21,9 +21,41 @@ type hatchRule struct {
 	levels uint8 // Bit 0 is the lightest physical level (第 1 挡).
 }
 
-// Only bounds participate in the trace cache key. Reassigning a pen or
-// changing its selected levels reuses the same islands and pressure bands.
-type hslPalette struct{ ranges []hslRange }
+// Hatching and SVG depend only on bounds. Bitmap line art also needs the
+// partition into physical pens, not their names, colors or selected levels.
+type hslPalette struct {
+	ranges []hslRange
+	groups []int32
+}
+
+// Number a pen by its first active range. Keep the plain palette when
+// every range has its own pen. Group labels reserve 0 and 1 for paper and
+// uncovered ink, as in lineSeparation.
+func (m *inkMapping) linePalette(previous *hslPalette) *hslPalette {
+	first := make(map[string]int32)
+	var groups []int32
+	for i, r := range m.rules {
+		id := int32(i + 2)
+		if owner, ok := first[r.hex]; ok {
+			if groups == nil {
+				groups = make([]int32, len(m.rules)+2)
+				for j := range groups {
+					groups[j] = int32(j)
+				}
+			}
+			groups[id] = owner
+		} else {
+			first[r.hex] = id
+		}
+	}
+	if groups == nil {
+		return m.palette
+	}
+	if previous != nil && slices.Equal(previous.groups, groups) && slices.Equal(previous.ranges, m.palette.ranges) {
+		return previous
+	}
+	return &hslPalette{ranges: m.palette.ranges, groups: groups}
+}
 
 var emptyHSL = &hslPalette{}
 
@@ -90,23 +122,64 @@ func (b hslRange) validate() error {
 	return nil
 }
 
+func (m *inkMapping) conflicts(hex, other string) bool {
+	return hex == other || m.enabled(hex) && m.enabled(other)
+}
+
+func (m *inkMapping) collision(index int, b hslRange, hex string) int {
+	for i, existing := range m.rules {
+		if i != index && m.conflicts(hex, existing.hex) && b.overlaps(existing.bounds) {
+			return i
+		}
+	}
+	return -1
+}
+
 func (m *inkMapping) checkRule(index int, rule hatchRule) error {
 	b := rule.bounds
 	if err := b.validate(); err != nil {
 		return err
 	}
-	if m.index(rule.hex) < 0 {
-		return errors.New("请选择排线画笔")
+	pen := m.index(rule.hex)
+	if pen < 0 {
+		return errors.New("请选择范围画笔")
 	}
 	if rule.levels == 0 || rule.levels>>m.levelCount(rule.hex) != 0 {
 		return errors.New("请至少选择一个有效的笔压挡位")
 	}
-	for i, existing := range m.rules {
-		if i != index && b.overlaps(existing.bounds) {
-			return fmt.Errorf("与第 %d 个 HSL 范围重叠，请调整范围", i+1)
+	if i := m.collision(index, b, rule.hex); i >= 0 {
+		if index < 0 {
+			index = len(m.rules)
+		}
+		other := m.pen(m.index(m.rules[i].hex))
+		return fmt.Errorf("范围 %d（%s）与第 %d 个 HSL 范围重叠（%s）", index+1, m.pen(pen).label(), i+1, other.label())
+	}
+	return nil
+}
+
+// Validate each pair once, using the same overlap policy as the editor.
+func (m *inkMapping) validateRules() error {
+	prefix := *m
+	for i, rule := range m.rules {
+		prefix.rules = m.rules[:i]
+		if err := prefix.checkRule(i, rule); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// Traces index only enabled rules. Labels refer to the full library.
+func (m *inkMapping) ruleNumber(n int) int {
+	for i, rule := range m.rules {
+		if m.enabled(rule.hex) {
+			n--
+			if n == 0 {
+				return i + 1
+			}
+		}
+	}
+	return 0
 }
 
 func (m *inkMapping) setRule(index int, rule hatchRule) error {

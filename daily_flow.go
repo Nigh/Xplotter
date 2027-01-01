@@ -193,6 +193,9 @@ func (a *appState) workStep() workStep {
 	case a.previewBusy.Get():
 		return workStep{"03  调图", "正在计算笔迹，可继续调整参数。", "分配画笔"}
 	case len(a.preview.Get().Paths) == 0:
+		if msg := a.emptyLineMessage(); msg != "" && a.preview.Get().OutSegments == 0 {
+			return workStep{"03  调图", msg, "分配画笔"}
+		}
 		return workStep{"03  调图", "没有可绘制的笔迹。请检查图层、尺寸和轮廓参数。", "画笔与轮廓"}
 	case a.drawingUnavailableReason() == "":
 		return workStep{"05  就绪", a.readyHint(), "查看并绘制"}
@@ -210,7 +213,7 @@ func (a *appState) readyHint() string {
 		p := a.measured.Get()
 		return fmt.Sprintf("已装 %s · 第 %d 框 · 中心接触 Z %.3f mm。每笔完成后回中。", p.pen().color.Name, p.slot+1, p.base)
 	}
-	return fmt.Sprintf("%s · 落笔 Z %.3f / 抬笔 Z %.3f mm · 同笔同纸厚无需重标。", a.inks.Get().pen(0).Name, a.penDownZ.Get(), a.penUpZ.Get())
+	return fmt.Sprintf("%s · 落笔 Z %.3f / 抬笔 Z %.3f mm · 同笔同纸厚无需重标。", a.singleInk.Get().pen(0).Name, a.penDownZ.Get(), a.penUpZ.Get())
 }
 
 func (a *appState) followStep() {
@@ -276,7 +279,7 @@ func workflowBar(a *appState) {
 				ui.Button("返回绘制").Disabled(a.calibrationLocked).OnClick(a.backToDrawing)
 			})
 		}, func() {
-			ui.Button("轮廓与排线分笔").OnClick(a.showPens)
+			ui.Button("画笔分配").OnClick(a.showPens)
 			ui.Show(func() bool { return step.Get().action != "换纸调高" }, func() {
 				ui.Button("换纸调高").Disabled(func() bool { return a.calibrationLocked() || a.previewBusy.Get() }).OnClick(a.reviewContact)
 			})

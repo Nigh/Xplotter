@@ -18,6 +18,7 @@ type artworkLayer struct {
 	pre        preprocessOptions
 	x, y, w, h float64
 	hidden     bool
+	lineArt    bool
 	border     imageBorder
 }
 
@@ -102,8 +103,8 @@ func (a *appState) activeLayer() artworkLayer {
 	l := a.placedLayer(a.currentPreprocess())
 	l.name = a.imageName.Get()
 	if len(a.layers) > 0 {
-		l.id = a.layers[a.selected.Get()].id
-		l.hidden = a.layers[a.selected.Get()].hidden
+		saved := a.layers[a.selected.Get()]
+		l.id, l.hidden, l.lineArt = saved.id, saved.hidden, saved.lineArt
 		l.border = a.border.Get()
 	}
 	return l
@@ -183,6 +184,45 @@ func (a *appState) deleteLayer() {
 	a.rotateSteps.Set(0)
 	a.layersChanged()
 }
+func (a *appState) hasLineArt() bool {
+	a.layerRevision.Get()
+	return slices.ContainsFunc(a.layers, func(l artworkLayer) bool { return !l.hidden && l.lineArt })
+}
+
+func (a *appState) primaryLineArt() bool {
+	a.layerRevision.Get()
+	return len(a.layers) > 0 && a.layers[a.selected.Get()].lineArt
+}
+
+func (a *appState) onlyLineArt() bool {
+	if !a.hasLineArt() {
+		return false
+	}
+	for i, l := range a.layers {
+		if i == a.selected.Get() {
+			l.border = a.border.Get()
+		}
+		if !l.hidden && (!l.lineArt || l.border.enabled) {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *appState) hasRegularRaster() bool {
+	a.layerRevision.Get()
+	if len(a.layers) == 0 {
+		return a.hasRaster()
+	}
+	return slices.ContainsFunc(a.layers, func(l artworkLayer) bool {
+		return !l.hidden && !l.lineArt && svgArtworkFromImage(l.src) == nil
+	})
+}
+
+func (scene *canvasScene) isLineArt() bool {
+	return scene != nil && len(scene.layers) == 1 && scene.layers[0].lineArt
+}
+
 func (a *appState) hasRaster() bool {
 	src := a.image.Get()
 	a.layerRevision.Get()
@@ -284,9 +324,27 @@ func (scene *canvasScene) compose(ctx context.Context, opt traceOptions, toleran
 // different import, and a full-size bitmap may bypass composition altogether.
 func (scene *canvasScene) composeLayers(ctx context.Context, opt traceOptions, tolerance float64, limit int, spans *[]vectorSpan) (image.Image, [][]point, error) {
 	f := scene.frame
-	size := image.Rect(0, 0, max(1, int(math.Round(4096*f.w/max(f.w, f.h)))), max(1, int(math.Round(4096*f.h/max(f.w, f.h)))))
-	side := min(limit, traceSide(size, opt))
-	scale := float64(side) / max(f.w, f.h)
+	var scale float64
+	if opt.OriginalResolution {
+		// Use the densest source grid so placement never shrinks a bitmap.
+		// Vector guides can extend the frame but have no raster density.
+		for _, l := range scene.layers {
+			if svgArtworkFromImage(l.src) != nil {
+				continue
+			}
+			b := l.src.Bounds()
+			w, h := rotatedDimensions(b.Dx(), b.Dy(), l.pre.RotateSteps)
+			scale = max(scale, float64(w)/l.w, float64(h)/l.h)
+		}
+		w, h := math.Max(1, math.Round(f.w*scale)), math.Max(1, math.Round(f.h*scale))
+		if !finiteTrace(w) || !finiteTrace(h) || w > traceMaxPixels/h {
+			return nil, nil, fmt.Errorf("原分辨率合成超过 %d 万像素，请调整图层尺寸或关闭「按原分辨率处理」", traceMaxPixels/10000)
+		}
+	} else {
+		size := image.Rect(0, 0, max(1, int(math.Round(4096*f.w/max(f.w, f.h)))), max(1, int(math.Round(4096*f.h/max(f.w, f.h)))))
+		side := min(limit, traceSide(size, opt))
+		scale = float64(side) / max(f.w, f.h)
+	}
 	px := func(v float64) int { return int(math.Round(v * scale)) }
 	var canvas *image.RGBA
 	var vectors [][]point
@@ -337,7 +395,11 @@ func (scene *canvasScene) composeLayers(ctx context.Context, opt traceOptions, t
 			}
 		} else {
 			scaled = image.NewNRGBA(image.Rect(0, 0, w, h))
-			draw.ApproxBiLinear.Scale(scaled, scaled.Bounds(), l.src, b, draw.Src, nil)
+			if b.Dx() == w && b.Dy() == h {
+				draw.Draw(scaled, scaled.Bounds(), l.src, b.Min, draw.Src)
+			} else {
+				draw.ApproxBiLinear.Scale(scaled, scaled.Bounds(), l.src, b, draw.Src, nil)
+			}
 		}
 		rotated, err := rotateImage90(ctx, scaled, l.pre.RotateSteps)
 		if err != nil {

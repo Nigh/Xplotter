@@ -54,6 +54,23 @@ func (a *appState) toggleLayer(i int) {
 	a.activateLayer(primary)
 }
 
+func (a *appState) setLineArt(enabled bool) {
+	if len(a.layers) == 0 || a.layersLocked() {
+		return
+	}
+	l := &a.layers[a.selected.Peek()]
+	if isRectangle(l.src) || l.lineArt == enabled {
+		return
+	}
+	a.finishImageDrag(false)
+	a.saveLayer()
+	l.lineArt = enabled
+	a.inkInfo.Set("")
+	a.clipApproved.Set(false)
+	a.outputReady = false
+	a.layersChanged()
+}
+
 func (a *appState) toggleHidden(i int) {
 	if a.layersLocked() {
 		return
@@ -179,9 +196,9 @@ func (a *appState) displayLayer(i int) artworkLayer {
 }
 
 type layerRow struct {
-	index                     int
-	name                      string
-	selected, primary, hidden bool
+	index                              int
+	name                               string
+	selected, primary, hidden, lineArt bool
 }
 
 func layerControls(a *appState) {
@@ -197,7 +214,7 @@ func layerControls(a *appState) {
 				n := count()
 				items := make([]layerRow, n)
 				for i, l := range a.layers {
-					items[n-1-i] = layerRow{i, l.name, a.selection[i], i == a.selected.Peek(), l.hidden}
+					items[n-1-i] = layerRow{i, l.name, a.selection[i], i == a.selected.Peek(), l.hidden, l.lineArt}
 				}
 				return items
 			}
@@ -227,6 +244,9 @@ func layerControls(a *appState) {
 						Tooltip(l.name).Disabled(a.layersLocked).OnClick(func() { a.selectLayer(l.index) }).Children(func() {
 						ui.Text(l.name).Style(s.MinWidth(0), s.FontSize(13), s.MaxLines(1), s.Ellipsis("…"))
 					})
+					if l.lineArt {
+						ui.Text("线稿").Style(hintStyle, s.NoShrink(true))
+					}
 					if l.primary {
 						ui.Box().Style(s.Width(3), s.Height(18), s.Background(s.LightDark(s.Palette.Accent, s.Palette.AccentHover)))
 						ui.Text("主选").Style(checkboxLabelStyle, s.FontWeight(s.Semibold))

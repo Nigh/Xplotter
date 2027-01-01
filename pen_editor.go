@@ -156,13 +156,14 @@ func (a *appState) legacyProfile(kind penKind) penProfile {
 func (a *appState) initPenEditor(savedTones pressureTones) {
 	a.penEditor = penEditor{penName: ui.NewSignal(""), penHex: ui.NewSignal(""), penMessage: ui.NewSignal(""), creatingPen: ui.NewSignal(false), manual: newLevelForm()}
 	m := a.inks.Peek()
-	_, hasDefault := m.profiles[m.pen(0).Hex]
-	useActive := !hasDefault && m.kind(0, a.penKind.Peek()) == a.penKind.Peek()
+	first := a.singleInk.Peek().pen(0)
+	_, hasDefault := m.profiles[first.Hex]
+	useActive := !hasDefault && m.kind(m.index(first.Hex), a.penKind.Peek()) == a.penKind.Peek()
 	ui.Watch(a.inkTarget.Get, func(_, prev string) {
 		if prev == "" {
 			// Resolve legacy slots before the default profile changes the pressure settings.
 			a.migratePens()
-			a.editPen(a.inks.Peek().pen(0), false)
+			a.editPen(first, false)
 		}
 		a.inkLevel.Set(1)
 	})
@@ -174,6 +175,10 @@ func (a *appState) initPenEditor(savedTones pressureTones) {
 	ui.Watch(a.singleInk.Get, func(next, prev *inkMapping) {
 		if prev == nil && useActive {
 			return
+		}
+		if prev != nil && prev.pen(0).Hex != next.pen(0).Hex {
+			a.invalidateContact()
+			a.contacts.Set(contactSeries{})
 		}
 		p := next.profiles[next.pen(0).Hex]
 		a.activateProfile(p)

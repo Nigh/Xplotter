@@ -262,7 +262,7 @@ func configureFourPens(t *testing.T, a *appState, first, rest depthSelection) {
 			t.Fatal(err)
 		}
 	}
-	a.multiColor.Set(true)
+	setTestPens(a)
 }
 
 func TestFourPenSheet(t *testing.T) {
@@ -359,7 +359,7 @@ func TestChooseMountedBrushFirst(t *testing.T) {
 	d.imageY.Set(98)
 	d.imageScale.Set(180)
 	d.settleSheet(t)
-	d.clickSheet(t, "轮廓与排线分笔")
+	d.clickSheet(t, "画笔分配")
 	d.tt.Advance(250 * time.Millisecond)
 	configureFourPens(t, d.appState, d.appliedDepths.Peek(), d.storedCalibration.OtherDepths)
 	d.settleSheet(t)

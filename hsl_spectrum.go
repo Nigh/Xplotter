@@ -18,18 +18,21 @@ var hslNames = [...]string{"色相", "饱和度", "亮度"}
 type hslEditor struct {
 	panel     ui.Element
 	index     int
-	rule      hatchRule
+	hex       *ui.Signal[string]
+	levels    uint8
 	fields    [6]*ui.Signal[string]
 	hueOrigin *ui.Signal[int]
+	blocked   *ui.Signal[int]
 	mode      *ui.Signal[int]
 	picker    hslPicker
 }
 
 func newHSLEditor(index int, rule hatchRule) *hslEditor {
-	d := &hslEditor{index: index, rule: rule, mode: ui.NewSignal(hslHighlight), hueOrigin: ui.NewSignal(rule.bounds.spectrumOrigin())}
+	d := &hslEditor{index: index, hex: ui.NewSignal(rule.hex), levels: rule.levels, mode: ui.NewSignal(hslHighlight), hueOrigin: ui.NewSignal(rule.bounds.spectrumOrigin())}
 	for i, n := range rule.bounds.values() {
 		d.fields[i] = ui.NewSignal(strconv.Itoa(n))
 	}
+	d.blocked = ui.NewSignal(-1)
 	d.picker.count = ui.NewSignal(0)
 	d.picker.hover = ui.NewSignal(hslSwatch{})
 	return d
@@ -46,6 +49,7 @@ func (d *hslEditor) showSelection() {
 }
 
 func (d *hslEditor) manualEdit() {
+	d.blocked.Set(-1)
 	d.forgetSamples()
 	d.showSelection()
 }
@@ -167,22 +171,43 @@ func hslSpectrum(a *appState, d *hslEditor) {
 			d.setBounds(fullHSL())
 		})
 	})
-	ui.Text("横向色相 · 向上更鲜艳 · 拖动角点微调").Style(hintStyle)
-	plane := spectrumControl(d, false)
+	ui.Text(func() string {
+		m := a.inks.Get()
+		if i := d.blocked.Get(); i >= 0 && i < len(m.rules) {
+			return fmt.Sprintf("已占用 · %d. %s", i+1, m.pen(m.index(m.rules[i].hex)).label())
+		}
+		hex := d.hex.Get()
+		for i, rule := range m.rules {
+			if i != d.index && m.conflicts(hex, rule.hex) {
+				return "斜纹不可选 · 编号和边框色对应已分配画笔"
+			}
+		}
+		return "横向色相 · 向上更鲜艳 · 拖动角点微调"
+	}).Role(ui.RoleStatus).Style(hintStyle, s.MaxLines(1), s.Ellipsis("…"))
+	plane := spectrumControl(a, d, false)
 	var strip ui.Element
 	ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 		ui.Text("L 亮度").Style(checkboxLabelStyle)
-		strip = spectrumControl(d, true)
+		strip = spectrumControl(a, d, true)
 	})
-	ui.Watch(func() hslRange {
-		b, _ := d.readBounds()
-		return b
-	}, func(b, _ hslRange) {
+	repaint := func() {
 		plane.Repaint()
 		strip.Repaint()
 		if a.canvas.Valid() {
 			a.canvas.Repaint()
 		}
+	}
+	ui.Watch(func() hslRange {
+		b, _ := d.readBounds()
+		return b
+	}, func(_, _ hslRange) { repaint() })
+	type target struct {
+		m   *inkMapping
+		hex string
+	}
+	ui.Watch(func() target { return target{a.inks.Get(), d.hex.Get()} }, func(_, _ target) {
+		d.blocked.Set(-1)
+		repaint()
 	})
 	ui.Watch(d.hueOrigin.Get, func(_, _ int) { plane.Repaint() })
 	ui.Watch(d.picker.hover.Get, func(_, _ hslSwatch) {
@@ -206,7 +231,38 @@ func (b hslRange) spectrumBox(offset int, light bool) spectrumBox {
 	return spectrumBox{lo, lo + b.hueWidth(), 100 - b.SMax, 100 - b.SMin}
 }
 
-func spectrumControl(d *hslEditor, light bool) ui.Element {
+// A projection can overlap the selection on screen but not in HSL space.
+// Hatch only ranges that block this slice.
+func (b spectrumBox) paintOccupied(p *ui.Painter, r ui.Rect, width, number int, hex string, blocked bool) {
+	draw := func(lo, hi int) {
+		box := ui.Rect{X: r.X + r.W*float32(lo)/float32(width), Y: r.Y + r.H*float32(b.y0)/100,
+			W: max(1, r.W*float32(hi-lo)/float32(width)), H: max(1, r.H*float32(b.y1-b.y0)/100)}
+		dark, white := s.Hex("#172433"), s.Hex("#ffffff")
+		if !blocked {
+			p.Border(box, s.Hex(hex), 1, 0)
+			return
+		}
+		p.Fill(box, s.RGBA(8, 17, 31, .42), 0)
+		for x := float32(8); x < box.W+box.H; x += 8 {
+			start, end := max(0, x-box.W), min(box.H, x)
+			p.StrokePolyline([][2]float32{{box.X + x - start, box.Y + start}, {box.X + x - end, box.Y + end}}, 1, s.RGBA(255, 255, 255, .72))
+		}
+		p.Border(box, dark, 3, 0)
+		p.Border(box, s.Hex(hex), 1.5, 0)
+		if box.W >= 22 && box.H >= 18 {
+			label := p.ShapeText(strconv.Itoa(number), s.FontSize(11), 0)
+			c := box.Center()
+			p.Fill(ui.Rect{X: c.X - label.Width/2 - 4, Y: c.Y - 8, W: label.Width + 8, H: 16}, dark, 3)
+			p.Text(label, c.X-label.Width/2, c.Y-label.Height/2, white)
+		}
+	}
+	draw(b.x0, min(width, b.x1))
+	if b.x1 > width {
+		draw(0, b.x1-width)
+	}
+}
+
+func spectrumControl(a *appState, d *hslEditor, light bool) ui.Element {
 	name, width, height := "色相与饱和度色谱", 360, 104
 	if light {
 		name, width, height = "亮度色带", 100, 24
@@ -238,7 +294,20 @@ func spectrumControl(d *hslEditor, light bool) ui.Element {
 			bitmap, key.HMin = hueSpectrum(shift), shift
 		}
 		p.Image(bitmap, r, ui.FillBox)
-		if problem == "" {
+		m := a.inks.Peek()
+		slice := fullHSL()
+		if light {
+			slice.HMin, slice.HMax, slice.SMin, slice.SMax = b.HMin, b.HMax, b.SMin, b.SMax
+		} else {
+			slice.LMin, slice.LMax = b.LMin, b.LMax
+		}
+		hex := d.hex.Peek()
+		for i, rule := range m.rules {
+			if i != d.index && m.conflicts(hex, rule.hex) {
+				rule.bounds.spectrumBox(shift, light).paintOccupied(p, r, width, i+1, rule.hex, slice.overlaps(rule.bounds))
+			}
+		}
+		if problem == "" && m.collision(d.index, b, hex) < 0 {
 			b.spectrumBox(shift, light).paint(p, r, width, light)
 		}
 		if c := d.picker.hover.Peek(); c.valid {
@@ -264,6 +333,7 @@ func spectrumControl(d *hslEditor, light bool) ui.Element {
 	el.OnPointer(func(ev ui.PointerEvent) {
 		if ev.Kind == ui.PointerCancel {
 			if dragging {
+				d.blocked.Set(-1)
 				d.restoreFields(original)
 				d.mode.Set(mode)
 				dragging = false
@@ -286,7 +356,9 @@ func spectrumControl(d *hslEditor, light bool) ui.Element {
 		}
 		x, y := bin(ev.X, r.W, width), bin(ev.Y, r.H, 100)
 		shift := offset()
+		hex := d.hex.Peek()
 		if ev.Kind == ui.PointerPress {
+			d.blocked.Set(-1)
 			original, mode = d.fieldValues(), d.mode.Peek()
 			b, _ = d.readBounds()
 			if b == (hslRange{}) {
@@ -295,7 +367,7 @@ func spectrumControl(d *hslEditor, light bool) ui.Element {
 			dragging, resize = true, false
 			anchorX, anchorY = x, y
 			box := b.spectrumBox(shift, light)
-			if box.x1-box.x0 < width || box.y1-box.y0 < 100 {
+			if (box.x1-box.x0 < width || box.y1-box.y0 < 100) && a.inks.Peek().collision(d.index, b, hex) < 0 {
 				ax, cx, nearX := spectrumHandle(ev.X, r.W, width, box.x0, box.x1)
 				ay, cy, nearY := spectrumHandle(ev.Y, r.H, 100, box.y0, box.y1)
 				if nearX && (light || nearY) {
@@ -318,18 +390,51 @@ func spectrumControl(d *hslEditor, light bool) ui.Element {
 			x = max(anchorX-width+1, min(anchorX+width-1, x))
 			y = move(cornerY, 100, ev.Window.Y-grab.Y, r.H)
 		}
-		out := b
-		lo, hi := min(anchorX, x), max(anchorX, x)+1
-		if light {
-			out.LMin, out.LMax = lo, hi
-		} else {
-			out.HMin, out.HMax = (lo+shift)%360, (hi+shift-1)%360+1
-			if hi-lo == 360 {
-				out.HMin, out.HMax = 0, 360
-			} else if resize && b.HMax == 0 && out.HMax == 360 {
-				out.HMax = 0
+		at := func(x, y int) hslRange {
+			out := b
+			lo, hi := min(anchorX, x), max(anchorX, x)+1
+			if light {
+				out.LMin, out.LMax = lo, hi
+			} else {
+				out.HMin, out.HMax = (lo+shift)%360, (hi+shift-1)%360+1
+				if hi-lo == 360 {
+					out.HMin, out.HMax = 0, 360
+				} else if resize && b.HMax == 0 && out.HMax == 360 {
+					out.HMax = 0
+				}
+				out.SMin, out.SMax = 99-max(y, anchorY), 100-min(y, anchorY)
 			}
-			out.SMin, out.SMax = 99-max(y, anchorY), 100-min(y, anchorY)
+			return out
+		}
+		m := a.inks.Peek()
+		out := at(x, y)
+		hit := m.collision(d.index, out, hex)
+		d.blocked.Set(hit)
+		if hit >= 0 {
+			// Fixed anchor makes growth monotone, even across the hue seam.
+			// Find the last free bin, then slide along the blocking edge.
+			if m.collision(d.index, at(anchorX, anchorY), hex) >= 0 {
+				dragging = false
+				return
+			}
+			extend := func(x0, y0, x1, y1 int) (int, int) {
+				for x0 != x1 || y0 != y1 {
+					mx, my := x1+(x0-x1)/2, y1+(y0-y1)/2
+					if m.collision(d.index, at(mx, my), hex) < 0 {
+						x0, y0 = mx, my
+					} else {
+						if mx == x1 && my == y1 {
+							break
+						}
+						x1, y1 = mx, my
+					}
+				}
+				return x0, y0
+			}
+			cx, cy := extend(anchorX, anchorY, x, y)
+			cx, _ = extend(cx, cy, x, cy)
+			_, cy = extend(cx, cy, cx, y)
+			out = at(cx, cy)
 		}
 		if out != b || !resize {
 			d.showSelection()

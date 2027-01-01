@@ -905,7 +905,7 @@ func TestFragmentJoinDirection(t *testing.T) {
 		{[]point{{.3, 0}, {.3, .3}}, 2},
 		{[]point{{.35, 0}, {.1, 0}}, 2},
 	} {
-		got, err := assemblePolylines(context.Background(), [][]point{{{0, 0}, {.3, 0}}, tc.next}, .1)
+		got, err := assemblePolylines(context.Background(), [][]point{{{0, 0}, {.3, 0}}, tc.next}, .1, nil)
 		if err != nil || len(got) != tc.want {
 			t.Fatalf("join %v: %v, %v", tc.next, got, err)
 		}

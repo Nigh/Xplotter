@@ -74,10 +74,10 @@ func TestHSLDragSamplesThinRotatedPixels(t *testing.T) {
 func openHSLForm(t *testing.T, d *colorDevice) {
 	t.Helper()
 	d.showPens()
-	d.multiColor.Set(true)
+	setTestPens(d.appState)
 	d.tt.Advance(300 * time.Millisecond)
 	// Original colors are available even while path generation is in flight.
-	clickHSLPanel(t, d.tt, "添加排线范围")
+	clickHSLPanel(t, d.tt, "添加颜色范围")
 	d.tt.Advance(250 * time.Millisecond)
 }
 
@@ -231,6 +231,65 @@ func TestHSLNativeSelectionPreview(t *testing.T) {
 	}
 	if writes := tt.OwnedWrites(); len(writes) != 0 {
 		t.Fatal("reactive writes", writes)
+	}
+}
+
+func TestHSLSpectrumCollision(t *testing.T) {
+	d := sheetWorkspace(t, nil)
+	d.finishImport(0, "blocks.png", colorArtwork(), nil)
+	block := hslRange{330, 30, 30, 100, 40, 70}
+	setHatchRules(t, d.appState, hatchRule{block, "#0000FF", 1})
+	openHSLForm(t, d)
+	tt, e := d.tt, d.hslEdit.Peek()
+	plane, _ := tt.Find("色相与饱和度色谱")
+	strip, _ := tt.Find("亮度色带")
+	at := func(h, s int) ui.Point {
+		return ui.Point{X: plane.X + plane.W*(float32(h)+.5)/360, Y: plane.Y + plane.H*(99.5-float32(s))/100}
+	}
+	light := func(l int) ui.Point { return ui.Point{X: strip.X + strip.W*(float32(l)+.5)/100, Y: strip.Center().Y} }
+	want := func(b hslRange) {
+		t.Helper()
+		if got, msg := e.readBounds(); msg != "" || got != b || got.overlaps(block) {
+			t.Fatal("collision", got, b, msg)
+		}
+	}
+	// A wrapped rule is visible on both sides of the unshifted plane.
+	img := tt.Image()
+	for _, h := range []int{15, 345} {
+		p := at(h, 65)
+		if c := img.RGBAAt(int(p.X)-5, int(p.Y)); c.R > 100 {
+			t.Fatal("missing occupied range marker", h, c)
+		}
+	}
+	tt.Drag(at(70, 50), at(5, 80))
+	first := hslRange{30, 71, 50, 81, 0, 100}
+	want(first)
+	tt.ClickAt(at(350, 70))
+	want(first)
+	inkClick(d.appState, tt, 1./6, .5)
+	want(first)
+	if e.picker.count.Peek() != 0 || !tt.HasText("已占用 · 1. 蓝") {
+		t.Fatal("occupied sample retained", tt.Texts())
+	}
+	tt.Drag(at(310, 60), at(355, 90))
+	want(hslRange{310, 330, 60, 91, 0, 100})
+	tt.Drag(light(5), light(39))
+	tt.Drag(at(300, 50), at(350, 80))
+	want(hslRange{300, 351, 50, 81, 5, 40})
+	tt.Drag(light(39), light(95))
+	want(hslRange{300, 351, 50, 81, 5, 40})
+	tt.Drag(light(95), light(10))
+	want(hslRange{300, 351, 50, 81, 70, 96})
+	if err := tt.Click("平移色谱"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Drag(light(10), light(20))
+	tt.Drag(at(170, 10), at(200, 80))
+	want(hslRange{350, 21, 10, 81, 10, 21})
+	tt.Drag(light(20), light(99))
+	want(hslRange{350, 21, 10, 81, 10, 40})
+	if len(d.inks.Peek().rules) != 1 || d.packets.Len() != 0 {
+		t.Fatal("draft changed output")
 	}
 }
 

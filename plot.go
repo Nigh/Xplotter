@@ -47,6 +47,7 @@ const (
 )
 
 type traceOptions struct {
+	OriginalResolution         bool
 	Adaptive                   bool
 	HSL                        *hslPalette // nil: monochrome; empty: contours only.
 	Pressure                   pressureTones
@@ -1306,8 +1307,8 @@ func strokeContinues(prev, tail, target, next point) bool {
 }
 
 // assemblePolylines merges adjacent polyline endpoints within tolMM using a spatial grid.
-func assemblePolylines(ctx context.Context, paths [][]point, tolMM float64) ([][]point, error) {
-	if tolMM <= 0 || len(paths) < 2 {
+func assemblePolylines(ctx context.Context, paths [][]point, tolMM float64, canJoin func(point, point) bool) ([][]point, error) {
+	if tolMM <= 0 || len(paths) == 0 || len(paths) < 2 && canJoin == nil {
 		return paths, nil
 	}
 	type cellKey struct{ cx, cy int }
@@ -1346,53 +1347,88 @@ func assemblePolylines(ctx context.Context, paths [][]point, tolMM float64) ([][
 		}
 	}
 
+	// The first pixel of a diagonal stair is not its tangent. Look a few
+	// samples into the stroke, without moving either endpoint.
+	neighbor := func(line []point, end bool) point {
+		n := 1
+		if canJoin != nil {
+			n = min(3, len(line)-1)
+		}
+		if end {
+			return line[len(line)-1-n]
+		}
+		return line[n]
+	}
 	for id := range active {
 		if id&255 == 0 {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 		}
+		front := false
 		for {
 			poly := active[id]
 			if poly == nil || samePoint(poly[0], poly[len(poly)-1]) {
 				break
 			}
 			tail := poly[len(poly)-1]
+			if front {
+				tail = poly[0]
+			}
+			prev := neighbor(poly, !front)
 			c := cellOf(tail)
 			bestID, bestEnd, bestD2 := -1, false, tolSq
 			for dy := -1; dy <= 1; dy++ {
 				for dx := -1; dx <= 1; dx++ {
 					for _, ref := range grid[cellKey{c.cx + dx, c.cy + dy}] {
-						if ref.id == id {
+						if ref.id == id && (canJoin == nil || ref.end != front || len(poly) < 5) {
 							continue
 						}
 						other := active[ref.id]
 						if samePoint(other[0], other[len(other)-1]) {
 							continue
 						}
-						target, next := other[0], other[1]
+						target := other[0]
 						if ref.end {
-							target, next = other[len(other)-1], other[len(other)-2]
+							target = other[len(other)-1]
 						}
 						ddx, ddy := tail.x-target.x, tail.y-target.y
-						if d2 := ddx*ddx + ddy*ddy; d2 <= bestD2 && strokeContinues(poly[len(poly)-2], tail, target, next) {
+						if d2 := ddx*ddx + ddy*ddy; d2 <= bestD2 && strokeContinues(prev, tail, target, neighbor(other, ref.end)) && (canJoin == nil || canJoin(tail, target)) {
 							bestID, bestEnd, bestD2 = ref.id, ref.end, d2
 						}
 					}
 				}
 			}
 			if bestID < 0 {
+				if !front && canJoin != nil {
+					front = true
+					continue
+				}
+				break
+			}
+			if bestID == id {
+				removeEndpoint(id, false, poly[0])
+				removeEndpoint(id, true, poly[len(poly)-1])
+				active[id] = append(poly, poly[0])
 				break
 			}
 			other := active[bestID]
-			removeEndpoint(id, true, tail)
+			removeEndpoint(id, !front, tail)
+			if front {
+				removeEndpoint(id, true, poly[len(poly)-1])
+				slices.Reverse(poly)
+				addEndpoint(id, false, poly[0])
+				front = false
+			}
 			removeEndpoint(bestID, false, other[0])
 			removeEndpoint(bestID, true, other[len(other)-1])
 			active[bestID] = nil
 			if bestEnd {
-				for i, j := 0, len(other)-1; i < j; i, j = i+1, j-1 {
-					other[i], other[j] = other[j], other[i]
-				}
+				slices.Reverse(other)
+			}
+			if canJoin != nil && !samePoint(tail, other[0]) {
+				// Keep both color samples for integration across the repaired gap.
+				poly = append(poly, other[0])
 			}
 			merged := append(poly, other[1:]...)
 			active[id] = merged
