@@ -31,10 +31,19 @@ type previewFlow struct {
 }
 
 func (a *appState) initPreviewFlow() {
+	ui.Watch(a.onlyLineArt, func(only, _ bool) {
+		if only && (a.inkTool.Peek() == "指定单轮廓" || a.inkTool.Peek() == "清除单轮廓") {
+			a.inkTool.Set(inkTools[0])
+		}
+	})
 	a.hslEdit = ui.NewSignal[*hslEditor](nil)
 	a.hslSource = ui.NewMemo(a.originalHSLSource)
 	ui.Watch(a.hslSource.Get, func(src, prev *hslSource) {
 		if d := a.hslEdit.Peek(); d != nil && prev != nil {
+			if d.picker.down && d.picker.picked {
+				d.undoPick()
+				d.mode.Set(d.picker.startMode)
+			}
 			d.forgetSamples()
 			d.picker.hover.Set(hslSwatch{})
 		}
@@ -46,7 +55,7 @@ func (a *appState) initPreviewFlow() {
 	// don't change the palette, so they don't discard a draft.
 	ui.Watch(func() *hslPalette { return a.inks.Get().palette }, func(_, _ *hslPalette) { a.hslEdit.Set(nil) })
 	ui.Watch(func() bool {
-		return a.editorTab.Get() == 0 && a.openInks.Get() && a.multiColor.Get()
+		return a.editorTab.Get() == 0 && a.openInks.Get()
 	}, func(visible, _ bool) {
 		if !visible {
 			a.hslEdit.Set(nil)
@@ -109,14 +118,14 @@ func (a *appState) clearColorFrames() {
 
 // A stale tone is useful during a drag; a stale placement or stack is not.
 func sameColorLayout(x, y traceInput) bool {
-	if x.image == nil || x.image != y.image {
+	if x.image == nil || x.image != y.image || x.lineArt != y.lineArt || x.lineArt && x.layerID != y.layerID {
 		return false
 	}
 	if x.scene == nil || y.scene == nil {
 		return x.scene == y.scene && x.options.Preprocess.RotateSteps == y.options.Preprocess.RotateSteps && x.options.WidthMM == y.options.WidthMM && x.options.HeightMM == y.options.HeightMM
 	}
 	return slices.EqualFunc(x.scene.layers, y.scene.layers, func(l, r artworkLayer) bool {
-		return l.src == r.src && l.pre.RotateSteps == r.pre.RotateSteps && l.x == r.x && l.y == r.y && l.w == r.w && l.h == r.h
+		return l.lineArt == r.lineArt && l.src == r.src && l.pre.RotateSteps == r.pre.RotateSteps && l.x == r.x && l.y == r.y && l.w == r.w && l.h == r.h
 	})
 }
 
@@ -229,13 +238,21 @@ func (a *appState) drawOriginals(p *ui.Painter, bed previewBedLayout, offset poi
 		paint := func() {
 			if art := svgArtworkFromImage(l.src); art != nil {
 				var points [][2]float32
-				for _, path := range art.Paths {
+				for i, path := range art.Paths {
+					col := s.Hex("#173143")
+					if l.lineArt {
+						rgb, ok := art.stroke(i)
+						if !ok {
+							continue
+						}
+						col = s.RGB(rgb.r, rgb.g, rgb.b)
+					}
 					points = points[:0]
 					for _, v := range path {
 						points = append(points, [2]float32{box.X + float32(v.x/art.Width)*box.W, box.Y + float32(v.y/art.Height)*box.H})
 					}
 					if len(points) > 1 {
-						p.StrokePolyline(points, 1.5, s.Hex("#173143"))
+						p.StrokePolyline(points, 1.5, col)
 						ink = true
 					}
 				}
@@ -268,7 +285,7 @@ func (a *appState) drawCurrentOriginals(p *ui.Painter, bed previewBedLayout, off
 	colorOnly := a.colorPreviewActive()
 	for i := range a.layers {
 		l := a.displayLayer(i)
-		if l.hidden || colorOnly && svgArtworkFromImage(l.src) != nil {
+		if l.hidden || colorOnly && !a.colorPreviewLayer(l) {
 			continue
 		}
 		ink = a.drawOriginals(p, bed, offset, []artworkLayer{l}) || ink
@@ -278,6 +295,35 @@ func (a *appState) drawCurrentOriginals(p *ui.Painter, bed previewBedLayout, off
 		}
 	}
 	return ink
+}
+
+func (a *appState) colorPreviewLayer(l artworkLayer) bool {
+	if a.primaryLineArt() {
+		return l.id == a.layers[a.selected.Peek()].id
+	}
+	return !l.lineArt && svgArtworkFromImage(l.src) == nil
+}
+
+// A held adjustment previews only its color source. Never compose a line
+// drawing into another layer's white background.
+func (in traceInput) colorUnderlay(ctx context.Context) (*ui.Bitmap, artworkLayer, error) {
+	var regular []artworkLayer
+	for _, l := range in.scene.layers {
+		if in.lineArt && l.id == in.layerID {
+			bmp, err := traceUnderlay(ctx, l.src, l.pre)
+			return bmp, l, err
+		}
+		if !in.lineArt && !l.lineArt && svgArtworkFromImage(l.src) == nil {
+			regular = append(regular, l)
+		}
+	}
+	scene := sceneFor(regular)
+	in.options.OriginalResolution = false // Only the live color thumbnail is capped.
+	raster, _, err := scene.compose(ctx, in.options, 0, 640)
+	if err != nil {
+		return nil, artworkLayer{}, err
+	}
+	return ui.NewBitmap(raster), scene.frame, nil
 }
 
 func drawUnderlay(p *ui.Painter, bmp *ui.Bitmap, box ui.Rect, colorOnly bool) {
@@ -314,6 +360,9 @@ func (a *appState) drawPreviewBitmaps(p *ui.Painter, bed previewBedLayout, offse
 	}
 	drawn := false
 	for _, part := range parts {
+		if colorOnly && part.scene != nil && (part.scene.isLineArt() || a.primaryLineArt()) && !a.colorPreviewLayer(part.scene.layers[0]) {
+			continue
+		}
 		dst := box
 		if !single {
 			dst = part.frame.box(bed, offset)
@@ -362,7 +411,7 @@ func (a *appState) publishImport(version uint64, path string, img image.Image, t
 		a.correctionTool.Set(correctionTools[0])
 		a.placementXY.Set(point{plotHomeX, plotHomeY})
 		a.inkTool.Set(inkTools[0])
-		a.clearInks()
+		a.clearContours()
 		if m := a.measured.Peek(); m != nil && len(m.pens) > 1 {
 			a.measured.Set(nil)
 		}
@@ -555,6 +604,61 @@ func (a *appState) advancePlayback() {
 	}
 }
 
+const (
+	noLineRules  = "启用的画笔尚未分配颜色，请添加颜色范围或只启用一支笔"
+	noSVGStrokes = "未找到可绘制的描边，请检查 SVG 描边或切回矢量路径"
+)
+
+func (a *appState) lineArtNotice() string {
+	if !a.hasLineArt() {
+		return ""
+	}
+	if a.multiColor.Get() && len(a.drawingInks.Get().rules) == 0 {
+		return noLineRules
+	}
+	if a.primaryLineArt() {
+		l := a.layers[a.selected.Get()]
+		if art := svgArtworkFromImage(l.src); !l.hidden && art != nil && art.strokeProblem == "" {
+			found := false
+			for i, path := range art.Paths {
+				if _, ok := art.stroke(i); ok && len(path) > 1 {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return noSVGStrokes
+			}
+		}
+	}
+	if n := a.traceResult.Get().unmatched; n > 0 {
+		return fmt.Sprintf("线稿有 %d 段未覆盖，不绘制", n)
+	}
+	return ""
+}
+
+func (a *appState) emptyLineMessage() string {
+	if !a.hasLineArt() {
+		return ""
+	}
+	if problem := a.traceResult.Get().Error; problem != "" {
+		return problem
+	}
+	if a.multiColor.Get() && len(a.drawingInks.Get().rules) == 0 {
+		return noLineRules
+	}
+	if a.traceResult.Get().unmatched > 0 {
+		return "线稿颜色未覆盖，请检查全局 HSL 范围"
+	}
+	if a.lineArtNotice() == noSVGStrokes {
+		return noSVGStrokes
+	}
+	if a.onlyLineArt() {
+		return "未找到可绘制的线条，请检查原图、前处理和最小落笔长度"
+	}
+	return ""
+}
+
 func previewControls(a *appState) {
 	ui.Watch(a.showLengths.Get, func(_, _ bool) { a.canvas.Repaint() })
 	ui.Watch(a.playEnd.Get, func(_, _ int) { a.canvas.Repaint() })
@@ -577,9 +681,9 @@ func previewControls(a *appState) {
 			case hslMask:
 				return "白色为选区，黑色为未选区域"
 			case hslOriginal:
-				return "合成原图 · 不受图像前处理影响"
+				return "原图 · 不受图像前处理影响"
 			default:
-				return "选区保留原色，其余变暗 · 保存后更新排线"
+				return "选区保留原色，其余变暗 · 保存后更新分笔"
 			}
 		}
 		if msg := a.previewError.Get(); msg != "" {
@@ -639,6 +743,9 @@ func previewControls(a *appState) {
 				return fmt.Sprintf("越界 %d 段 · 已同意跳过这些笔迹", v.OutSegments)
 			}
 			return fmt.Sprintf("越界 %d 段 · 请调整布局或确认允许裁切", v.OutSegments)
+		}
+		if msg := a.lineArtNotice(); msg != "" {
+			return msg
 		}
 		return fmt.Sprintf("图像 %.1f × %.1f mm", v.Config.ImageWidth, v.Config.ImageHeight)
 	}

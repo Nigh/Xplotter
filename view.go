@@ -322,6 +322,11 @@ func watchPreviewCalculation(a *appState) {
 	var latest preprocessOptions
 	var baseScene *canvasScene
 	var pending componentCache
+	var previousPalette *hslPalette
+	linePalette := ui.NewMemo(func() *hslPalette {
+		previousPalette = a.drawingInks.Get().linePalette(previousPalette)
+		return previousPalette
+	})
 	ui.Watch(func() point { return point{a.imageX.Get(), a.imageY.Get()} }, func(_, _ point) {
 		if a.traceSource.scene == nil && !a.updatingLayers {
 			a.clearColorFrames()
@@ -405,8 +410,11 @@ func watchPreviewCalculation(a *appState) {
 				MinStrokeMM:          a.minStroke.Get(),
 			},
 		}
-		if src != nil && a.multiColor.Get() && a.hatchingEnabled() {
-			input.options.HSL = a.inks.Get().palette
+		if src != nil && a.multiColor.Get() && (a.hatchingEnabled() || a.hasLineArt()) {
+			input.options.HSL = a.drawingInks.Get().palette
+			if a.hasLineArt() {
+				input.linePalette = linePalette.Get()
+			}
 			if input.options.HSL == nil {
 				input.options.HSL = emptyHSL
 			}
@@ -415,8 +423,12 @@ func watchPreviewCalculation(a *appState) {
 			input.image = scene.layers[0].src
 			input.svg = nil
 			input.options.Preprocess = preprocessOptions{}
+			if input.preprocessHeld && a.primaryLineArt() {
+				input.layerID, input.lineArt = a.layers[a.selected.Get()].id, true
+			}
 		} else if len(a.layers) == 1 {
 			input.layerID = a.layers[0].id
+			input.lineArt = a.layers[0].lineArt
 		}
 		return input
 	}, func(input, previous traceInput) {
@@ -520,13 +532,19 @@ func watchPreviewCalculation(a *appState) {
 		updates := adjustments
 		a.canvas.Repaint()
 		a.traceResult.Set(traceResult{HasImage: true, Pending: true})
-		side := 0
 		if input.scene != nil {
 			a.imageInfo.Set(fmt.Sprintf("画布对象 %d / %d", a.selected.Peek()+1, len(a.layers)))
 		} else if input.svg == nil {
 			b := input.image.Bounds()
-			side = traceSide(b, input.options)
-			a.imageInfo.Set(fmt.Sprintf("原图 %d × %d px · 自动处理长边 %d px", b.Dx(), b.Dy(), side))
+			if input.options.OriginalResolution {
+				a.imageInfo.Set(fmt.Sprintf("原分辨率处理 · %d × %d px", b.Dx(), b.Dy()))
+			} else {
+				side := traceSide
+				if input.lineArt {
+					side = lineTraceSide
+				}
+				a.imageInfo.Set(fmt.Sprintf("原图 %d × %d px · 自动处理长边 %d px", b.Dx(), b.Dy(), side(b, input.options)))
+			}
 		}
 		go func() {
 			select {
@@ -568,13 +586,12 @@ func watchPreviewCalculation(a *appState) {
 					break
 				}
 			} else if input.preprocessHeld {
-				raster, _, e := input.scene.compose(calcCtx, input.options, input.vectorTolerance, 640)
+				bmp, frame, e := input.colorUnderlay(calcCtx)
 				err = e
-				if e == nil && raster != nil {
-					bmp := ui.NewBitmap(raster)
+				if e == nil {
 					a.ctx.Post(func() {
 						if version == a.traceVersion && calcCtx.Err() == nil {
-							a.underlayFrame = input.scene.frame
+							a.underlayFrame = frame
 							a.underlayBitmap.Set(bmp)
 							a.canvas.Repaint()
 						}
@@ -717,7 +734,9 @@ func watchPreviewCalculation(a *appState) {
 			if err != nil {
 				a.preview.Set(plotPreview{})
 				if errors.Is(err, ErrNoPaths) {
-					if source.options.HSL != nil {
+					if msg := a.emptyLineMessage(); msg != "" {
+						a.previewError.Set(msg)
+					} else if source.options.HSL != nil {
 						a.previewError.Set("没有可绘制的路径，请检查 HSL 范围、轮廓阈值和最小落笔长度")
 					} else {
 						a.previewError.Set("没有可绘制的路径，请降低轮廓阈值或最小落笔长度")
@@ -905,12 +924,8 @@ func (a *appState) rotatedImageSize() (int, int) {
 
 func (a *appState) plotConfig() plotConfig {
 	c := defaultPlotConfig()
-	if a.multiColor != nil && !a.scanning.Get() {
-		if a.multiColor.Get() {
-			c.inks = a.inks.Get()
-		} else {
-			c.inks = a.singleInk.Get()
-		}
+	if a.drawingInks != nil && !a.scanning.Get() {
+		c.inks = a.drawingInks.Get()
 	}
 	c.PenWidth, c.MinStrokeMM = a.penWidth.Get(), a.minStroke.Get()
 	c.ArcTolerance = a.arcTolerance.Get()
@@ -1173,9 +1188,66 @@ func jumpButton(label string, jump func()) {
 	ui.Button(label).Style(s.Grow(1), s.Padding(5, 8), s.FontSize(13), s.TextColor(sectionColor)).Tooltip("跳转至" + label).OnClick(jump)
 }
 
+func imageTypeControls(a *appState) {
+	type selection struct {
+		id              uint64
+		lineArt, vector bool
+	}
+	ui.DynamicOn(func() selection {
+		a.layerRevision.Get()
+		if len(a.layers) == 0 || a.updatingLayers {
+			return selection{}
+		}
+		l := a.layers[a.selected.Get()]
+		if isRectangle(l.src) {
+			return selection{}
+		}
+		return selection{l.id, l.lineArt, svgArtworkFromImage(l.src) != nil}
+	}, func(sel selection) {
+		if sel.id == 0 {
+			return
+		}
+		normal, hint := "普通图像", "沿线中心画一笔，不描双边、不排线"
+		if sel.vector {
+			normal, hint = "矢量路径", "仅绘制纯色描边，忽略填充"
+		}
+		index := 0
+		if sel.lineArt {
+			index = 1
+		}
+		mode := ui.NewSignal(index)
+		ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+			ui.Text("图片类型").Style(checkboxLabelStyle)
+			ui.Segmented(mode, normal, "彩色线稿").FillEqually().Label("图片类型").Style(s.Width(0), s.Grow(1)).Disabled(a.layersLocked)
+		})
+		ui.Watch(mode.Get, func(next, _ int) {
+			if next != index && len(a.layers) > 0 && a.layers[a.selected.Peek()].id == sel.id {
+				a.setLineArt(next == 1)
+			}
+		})
+		if sel.lineArt {
+			ui.Text(func() string {
+				if !sel.vector && a.strokeStyle.Get() == "自适应多线" {
+					return "粗线按原图宽度补画平行线，细线仍画一笔"
+				}
+				return hint
+			}).Style(hintStyle)
+			ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+				ui.Text(func() string {
+					if a.multiColor.Get() {
+						return "全局 HSL 分笔 · 一笔一挡"
+					}
+					return a.singleInk.Get().pen(0).Name + " · 越深越重"
+				}).Style(hintStyle, s.Grow(1))
+				ui.Button("设置分笔").OnClick(a.showPens)
+			})
+		}
+	})
+}
+
 func imageSettings(a *appState, global *ui.Element) {
 	noImage := func() bool { return a.image.Get() == nil }
-	isVector := func() bool { return !a.hasRaster() }
+	isVector := func() bool { return !a.hasRegularRaster() }
 	shape := func() bool { return isRectangle(a.image.Get()) }
 	mm := func(v float64) string { return fmt.Sprintf("%.2f mm", v) }
 	integer := func(v float64) string { return fmt.Sprintf("%.0f", v) }
@@ -1197,7 +1269,8 @@ func imageSettings(a *appState, global *ui.Element) {
 				ui.Text("主选属性").Style(panelTitleStyle)
 				ui.Text(a.imageName).Style(checkboxLabelStyle, s.Grow(1), s.MinWidth(0), s.MaxLines(1), s.Ellipsis("…")).Tooltip(a.imageName)
 			})
-			ui.Show(func() bool { a.layerRevision.Get(); return len(a.selection) > 1 }, func() { ui.Text("尺寸和前处理仅作用于主选层").Style(hintStyle) })
+			imageTypeControls(a)
+			ui.Show(func() bool { a.layerRevision.Get(); return len(a.selection) > 1 }, func() { ui.Text("类型、尺寸和前处理仅作用于主选层").Style(hintStyle) })
 			ui.Show(func() bool { a.layerRevision.Get(); return len(a.layers) > 0 && a.layers[a.selected.Peek()].hidden }, func() { ui.Text("主选层已隐藏，显示后可预览调整").Style(hintStyle) })
 		})
 		ui.Text("尺寸与定位").Style(panelTitleStyle)
@@ -1273,9 +1346,9 @@ func imageSettings(a *appState, global *ui.Element) {
 	ui.Text("全局绘制参数").Style(panelTitleStyle).Ref(global)
 	a.penSection = *global
 	ui.Accordion(func() {
-		ui.AccordionItem("多色配置 · 轮廓与排线", a.openInks, func() { inkControls(a) })
+		ui.AccordionItem("多色配置 · 画笔分配", a.openInks, func() { inkControls(a) })
 		ui.AccordionItem("画笔与轮廓", a.openPen, func() {
-			ui.Text(func() string { return "默认画笔 · " + a.inks.Get().pen(0).label() }).Style(hintStyle)
+			ui.Text(func() string { return "绘制首笔 · " + a.singleInk.Get().pen(0).label() }).Style(hintStyle)
 			pressureControls(a)
 			ui.Show(func() bool { return !isVector() }, func() {
 				ui.Text("处理风格").Style(s.FontSize(13))
@@ -1288,21 +1361,29 @@ func imageSettings(a *appState, global *ui.Element) {
 			})
 			labeledSlider("笔尖线宽 mm", a.penWidth, .1, 2, .05, mm,
 				"决定预览线宽、路径简化精度与排线最小间距", nil)
-			ui.Show(func() bool { return !isVector() }, func() {
+			ui.Show(func() bool { return !isVector() || a.hasLineArt() }, func() {
 				ui.Text("轮廓笔法").Style(s.FontSize(13))
 				ui.Select(a.strokeStyle, strokeStyles).Label("轮廓笔法")
+				ui.Show(a.hasLineArt, func() {
+					ui.Text("线稿默认沿中心画一笔。自适应多线按位图笔画或 SVG 描边宽度加笔，不排线。").Style(hintStyle)
+				})
 			})
-			labeledSlider("轮廓粗细", a.contourPasses, 1, 3, 1, func(v float64) string {
-				if !isVector() && a.strokeStyle.Get() == "自适应多线" {
-					return "随原图变化"
-				}
-				return fmt.Sprintf("%.0f 笔 · %.2f mm", v, v*a.penWidth.Get())
-			}, "固定笔数沿轮廓对称排列，间隔一个笔尖线宽。自适应多线由原图决定。", func() bool { return !isVector() && a.strokeStyle.Get() == "自适应多线" })
-			ui.Show(func() bool { return !isVector() }, func() {
+			ui.Show(func() bool { return !a.onlyLineArt() }, func() {
+				ui.Show(a.hasLineArt, func() { ui.Text("固定轮廓粗细不影响彩色线稿").Style(hintStyle) })
+				labeledSlider("轮廓粗细", a.contourPasses, 1, 3, 1, func(v float64) string {
+					if !isVector() && a.strokeStyle.Get() == "自适应多线" {
+						return "随原图变化"
+					}
+					return fmt.Sprintf("%.0f 笔 · %.2f mm", v, v*a.penWidth.Get())
+				}, "固定笔数沿轮廓对称排列，间隔一个笔尖线宽。自适应多线由原图决定。", func() bool { return !isVector() && a.strokeStyle.Get() == "自适应多线" })
+			})
+			ui.Show(a.hasRaster, func() {
 				labeledSlider("轮廓阈值（灵敏度）", a.edgeThreshold, 10, 240, 5, integer,
-					"调低可保留更多细节，调高可减少杂线", nil)
+					"调低可保留更多浅线和色块边界，调高可减少杂线", nil)
+			})
+			ui.Show(func() bool { return !isVector() }, func() {
 				ui.Checkbox(a.protectText, "保护文字笔画与字腔").Style(checkboxLabelStyle)
-				ui.Show(a.showClasses, func() {
+				ui.Show(func() bool { return a.showClasses.Get() && !a.primaryLineArt() }, func() {
 					ui.Text(func() string {
 						if a.multiColor.Get() && a.hatchingEnabled() {
 							return "分类图显示原始灰度分档，实际用笔和线宽请查看最终效果。"
@@ -1372,7 +1453,7 @@ func imageSettings(a *appState, global *ui.Element) {
 
 func (a *appState) hatchingEnabled() bool {
 	m := selectedMode(a.mode.Get())
-	return !a.scanning.Get() && a.hasRaster() && (m.hasHatching() || a.hatch.Get())
+	return !a.scanning.Get() && a.hasRegularRaster() && (m.hasHatching() || a.hatch.Get())
 }
 
 func previewPanel(a *appState) {
@@ -1428,11 +1509,11 @@ func drawingPreviewPanel(a *appState) {
 					group(func() {
 						ui.Checkbox(a.showUnderlay, "底图对照").Style(editorCheckStyle).Disabled(bitmapDisabled).
 							Tooltip("显示处理后的底图。分类底图优先，落笔长度分色时暂时隐藏底图。不影响输出。")
-						ui.Checkbox(a.showClasses, "分类底图").Style(editorCheckStyle).Disabled(bitmapDisabled).
+						ui.Checkbox(a.showClasses, "分类底图").Style(editorCheckStyle).Disabled(func() bool { return bitmapDisabled() || !a.hasRegularRaster() }).
 							Tooltip("显示笔画、文字和排线笔压区域；仅影响预览")
 					})
 					group(func() {
-						ui.Checkbox(a.showContours, "轮廓").Style(editorCheckStyle).Disabled(a.colorPreviewActive)
+						ui.Checkbox(a.showContours, "轮廓").Style(editorCheckStyle).Disabled(a.colorPreviewActive).Tooltip("含彩色线稿中心线")
 						ui.Checkbox(a.showHatches, "排线").Style(editorCheckStyle).Disabled(a.colorPreviewActive)
 						ui.Checkbox(a.showTravel, "空驶").Style(editorCheckStyle).Disabled(pathDisabled).Tooltip("虚线表示抬笔移动")
 						ui.Checkbox(a.showLengths, "落笔长度").Style(editorCheckStyle).Disabled(pathDisabled).
@@ -1744,9 +1825,12 @@ func drawPlotPreviewContent(a *appState, p *ui.Painter, r ui.Rect) {
 				bitmap := !finalOnly && lengths == nil && a.drawPreviewBitmaps(p, bed, offset, box, showClasses, showUnderlay, false)
 				fallback = !hasPaths && !bitmap
 			}
-			if fallback {
+			if fallback && !(finalOnly && a.hasLineArt()) {
 				ink := a.drawCurrentOriginals(p, bed, offset)
 				msg := ""
+				if a.hasLineArt() {
+					msg = "正在显示原图"
+				}
 				if !showContours && !showHatches && (finalOnly || !showTravel && !showUnderlay && !showClasses) {
 					msg = "未选择预览内容，正在显示原图"
 				} else if !ink {
@@ -2092,7 +2176,7 @@ func (a *appState) handleCanvasPointer(ev ui.PointerEvent) {
 		}
 		active := a.activeLayer()
 		box := active.box(bed, offset)
-		if !active.hidden && a.showClasses != nil && a.showClasses.Peek() && a.correctionTool.Peek() != "移动图像" && svgArtworkFromImage(active.src) == nil && insideLayer(ev.Window, box) {
+		if !active.hidden && !active.lineArt && a.showClasses != nil && a.showClasses.Peek() && a.correctionTool.Peek() != "移动图像" && svgArtworkFromImage(active.src) == nil && insideLayer(ev.Window, box) {
 			a.imageDrag = imageDragState{mode: correctionDrag, start: ev.Window, end: ev.Window, box: box}
 			return
 		}

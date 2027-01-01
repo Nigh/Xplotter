@@ -10,18 +10,43 @@ import (
 
 func penList(a *appState) {
 	rows := func() []penColor { return a.inks.Get().colors }
+	ui.Text(func() string {
+		m := a.drawingInks.Get()
+		if len(m.colors) == 1 {
+			return "已启用 1 支 · 单色绘制：" + m.pen(0).label()
+		}
+		return fmt.Sprintf("已启用 %d 支 · 多色绘制", len(m.colors))
+	}).Style(checkboxLabelStyle)
+	ui.Text("点笔名编辑，开关控制绘制。至少启用一支画笔。").Style(hintStyle)
 	ui.List(rows, func(c penColor) string { return c.label() }, func(c penColor, _ ui.ListRow) {
 		selected := func() bool { return !a.creatingPen.Get() && a.inkTarget.Get() == c.Hex }
-		ui.ButtonBase().Role(ui.RoleToggleButton).Label("选用画笔 "+c.label()).Checked(selected).
-			Style(s.Width(s.Fill), s.Height(34), s.Padding(4, 8), s.Align(s.Center), s.Gap(6), s.Radius(5), s.Background(s.Palette.Surface),
-				s.Hover(s.Background(s.Palette.SurfaceHover)), s.Checked(s.Background(s.Palette.Selection))).OnClick(func() { a.editPen(c, false) }).Children(func() {
-			ui.Box().Style(s.Width(18), s.Height(18), s.Background(s.Hex(c.Hex)), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Radius(3))
-			ui.Text(c.label()).Style(s.Grow(1), s.MinWidth(0), s.FontSize(13), s.MaxLines(1), s.Ellipsis("…")).Tooltip(c.label())
-			ui.Text(func() string { return fmt.Sprintf("%d 挡", a.inks.Get().profiles[c.Hex].Depths.Count) }).Style(checkboxLabelStyle)
-			ui.Show(func() bool { return rows()[0].Hex == c.Hex }, func() { ui.Text("默认").Style(checkboxLabelStyle) })
-			ui.Show(selected, func() { ui.Text("当前").Style(checkboxLabelStyle, s.FontWeight(s.Semibold)) })
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+			enabled := ui.NewSignal(a.inks.Peek().enabled(c.Hex))
+			ui.Watch(func() bool { return a.inks.Get().enabled(c.Hex) }, func(on, _ bool) { enabled.Set(on) })
+			ui.Watch(enabled.Get, func(on, _ bool) {
+				if a.inks.Peek().enabled(c.Hex) == on {
+					return
+				}
+				if err := a.setPenEnabled(c.Hex, on); err != nil {
+					enabled.Set(!on)
+					a.inkError.Set(err.Error())
+				}
+			})
+			ui.Switch(enabled, "").Label("启用画笔 " + c.label()).Disabled(a.calibrationLocked)
+			ui.ButtonBase().Role(ui.RoleToggleButton).Label("选用画笔 "+c.label()).Checked(selected).
+				Style(s.Grow(1), s.MinWidth(0), s.Height(34), s.Padding(4, 8), s.Align(s.Center), s.Gap(6), s.Radius(5), s.Background(s.Palette.Surface),
+					s.Hover(s.Background(s.Palette.SurfaceHover)), s.Checked(s.Background(s.Palette.Selection))).OnClick(func() { a.editPen(c, false) }).Children(func() {
+				ui.Box().Style(s.Width(18), s.Height(18), s.Background(s.Hex(c.Hex)), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Radius(3))
+				ui.Text(c.label()).Style(s.Grow(1), s.MinWidth(0), s.FontSize(13), s.MaxLines(1), s.Ellipsis("…")).Tooltip(c.label())
+				ui.Text(func() string { return fmt.Sprintf("%d 挡", a.inks.Get().profiles[c.Hex].Depths.Count) }).Style(checkboxLabelStyle)
+				ui.Show(func() bool { return rows()[0].Hex == c.Hex }, func() { ui.Text("默认").Style(checkboxLabelStyle) })
+				ui.Show(selected, func() { ui.Text("当前").Style(checkboxLabelStyle, s.FontWeight(s.Semibold)) })
+			})
 		})
 	}).RowHeight(36).RowLabel(func(c penColor) string { return c.label() }).Style(s.Dynamic(func() s.Attr { return s.Height(36 * min(len(rows()), 5)) }))
+	ui.Show(func() bool { return a.inkError.Get() != "" }, func() {
+		ui.Text(a.inkError).Role(ui.RoleAlert).Style(hintStyle, s.TextColor(s.Palette.Danger))
+	})
 }
 
 func (a *appState) saveAction() string {
@@ -52,7 +77,7 @@ func penManager(a *appState) {
 			return "编辑画笔"
 		}).Style(panelTitleStyle, s.Grow(1))
 		ui.Show(func() bool { return !a.creatingPen.Get() && a.inks.Get().pen(0).Hex != a.inkTarget.Get() }, func() {
-			ui.Button("设为默认").Disabled(locked).Tooltip("单色绘制和未指定的轮廓使用此笔").OnClick(func() { a.storePen("设为默认", penProfile{}) })
+			ui.Button("设为默认").Disabled(locked).Tooltip("启用此笔作为默认笔，单色时替换原笔").OnClick(func() { a.storePen("设为默认", penProfile{}) })
 		})
 	})
 	ui.Row().Style(s.Gap(6)).Children(func() {
@@ -83,7 +108,7 @@ func penManager(a *appState) {
 		confirm := ui.NewSignal(false)
 		ui.Watch(a.inkTarget.Get, func(_, _ string) { confirm.Set(false) })
 		ui.Show(func() bool { return a.inks.Get().referenced(a.inkTarget.Get()) }, func() {
-			ui.Text("删除前请先在多色配置中清除这支画笔的分配。").Style(hintStyle)
+			ui.Text("删除前请先在画笔分配中清除这支画笔的分配。").Style(hintStyle)
 		}, func() {
 			ui.Show(confirm, func() {
 				ui.Row().Style(s.Gap(6)).Children(func() {

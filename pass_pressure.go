@@ -27,7 +27,7 @@ func evenTones(count int) pressureTones {
 func (a *appState) tracePressure() (pressureTones, bool) {
 	t := a.pressureTones()
 	if !a.scanning.Get() && a.multiColor.Get() {
-		m := a.inks.Get()
+		m := a.drawingInks.Get()
 		count := t.Count
 		for i, color := range m.colors {
 			p, ok := m.profiles[color.Hex]

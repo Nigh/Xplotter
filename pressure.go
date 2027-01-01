@@ -273,8 +273,26 @@ func (a *appState) calibratedPressure() bool {
 	return a.levelActive() || a.centerContactZ.Get() >= 0 || a.appliedDepths.Get().Count > 0 || a.needsSelection.Get()
 }
 
+func (a *appState) previewTones() pressureTones {
+	if !a.primaryLineArt() {
+		return a.preview.Get().Config.Pressure.pressureTones
+	}
+	l := a.layers[a.selected.Get()]
+	if !l.hidden {
+		for _, part := range a.traceResult.Get().parts {
+			if part.scene.isLineArt() && part.scene.layers[0].id == l.id {
+				return part.trace.lineTones
+			}
+		}
+	}
+	return pressureTones{}
+}
+
 func pressureControls(a *appState) {
 	estimatedContactWarning(a)
+	ui.Show(a.hasLineArt, func() {
+		ui.Text("线稿按整笔平均灰度选挡，自适应按每张线稿分别计算").Style(hintStyle)
+	})
 	ui.Show(func() bool { return !a.inPressureLab() && a.centerContactZ.Get() >= 0 && !a.needsSelection.Get() }, func() {
 		ui.Text(func() string {
 			if a.initialPressure.Get() {
@@ -285,7 +303,7 @@ func pressureControls(a *appState) {
 	})
 	ui.Show(func() bool { return !a.scanning.Get() && a.pressureLevels() > 1 }, func() {
 		ui.Text("第 1 挡最轻，轮廓默认用最高挡。灰度越小，排线笔压越重。多色绘制时只使用各范围选中的挡位。").Style(hintStyle)
-		ui.Switch(a.adaptivePressure, "自适应笔压灰度").Tooltip("按当前画布的排线灰度分布自动选档，不改变落笔高度")
+		ui.Switch(a.adaptivePressure, "自适应笔压灰度").Tooltip("按排线或线稿的灰度分布自动选挡，不改变落笔高度")
 		ui.DynamicOn(a.pressureLevels, func(n int) {
 			for level := 1; level <= n; level++ {
 				i := n - level
@@ -294,7 +312,7 @@ func pressureControls(a *appState) {
 				})
 				ui.Show(a.adaptivePressure, func() {
 					ui.Text(func() string {
-						t := a.preview.Get().Config.Pressure
+						t := a.previewTones()
 						if a.previewBusy.Get() || n != t.Count {
 							return fmt.Sprintf("第 %d 档灰度 · 等待预览", level)
 						}

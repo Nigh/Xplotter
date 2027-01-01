@@ -362,7 +362,8 @@ func (m *inkMapping) usesHigherLevel(hex string, count int) bool {
 
 type inkState struct {
 	inks, singleInk                       *ui.Signal[*inkMapping]
-	multiColor                            *ui.Signal[bool]
+	drawingInks                           *ui.Memo[*inkMapping]
+	multiColor                            *ui.Memo[bool]
 	inkTool, inkTarget, inkInfo, inkError *ui.Signal[string]
 	inkLevel                              *ui.Signal[int]
 	inkLoadError                          string
@@ -374,12 +375,28 @@ func newInkState() inkState {
 	m, err := loadPenColors()
 	msg := ""
 	if err != nil {
-		m = &inkMapping{colors: initialColors}
+		m = initialInks()
 		msg = "读取画笔色表失败：" + err.Error()
 	}
+	inks, single := ui.NewSignal(m), ui.NewSignal(m.single())
+	multi := ui.NewMemo(func() bool { return inks.Get().enabledCount() > 1 })
+	var previous *hslPalette
+	drawing := ui.NewMemo(func() *inkMapping {
+		if !multi.Get() {
+			return single.Get()
+		}
+		library := inks.Get()
+		d := library.drawing()
+		// Keep the trace cache key when only a filtered rule's pen or levels changed.
+		if d != library && previous != nil && d.palette != nil && slices.Equal(previous.ranges, d.palette.ranges) {
+			d.palette = previous
+		}
+		previous = d.palette
+		return d
+	})
 	return inkState{
-		inks: ui.NewSignal(m), singleInk: ui.NewSignal(m.single()),
-		multiColor: ui.NewSignal(false), inkTool: ui.NewSignal(inkTools[0]), inkTarget: ui.NewSignal(m.colors[0].Hex),
+		inks: inks, singleInk: single, drawingInks: drawing,
+		multiColor: multi, inkTool: ui.NewSignal(inkTools[0]), inkTarget: ui.NewSignal(single.Peek().pen(0).Hex),
 		inkLevel: ui.NewSignal(1), inkInfo: ui.NewSignal(""), inkError: ui.NewSignal(msg), inkLoadError: msg,
 	}
 }
@@ -635,6 +652,9 @@ func (a *appState) assignInk(p ui.Point, bed previewBedLayout, offset point) {
 		return
 	}
 	for _, part := range parts {
+		if part.scene.isLineArt() {
+			continue
+		}
 		box := part.frame.box(bed, offset)
 		if !insideLayer(p, box) {
 			continue
@@ -645,10 +665,10 @@ func (a *appState) assignInk(p ui.Point, bed previewBedLayout, offset point) {
 		}
 		h, s, l := rgb.hsl()
 		label := "未覆盖，不排线"
-		m := a.inks.Peek()
+		m := a.drawingInks.Peek()
 		if m.palette != nil {
 			if n := m.palette.match(rgb); n > 0 {
-				label = fmt.Sprintf("范围 %d · %s", n, m.pen(m.index(m.rules[n-1].hex)).label())
+				label = fmt.Sprintf("范围 %d · %s", a.inks.Peek().ruleNumber(n), m.pen(m.index(m.rules[n-1].hex)).label())
 			}
 		}
 		a.inkInfo.Set(fmt.Sprintf("HSL %d° %d%% %d%% · %s", h, s, l, label))

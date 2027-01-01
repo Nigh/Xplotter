@@ -122,11 +122,11 @@ func (a *appState) assignContour(v plotPreview, parts []plotComponent, p point, 
 	width := v.Config.PenWidth
 	radius := max(5/scale, width/2)
 	limit := radius * radius
-	group, index := -1, -1
+	group, fragment, index := -1, -1, -1
 	var hit point
 	for i, g := range v.geometry.groups {
 		if j, q, d := nearestContour(g.preview.ContourPaths, p, limit); j >= 0 {
-			group, index, limit = i, g.local.sourceContour(j), d
+			group, fragment, index, limit = i, j, g.local.sourceContour(j), d
 			hit = point{q.x - g.origin.x, q.y - g.origin.y}
 		}
 	}
@@ -134,14 +134,29 @@ func (a *appState) assignContour(v plotPreview, parts []plotComponent, p point, 
 		return false
 	}
 	part := parts[group]
+	if part.scene.isLineArt() {
+		if tool != "查看分配" {
+			a.inkInfo.Set("线稿按 HSL 范围自动分笔，请编辑颜色范围")
+			return true
+		}
+		sub := v.componentPreview(group)
+		m := sub.Config.inks
+		pen := m.pen(sub.penIndex(fragment))
+		n := m.levelCount(pen.Hex)
+		level := n - penLevel(sub.pressureBand(fragment), sub.Config.Pressure.Count, n)
+		rule := a.inks.Peek().ruleNumber(part.trace.lineInks[index].rule)
+		a.inkInfo.Set(fmt.Sprintf("线稿 · 范围 %d · %s · 第 %d 挡", rule, pen.label(), level))
+		return true
+	}
 	next := *a.inks.Peek()
 	matches := func(o inkOverride) bool { return o.contour(part, width) == index }
-	hex, level, reason := next.contourHex, next.contourLevel, "全部轮廓"
+	active := a.drawingInks.Peek()
+	hex, level, reason := active.contourHex, active.contourLevel, "全部轮廓"
 	if hex == "" {
-		hex, reason = next.pen(0).Hex, "默认笔"
+		hex, reason = active.pen(0).Hex, "默认笔"
 	}
 	if tool == "查看分配" {
-		for _, o := range slices.Backward(next.contours) {
+		for _, o := range slices.Backward(active.contours) {
 			if matches(o) {
 				hex, level, reason = o.hex, o.level, "单轮廓"
 				break
@@ -150,6 +165,10 @@ func (a *appState) assignContour(v plotPreview, parts []plotComponent, p point, 
 	} else {
 		next.contours = slices.DeleteFunc(slices.Clone(next.contours), matches)
 		if tool == "指定单轮廓" {
+			if !next.enabled(target) {
+				a.inkInfo.Set("请先启用这支画笔")
+				return true
+			}
 			o := part.contourAnchor(index, hit, width)
 			if !matches(o) {
 				a.inkInfo.Set("未能定位这条轮廓，请点击线条的其他位置")
