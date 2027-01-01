@@ -67,6 +67,7 @@ type appSettings struct {
 	LiftOffset           float64     `json:"lift_offset"`
 	ContourPasses        int         `json:"contour_passes"`
 	StrokeStyle          string      `json:"stroke_style"`
+	OriginalResolution   bool        `json:"original_resolution"`
 	RegionAngle          string      `json:"region_angle"`
 	ProtectText          bool        `json:"protect_text"`
 	ByRegion             bool        `json:"by_region"`
@@ -173,8 +174,9 @@ func (a *appState) settingsSnapshot() appSettings {
 		ScanOffset: a.contactOffset.Get(), LiftOffset: a.liftOffset.Get(),
 		Mode: a.mode.Get(), RotateSteps: a.rotateSteps.Get(),
 		StrokeStyle: a.strokeStyle.Get(), RegionAngle: a.regionAngle.Get(), ProtectText: a.protectText.Get(), ByRegion: a.byRegion.Get(),
-		ContourPasses: int(a.contourPasses.Get()),
-		Brightness:    a.brightness.Get(), Contrast: a.contrast.Get(), Gamma: a.gamma.Get(),
+		ContourPasses:      int(a.contourPasses.Get()),
+		OriginalResolution: a.originalResolution.Get(),
+		Brightness:         a.brightness.Get(), Contrast: a.contrast.Get(), Gamma: a.gamma.Get(),
 		Denoise: a.denoise.Get(), Sharpen: a.sharpen.Get(), Invert: a.invert.Get(), ProtectBW: a.protectBW.Get(),
 		Hatch: a.hatch.Get(), CrossHatch: a.crossHatch.Get(),
 		HatchSpacing: a.hatchSpacing.Get(), HatchMaxSpacing: a.hatchMaxSpacing.Get(), HatchAngle: a.hatchAngle.Get(),

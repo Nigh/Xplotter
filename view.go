@@ -157,7 +157,8 @@ type appState struct {
 	penEditor
 	scanState
 	levelState
-	contourPasses *ui.Signal[float64]
+	contourPasses      *ui.Signal[float64]
+	originalResolution *ui.Signal[bool]
 	deviceFlow
 	previewFlow
 	strokeStyle, regionAngle, correctionTool                    *ui.Signal[string]
@@ -380,8 +381,9 @@ func watchPreviewCalculation(a *appState) {
 				Pressure:    tones,
 				Mode:        selectedMode(a.mode.Get()),
 				StrokeStyle: a.strokeStyle.Get(), RegionAngle: a.regionAngle.Get(),
-				ContourPasses: int(a.contourPasses.Get()),
-				ProtectText:   a.protectText.Get(), ShowClasses: true,
+				ContourPasses:      int(a.contourPasses.Get()),
+				OriginalResolution: a.originalResolution.Get(),
+				ProtectText:        a.protectText.Get(), ShowClasses: true,
 				Override: fix.box, OverrideClass: fix.class,
 				Preprocess:           pre,
 				Hatch:                a.hatch.Get(),
@@ -869,8 +871,9 @@ func newAppState(ctx *ui.Context) *appState {
 		awaitingHome: ui.NewSignal(false), sdActive: ui.NewSignal(false), directActive: ui.NewSignal(false), paused: ui.NewSignal(false),
 		outlineActive: ui.NewSignal(false), progress: ui.NewSignal(""),
 		strokeStyle: ui.NewSignal(settings.StrokeStyle), regionAngle: ui.NewSignal(settings.RegionAngle),
-		contourPasses: ui.NewSignal(float64(settings.ContourPasses)),
-		protectText:   ui.NewSignal(settings.ProtectText), byRegion: ui.NewSignal(settings.ByRegion),
+		contourPasses:      ui.NewSignal(float64(settings.ContourPasses)),
+		originalResolution: ui.NewSignal(settings.OriginalResolution),
+		protectText:        ui.NewSignal(settings.ProtectText), byRegion: ui.NewSignal(settings.ByRegion),
 		showClasses: ui.NewSignal(false), correctionTool: ui.NewSignal("移动图像"), correction: ui.NewSignal(imageCorrection{}),
 	}
 	a.initDailyFlow()
@@ -1273,6 +1276,10 @@ func imageSettings(a *appState, global *ui.Element) {
 				ui.Text("处理风格").Style(s.FontSize(13))
 				ui.Select(a.mode, modeLabels()).Label("处理风格")
 				ui.Text(func() string { return modeDescription(a.mode.Get()) }).Style(hintStyle)
+			})
+			ui.Show(a.hasRaster, func() {
+				ui.Checkbox(a.originalResolution, "按原分辨率处理").Style(checkboxLabelStyle).
+					Tooltip("所有位图按原分辨率生成路径，不缩小采样。大图耗时更长、占用更多内存。预览底图仍使用缩略图。")
 			})
 			labeledSlider("笔尖线宽 mm", a.penWidth, .1, 2, .05, mm,
 				"决定预览线宽、路径简化精度与排线最小间距", nil)

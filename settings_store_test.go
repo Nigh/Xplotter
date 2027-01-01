@@ -27,6 +27,7 @@ func TestAppSettingsStoreRoundTrip(t *testing.T) {
 	want.OutlineFirst = true
 	want.Adaptive = true
 	want.ContourPasses = 3
+	want.OriginalResolution = true
 
 	path := filepath.Join(t.TempDir(), "Xplotter", "settings.json")
 	if err := writeAppSettingsFile(path, want); err != nil {
@@ -320,6 +321,7 @@ func TestAppSettingsRestoreIntoSignals(t *testing.T) {
 	want.Brightness = -30
 	want.ProtectBW = false
 	want.ByRegion, want.ProtectText = true, true
+	want.OriginalResolution = true
 	want.RegionAngle, want.StrokeStyle = "按灰度", "居中单线"
 	want.Denoise = 2
 	want.ArcTolerance = 0.12
@@ -347,6 +349,9 @@ func TestAppSettingsRestoreIntoSignals(t *testing.T) {
 		}
 	})
 	tt.Frame()
+	if !state.originalResolution.Peek() || !state.settingsSnapshot().OriginalResolution {
+		t.Fatal("original resolution not restored")
+	}
 	if state.protectBW.Peek() || state.settingsSnapshot().ProtectBW {
 		t.Fatal("restored protection")
 	}
