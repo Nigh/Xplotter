@@ -90,23 +90,64 @@ func (b hslRange) validate() error {
 	return nil
 }
 
+func (m *inkMapping) conflicts(hex, other string) bool {
+	return hex == other || m.enabled(hex) && m.enabled(other)
+}
+
+func (m *inkMapping) collision(index int, b hslRange, hex string) int {
+	for i, existing := range m.rules {
+		if i != index && m.conflicts(hex, existing.hex) && b.overlaps(existing.bounds) {
+			return i
+		}
+	}
+	return -1
+}
+
 func (m *inkMapping) checkRule(index int, rule hatchRule) error {
 	b := rule.bounds
 	if err := b.validate(); err != nil {
 		return err
 	}
-	if m.index(rule.hex) < 0 {
-		return errors.New("请选择排线画笔")
+	pen := m.index(rule.hex)
+	if pen < 0 {
+		return errors.New("请选择范围画笔")
 	}
 	if rule.levels == 0 || rule.levels>>m.levelCount(rule.hex) != 0 {
 		return errors.New("请至少选择一个有效的笔压挡位")
 	}
-	for i, existing := range m.rules {
-		if i != index && b.overlaps(existing.bounds) {
-			return fmt.Errorf("与第 %d 个 HSL 范围重叠，请调整范围", i+1)
+	if i := m.collision(index, b, rule.hex); i >= 0 {
+		if index < 0 {
+			index = len(m.rules)
+		}
+		other := m.pen(m.index(m.rules[i].hex))
+		return fmt.Errorf("范围 %d（%s）与第 %d 个 HSL 范围重叠（%s）", index+1, m.pen(pen).label(), i+1, other.label())
+	}
+	return nil
+}
+
+// Validate each pair once, using the same overlap policy as the editor.
+func (m *inkMapping) validateRules() error {
+	prefix := *m
+	for i, rule := range m.rules {
+		prefix.rules = m.rules[:i]
+		if err := prefix.checkRule(i, rule); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// Traces index only enabled rules. Labels refer to the full library.
+func (m *inkMapping) ruleNumber(n int) int {
+	for i, rule := range m.rules {
+		if m.enabled(rule.hex) {
+			n--
+			if n == 0 {
+				return i + 1
+			}
+		}
+	}
+	return 0
 }
 
 func (m *inkMapping) setRule(index int, rule hatchRule) error {

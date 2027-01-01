@@ -47,11 +47,29 @@ func normalizeColors(colors []penColor) error {
 	return nil
 }
 
-// Keep the palette array, never the canvas assignments. Legacy metadata is
-// needed only while reading a palette that has not been edited yet.
+// Rules belong to pens, but their numbers span the entire library.
+type savedRule struct {
+	Number int      `json:"number"`
+	Bounds hslRange `json:"bounds"`
+	Levels uint8    `json:"levels"`
+}
+
+func (r *savedRule) UnmarshalJSON(data []byte) error {
+	// Missing or null endpoints must not silently expand a range to zero.
+	type plain savedRule
+	r.Bounds = hslRange{-1, -1, -1, -1, -1, -1}
+	return json.Unmarshal(data, (*plain)(r))
+}
+
 type savedPen struct {
 	penColor
-	Profile penProfile `json:"profile"`
+	Profile penProfile  `json:"profile"`
+	Enabled bool        `json:"enabled"`
+	Rules   []savedRule `json:"rules"`
+}
+
+func initialInks() *inkMapping {
+	return &inkMapping{colors: initialColors, active: map[string]bool{initialColors[0].Hex: true}}
 }
 
 func loadPenColors() (*inkMapping, error) {
@@ -61,7 +79,7 @@ func loadPenColors() (*inkMapping, error) {
 	}
 	data, err := readSettingsData(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return &inkMapping{colors: initialColors}, nil
+		return initialInks(), nil
 	}
 	if err != nil {
 		return nil, err
@@ -70,19 +88,48 @@ func loadPenColors() (*inkMapping, error) {
 		penColor
 		Kind    penKind         `json:"kind"`
 		Profile json.RawMessage `json:"profile"`
+		Enabled json.RawMessage `json:"enabled"`
+		Rules   []savedRule     `json:"rules"`
 	}
 	if err = json.Unmarshal(data, &stored); err != nil {
 		return nil, fmt.Errorf("%s：%w", path, err)
 	}
-	m := &inkMapping{colors: make([]penColor, len(stored))}
+	m := &inkMapping{colors: make([]penColor, len(stored)), active: make(map[string]bool)}
+	count := 0
 	for i, p := range stored {
 		m.colors[i] = p.penColor
+		count += len(p.Rules)
 	}
 	if err = normalizeColors(m.colors); err != nil {
 		return nil, fmt.Errorf("%s：%w", path, err)
 	}
+	legacy := stored[0].Enabled == nil
+	if legacy {
+		m.active[m.colors[0].Hex] = true
+	}
+	if count > 0 {
+		m.rules = make([]hatchRule, count)
+	}
 	for i, p := range stored {
 		hex := m.colors[i].Hex
+		if legacy {
+			if p.Enabled != nil || p.Rules != nil {
+				return nil, fmt.Errorf("%s：画笔 %s 的启用状态不完整", path, hex)
+			}
+		} else {
+			if p.Profile == nil || p.Rules == nil || string(p.Enabled) != "true" && string(p.Enabled) != "false" {
+				return nil, fmt.Errorf("%s：画笔 %s 的配置不完整", path, hex)
+			}
+			if string(p.Enabled) == "true" {
+				m.active[hex] = true
+			}
+			for _, r := range p.Rules {
+				if r.Number < 1 || r.Number > count || m.rules[r.Number-1].hex != "" {
+					return nil, fmt.Errorf("%s：画笔 %s 的颜色范围编号无效", path, hex)
+				}
+				m.rules[r.Number-1] = hatchRule{r.Bounds, hex, r.Levels}
+			}
+		}
 		if p.Kind != "" && p.Kind != gel && p.Kind != brush {
 			return nil, fmt.Errorf("%s：画笔 %s 的旧配置无效", path, hex)
 		}
@@ -121,6 +168,12 @@ func loadPenColors() (*inkMapping, error) {
 			m.kinds[hex] = p.Kind
 		}
 	}
+	if err := m.validateAssignments(); err != nil {
+		return nil, fmt.Errorf("%s：%w", path, err)
+	}
+	if count > 0 {
+		m.rebuildPalette()
+	}
 	return m, nil
 }
 
@@ -135,6 +188,7 @@ type inkOverride struct {
 
 type inkMapping struct {
 	colors       []penColor
+	active       map[string]bool // Set of enabled hex codes; nil means all listed pens.
 	profiles     map[string]penProfile
 	kinds        map[string]penKind
 	rules        []hatchRule
@@ -160,13 +214,92 @@ func (m *inkMapping) frozen() *inkMapping {
 	return &inkMapping{colors: slices.Clone(m.colors), profiles: maps.Clone(m.profiles), kinds: maps.Clone(m.kinds)}
 }
 
+func (m *inkMapping) enabled(hex string) bool {
+	if m.active == nil {
+		return m.index(hex) >= 0
+	}
+	return m.active[hex]
+}
+
+func (m *inkMapping) enabledCount() int {
+	if m.active == nil {
+		return len(m.colors)
+	}
+	return len(m.active)
+}
+
+func (m *inkMapping) copyActive() map[string]bool {
+	if m.active != nil {
+		return maps.Clone(m.active)
+	}
+	active := make(map[string]bool, len(m.colors))
+	for _, c := range m.colors {
+		active[c.Hex] = true
+	}
+	return active
+}
+
+func (m *inkMapping) firstEnabled() int {
+	return slices.IndexFunc(m.colors, func(c penColor) bool { return m.enabled(c.Hex) })
+}
+
 func (m *inkMapping) single() *inkMapping {
-	single := &inkMapping{colors: m.colors[:1:1]}
-	hex := m.colors[0].Hex
+	i := m.firstEnabled()
+	single := &inkMapping{colors: m.colors[i : i+1 : i+1]}
+	hex := m.colors[i].Hex
 	if p, ok := m.profiles[hex]; ok {
 		single.profiles = map[string]penProfile{hex: p}
+	} else if k := m.kinds[hex]; k != "" {
+		single.kinds = map[string]penKind{hex: k}
 	}
 	return single
+}
+
+func (m *inkMapping) drawing() *inkMapping {
+	n := m.enabledCount()
+	if n == 1 {
+		return m.single()
+	}
+	if n == len(m.colors) {
+		return m
+	}
+	d := &inkMapping{colors: make([]penColor, 0, n)}
+	if m.profiles != nil {
+		d.profiles = make(map[string]penProfile, n)
+	}
+	if m.kinds != nil {
+		d.kinds = make(map[string]penKind)
+	}
+	for _, c := range m.colors {
+		if m.enabled(c.Hex) {
+			d.colors = append(d.colors, c)
+			if p, ok := m.profiles[c.Hex]; ok {
+				d.profiles[c.Hex] = p
+			}
+			if k, ok := m.kinds[c.Hex]; ok {
+				d.kinds[c.Hex] = k
+			}
+		}
+	}
+	if m.enabled(m.contourHex) {
+		d.contourHex, d.contourLevel = m.contourHex, m.contourLevel
+	}
+	for _, o := range m.contours {
+		if m.enabled(o.hex) {
+			d.contours = append(d.contours, o)
+		}
+	}
+	for _, r := range m.rules {
+		if m.enabled(r.hex) {
+			d.rules = append(d.rules, r)
+		}
+	}
+	if len(d.rules) == len(m.rules) {
+		d.palette = m.palette
+	} else if len(d.rules) > 0 {
+		d.rebuildPalette()
+	}
+	return d
 }
 
 func (m *inkMapping) pen(index int) penColor {
@@ -272,15 +405,37 @@ func (a *appState) migratePens() {
 	next := *m
 	next.profiles = a.copyPenProfiles(m)
 	next.kinds = nil
-	a.inks.Set(&next)
-	a.singleInk.Set(next.single())
+	a.publishInks(&next)
+}
+
+func (a *appState) publishInks(next *inkMapping) {
+	a.inks.Set(next)
+	old := a.singleInk.Peek()
+	c := next.pen(next.firstEnabled())
+	if c != old.pen(0) || next.profiles[c.Hex] != old.profiles[c.Hex] {
+		a.singleInk.Set(next.single())
+	}
+}
+
+func (a *appState) setPenEnabled(hex string, on bool) error {
+	old := a.inks.Peek()
+	if old.index(hex) < 0 {
+		return errors.New("请选择已有画笔")
+	}
+	if old.enabled(hex) == on {
+		return nil
+	}
+	next := *old
+	next.active = old.copyActive()
+	if on {
+		next.active[hex] = true
+	} else {
+		delete(next.active, hex)
+	}
+	return a.storeInks(&next)
 }
 
 func (a *appState) savePen(action string, draft penColor, profile penProfile) error {
-	// Never replace an unreadable palette with the temporary launch defaults.
-	if a.inkLoadError != "" {
-		return errors.New(a.inkLoadError)
-	}
 	old := a.inks.Peek()
 	hex := a.inkTarget.Peek()
 	i := old.index(hex)
@@ -291,11 +446,14 @@ func (a *appState) savePen(action string, draft penColor, profile penProfile) er
 	next.colors = slices.Clone(old.colors)
 	switch action {
 	case "新增":
+		if old.active == nil {
+			next.active = old.copyActive()
+		}
 		i = len(next.colors)
 		next.colors = append(next.colors, draft)
 	case "保存修改":
 		if old.usesHigherLevel(hex, profile.Depths.Count) {
-			return errors.New("作品使用了将删除的挡位，请先调整轮廓或排线分配")
+			return errors.New("请先调整使用该挡位的轮廓或颜色范围")
 		}
 		next.colors[i] = draft
 	case "删除":
@@ -303,8 +461,19 @@ func (a *appState) savePen(action string, draft penColor, profile penProfile) er
 			return errors.New("请先清除该画笔的分配")
 		}
 		next.colors = slices.Delete(next.colors, i, i+1)
+		next.active = old.copyActive()
+		delete(next.active, hex)
+		if len(next.active) == 0 && len(next.colors) != 0 {
+			next.active[next.colors[0].Hex] = true
+		}
 		i = 0
 	case "设为默认":
+		if old.enabledCount() == 1 {
+			next.active = map[string]bool{hex: true}
+		} else if !old.enabled(hex) {
+			next.active = old.copyActive()
+			next.active[hex] = true
+		}
 		copy(next.colors[1:i+1], next.colors[:i])
 		next.colors[0], i = old.colors[i], 0
 	default:
@@ -325,22 +494,59 @@ func (a *appState) savePen(action string, draft penColor, profile penProfile) er
 		next.profiles[colors[i].Hex] = profile
 	}
 	if action == "保存修改" && colors[i].Hex != hex {
+		if old.enabled(hex) && old.active != nil {
+			next.active = old.copyActive()
+			delete(next.active, hex)
+			next.active[colors[i].Hex] = true
+		}
 		next.retarget(hex, colors[i].Hex)
+	}
+	if err := a.storeInks(&next); err != nil {
+		return err
+	}
+	a.inkTarget.Set(colors[i].Hex)
+	return nil
+}
+
+func (a *appState) storeInks(next *inkMapping) error {
+	// Never replace an unreadable palette with the temporary launch defaults.
+	if a.inkLoadError != "" {
+		return errors.New(a.inkLoadError)
+	}
+	if len(next.profiles) != len(next.colors) {
+		migrated := *next
+		migrated.profiles = a.copyPenProfiles(next)
+		migrated.kinds = nil
+		next = &migrated
 	}
 	if err := next.savePalette(); err != nil {
 		return err
 	}
-	a.inks.Set(&next)
-	if old.colors[0] != colors[0] || old.profiles[colors[0].Hex] != next.profiles[colors[0].Hex] {
-		a.singleInk.Set(next.single())
-	}
-	a.inkTarget.Set(colors[i].Hex)
+	a.publishInks(next)
 	a.inkInfo.Set("")
 	a.inkError.Set("")
 	return nil
 }
 
+func (a *appState) saveAssignments(next *inkMapping) bool {
+	if err := a.storeInks(next); err != nil {
+		a.inkError.Set(err.Error())
+		return false
+	}
+	return true
+}
+
+func (m *inkMapping) validateAssignments() error {
+	if m.enabledCount() == 0 {
+		return errors.New("至少启用一支画笔")
+	}
+	return m.validateRules()
+}
+
 func (m *inkMapping) savePalette() error {
+	if err := m.validateAssignments(); err != nil {
+		return err
+	}
 	path, err := userAppFilePath("colors.json")
 	if err != nil {
 		return err
@@ -351,21 +557,40 @@ func (m *inkMapping) savePalette() error {
 		if err := p.validate(); err != nil {
 			return fmt.Errorf("%s：%w", c.label(), err)
 		}
-		stored[j] = savedPen{c, p}
+		stored[j] = savedPen{c, p, m.enabled(c.Hex), []savedRule{}}
+	}
+	for i, r := range m.rules {
+		pen := &stored[m.index(r.hex)]
+		pen.Rules = append(pen.Rules, savedRule{i + 1, r.bounds, r.levels})
 	}
 	return writeSettingsData(path, stored)
 }
 
+func (m *inkMapping) resetContours() {
+	m.contourHex, m.contourLevel, m.contours = "", 0, nil
+}
+
 func (a *appState) clearInks() {
-	a.hslEdit.Set(nil)
-	m := a.inks.Peek()
-	a.inks.Set(&inkMapping{colors: m.colors, profiles: m.profiles, kinds: m.kinds})
+	next := *a.inks.Peek()
+	next.resetContours()
+	next.rules, next.palette = nil, nil
+	if a.saveAssignments(&next) {
+		a.hslEdit.Set(nil)
+	}
+}
+
+func (a *appState) clearContours() {
+	next := *a.inks.Peek()
+	if next.contourHex != "" || len(next.contours) != 0 {
+		next.resetContours()
+		a.inks.Set(&next)
+	}
 	a.inkInfo.Set("")
 }
 
 func (a *appState) pruneInks() {
 	if len(a.layers) == 0 {
-		a.clearInks()
+		a.clearContours()
 		return
 	}
 	next := *a.inks.Peek()

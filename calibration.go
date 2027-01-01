@@ -407,6 +407,6 @@ func (a *appState) clearCalibration() {
 		s.Set("")
 	}
 	a.printedContacts = contactSeries{}
-	a.activateProfile(m.profiles[m.pen(0).Hex])
+	a.activateProfile(m.profiles[a.singleInk.Peek().pen(0).Hex])
 	a.status.Set("已清除画纸调平和接触高度。请重新测量接触 Z")
 }
